@@ -1,0 +1,15 @@
+-- A freestanding single-hart target for the reference front end.
+
+pub mod Target
+pub mod Frontend
+pub mod Encode
+pub mod Assembler
+pub mod Scalar
+pub mod Codegen
+pub mod Machine
+pub mod Source
+pub mod Verify
+pub mod Parsing
+pub mod Execution
+pub mod Loader
+pub mod Tests

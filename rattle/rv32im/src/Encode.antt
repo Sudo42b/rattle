@@ -1,0 +1,47 @@
+-- Encode RV32IM instructions directly. Words are written little-endian by
+-- the image writer. Displacements are in bytes, relative to this instruction.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use eqb
+from std.Bool use cond
+from std.List use List, [], ◌∷◌
+
+abbrev pub reg : ℕ → ℕ
+reg rd = rd * 128
+
+abbrev pub alu : (funct7 funct3 rd a b : ℕ) → ℕ
+alu f g rd a b = f * 2 ^ 25 + b * 2 ^ 20 + a * 2 ^ 15 + g * 4096 + reg rd + 0x33
+
+abbrev pub imm : (opcode funct3 rd a value : ℕ) → ℕ
+imm op g rd a n = n % 4096 * 2 ^ 20 + a * 2 ^ 15 + g * 4096 + reg rd + op
+
+abbrev pub addi : (rd a value : ℕ) → ℕ
+addi = imm 0x13 0
+
+abbrev pub sw : (src base offset : ℕ) → ℕ
+sw src base offset =
+    offset / 32 * 2 ^ 25 + src * 2 ^ 20 + base * 2 ^ 15 + 2 * 4096 + reg (offset % 32) + 0x23
+
+abbrev pub lw : (rd base offset : ℕ) → ℕ
+lw = imm 0x03 2
+
+-- Conditional jumps skip precisely the following JAL (+8 bytes), so even a
+-- long alternative can never overflow the 13-bit B immediate.
+abbrev pub over : (funct3 a b : ℕ) → ℕ
+over g a b = b * 2 ^ 20 + a * 2 ^ 15 + g * 4096 + 8 * 128 + 0x63
+
+abbrev pub jal : (rd pc dest : ℕ) → ℕ
+jal rd pc dest =
+    let d = (2 ^ 21 + dest - pc) % 2 ^ 21 in
+    d / 2 ^ 20 * 2 ^ 31
+    + d / 2 % 1024 * 2 ^ 21
+    + d / 2048 % 2 * 2 ^ 20
+    + d / 4096 % 256 * 4096
+    + reg rd
+    + 0x6f
+
+-- The low twelve bits are *signed* in ADDI, including when the high part wraps.
+abbrev pub li : (rd n : ℕ) → List ℕ
+li rd n =
+    let hi = (n + 2048) / 4096 % 2 ^ 20 in
+    let upper = hi * 4096 + reg rd + 0x37 in
+    cond (eqb hi 0) [ addi rd 0 n ] (cond (eqb (n % 4096) 0) [ upper ] [ upper, addi rd rd n ])

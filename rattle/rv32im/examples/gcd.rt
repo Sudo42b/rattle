@@ -1,0 +1,13 @@
+// Euclid's algorithm. The virt test finisher reports 21.
+fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let remainder = a % b;
+        a = b;
+        b = remainder;
+    }
+    a
+}
+
+fn main() -> u8 {
+    gcd(1071, 462) as u8
+}

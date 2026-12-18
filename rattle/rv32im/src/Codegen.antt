@@ -1,0 +1,152 @@
+-- Saved ra and one word per MIR local; align frames to 16 bytes. This
+-- fragment has no first-class pointers. A with_storage address can be used
+-- only as the base of a direct scalar load or store. Its slot can therefore
+-- hold the scalar itself. Arguments travel in a0..a7 and results in a0.
+use RattleLanguage.Syntax as M
+from RattleRV32.Assembler use
+    Build, assemble, emit, function_label, go, label, mark, stack_low, stack_top, words
+from RattleRV32.Encode use addi, alu, imm, li, lw, over, sw
+from RattleRV32.Frontend use App
+from RattleRV32.Scalar use a0, compute, extend, read, scalar, sp, switch_bits, t0, t1, write
+from RattleReference.Encoding.Numbering use never_type
+from RattleReference.Prelude use
+    List, Result, [], done, expect, for_each, get_elem?, invalid, length, numbered, require, ℕ, ◌*◌,
+    ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌∷◌
+
+abbrev frame_size : List M.Ty → ℕ
+frame_size types = (4 + 4 * length types + 15) / 16 * 16
+
+abbrev arguments : List M.Operand → Build Unit
+arguments args = do
+  require (length args < 9) "RV32 calls take at most eight arguments"
+  for_each (numbered args) λ (i, arg). read (a0 + i) arg
+
+mod _ (types : List M.Ty) (terms : List M.Term) (stop : ℕ) where
+  -- The reference reserves a temporary of type ! around an early exit.
+  -- Its scope runs, but the exit prevents a value from being stored in it.
+  abbrev storage : M.Ty → Build Unit
+  storage (M.generic i) = do
+    term ← expect "unknown storage type" (get_elem? terms i)
+    elim term [
+      | M.named_term id [] ↦ require (id == never_type) "unsupported storage type"
+      | _ ↦ invalid "unsupported storage type"
+    ]
+  storage ty = scalar ty
+
+  abbrev save : M.Local → Build Unit
+  save dest = do ty ← expect "missing local" (get_elem? types dest); extend t0 ty; write t0 dest
+
+  abbrev mutual
+    statement : List ℕ → M.Statement → Build Unit
+    statement _ (M.assign x (M.load (M.deref (M.copy y) ty))) = do
+      scalar ty
+      read t0 (M.copy y)
+      write t0 x
+    statement _ (M.assign x value) = compute value >> save x
+    statement _ (M.store (M.deref (M.copy x) ty) value) = do scalar ty; read t0 value; write t0 x
+    statement _ (M.call x (M.function id []) args) = do
+      arguments args
+      go 1 (function_label id)
+      write a0 x
+    statement exits (M.with_storage _ ty inner) = storage ty >> body exits inner
+    statement exits (M.cond condition on_true on_false) = do
+      other ← label
+      end ← label
+      read t0 condition
+      emit (over 1 t0 0)
+      go 0 other
+      body exits on_true
+      go 0 end
+      mark other
+      body exits on_false
+      mark end
+    statement exits (M.switch value cases) = switch_bits types value >> arms exits cases
+    statement exits (M.block inner) = do after ← label; body (after ∷ exits) inner; mark after
+    statement exits (M.loop inner) = do
+      before ← label
+      mark before
+      body (before ∷ exits) inner
+      go 0 before
+    statement exits (M.exit depth) = do
+      target ← expect "invalid MIR exit" (get_elem? exits depth)
+      go 0 target
+    statement _ (M.return source) = do
+      read a0 source
+      emit (lw 1 sp 0)
+      emit (addi sp sp (frame_size types))
+      emit (imm 0x67 0 0 1 0)
+    statement _ M.unreachable = go 0 stop
+    statement _ (M.abort _) = go 0 stop
+    statement _ _ = invalid "unsupported RV32 statement or call"
+
+    body : List ℕ → M.Body → Build Unit
+    body _ M.skip = done
+    body exits (M.seq first rest) = statement exits first >> elim first [
+      | M.exit _ ↦ done
+      | M.return _ ↦ done
+      | M.abort _ ↦ done
+      | M.unreachable ↦ done
+      | _ ↦ body exits rest
+    ]
+
+    arms : List ℕ → M.Arms → Build Unit
+    arms exits (M.otherwise fallback) = body exits fallback
+    arms exits (M.arm keys selected rest) = do
+      here ← label
+      end ← label
+      for_each keys λ key. do
+        require (key < 4294967296) "switch key exceeds RV32"
+        words (li t1 key)
+        emit (over 1 t0 t1)
+        go 0 here
+      arms exits rest
+      go 0 end
+      mark here
+      body exits selected
+      mark end
+
+abbrev function : ℕ → ℕ × M.Function → Build Unit
+function stop (id, f) = do
+  let types = M.local_types f
+  let size = frame_size types
+  require (size < 2048) "RV32 frame exceeds ADDI range"
+  require (length f.parameters < 9) "RV32 functions take at most eight arguments"
+  scalar f.result
+  mark (function_label id)
+  emit (addi sp sp (4096 - size))
+  words (li t0 stack_low)
+  emit (over 7 sp t0)
+  go 0 stop
+  emit (sw 1 sp 0)
+  for_each (numbered f.parameters) λ (i, ty). scalar ty >> write (a0 + i) i
+  body types f.generics.terms stop [] f.body
+  go 0 stop
+
+-- QEMU virt's test finisher: zero is PASS; otherwise the top halfword
+-- carries the status. A separate invalid instruction traps failed assertions.
+abbrev boot : App → Build Unit
+boot app = do
+  stop ← label
+  nonzero ← label
+  finish ← label
+  words (li sp stack_top)
+  go 1 (function_label app.entry)
+  emit (over 0 a0 0)
+  go 0 nonzero
+  words (li t0 0x5555)
+  go 0 finish
+  mark nonzero
+  emit (imm 0x13 1 a0 a0 16)
+  words (li t0 0x3333)
+  emit (alu 0 6 t0 t0 a0)
+  mark finish
+  words (li t1 0x100000)
+  emit (sw t0 t1 0)
+  -- The finisher requests asynchronous shutdown. Park until QEMU stops.
+  emit 0x6f
+  mark stop
+  emit 0
+  for_each app.code (function stop)
+
+abbrev pub generate : App → Result (List ℕ)
+generate app = assemble (boot app)

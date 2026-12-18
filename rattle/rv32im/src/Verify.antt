@@ -1,0 +1,80 @@
+-- Translation validation of one closed program. A certificate covers exact
+-- source bytes, emitted words, little-endian .bin contents and a return value.
+from RattleDenotation.Platform use Event
+use RattleMachine.Machine as MIR
+from RattleRV32.Codegen use generate
+from RattleRV32.Execution use halts
+from RattleRV32.Frontend use App, lower
+from RattleRV32.Loader use Boots, boots, decode, payload, same_result
+use RattleRV32.Machine as Machine
+use RattleRV32.Source as Source
+from RattleReference.Prelude use
+    List, Outcome, Result, Text, [], accepted, expect, pure, refused, require, some, ℕ, ◌==◌, ◌>>=◌,
+    ◌>>◌
+from std.Option use Option, none, none-ne-some
+from std.Path use subst, ◌≡◌
+
+abbrev build : Text → ℕ → Result (ℕ × ℕ × ℕ × List ℕ)
+build source limit = do
+  app ← lower source
+  image ← generate app
+  n ← Source.status (Source.run app)
+  (status, count, peak) ←
+      expect "RV32 trap, invalid state or instruction limit exhausted"
+        (Machine.run Machine.unknown image limit)
+  require (status == n) "RV32 result differs from the MIR return value"
+  pure (n, count, peak, image)
+
+abbrev pub candidate : Text → ℕ → Outcome ((ℕ × ℕ × ℕ × List ℕ) × Unit)
+candidate source limit = build source limit tt
+
+abbrev pub generated : Text → Outcome (List ℕ × Unit)
+generated source = (lower source >>= generate) tt
+
+abbrev pub observed : Outcome (App × Unit) → Option (MIR.Outcome × List Event)
+observed (refused _) = none
+observed (accepted (app, _)) = Source.run app
+
+-- A failed parse cannot inhabit this type.
+abbrev pub permitted : Outcome (App × Unit) → ℕ → Type 0
+permitted (refused _) _ = ⊥
+permitted (accepted (app, _)) n = MIR.MayEnd app.program (Source.main app) (Source.result n) []
+
+confirm : (loaded : Outcome (App × Unit)) (n : ℕ)
+    → observed loaded ≡ some (Source.result n, [])
+    → permitted loaded n
+confirm (refused _) _ found = none-ne-some _ found
+confirm (accepted (app, _)) n found = Source.possible app n found
+
+mod _ (source : Text) (image bytes elf : List ℕ) (status count peak : ℕ) where
+  abbrev pub agrees : Type 0
+  agrees =
+      (generated source ≡ accepted (image, tt))
+      × permitted (lower source tt) status
+      × (payload elf ≡ some bytes)
+      × (decode bytes ≡ some image)
+      × ((initial : Machine.Initial) → Machine.run initial image count ≡ some (status, count, peak))
+      × ((initial : Machine.Initial) → Boots elf initial status)
+
+  pub validate :
+      generated source ≡ accepted (image, tt)
+      → observed (lower source tt) ≡ some (Source.result status, [])
+      → payload elf ≡ some bytes
+      → decode bytes ≡ some image
+      → ((initial : Machine.Initial) → Machine.run initial image count ≡ some (status, count, peak))
+      → agrees
+  validate emitted ran packed decoded executed = (emitted, confirm (lower source tt) status ran,
+      packed, decoded, executed,
+      λ initial.
+        boots {elf = elf} {initial = initial} packed decoded
+          (halts initial image count status peak (executed initial)))
+
+  -- No budget in the premise on the target run. Every possible return
+  -- from this image is allowed by the linked MIR machine.
+  pub refines :
+      agrees
+      → (initial : Machine.Initial) (n : ℕ) → Boots elf initial n
+      → permitted (lower source tt) n
+  refines (_, allowed, _, _, _, actual) initial _ other =
+      subst (permitted (lower source tt))
+        (same_result {elf = elf} {initial = initial} (actual initial) other) allowed

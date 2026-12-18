@@ -1,0 +1,111 @@
+-- Every scalar uses a full word in its stack slot. Values narrower than
+-- 32 bits are sign- or zero-extended, including across calls. t0/t1 are
+-- transient values; no caller ever keeps a local in a register across a call.
+use RattleLanguage.Syntax as M
+from RattleLanguage.Value use is_signed, unsigned_of, width
+from RattleRV32.Assembler use Build, emit, words
+from RattleRV32.Encode use alu, imm, li, lw, sw
+from RattleReference.Prelude use
+    Bool, List, done, expect, false, get_elem?, invalid, not, require, true, ℕ, if◌then◌else◌, ◌&&◌,
+    ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌^◌
+
+abbrev pub sp : ℕ
+sp = 2
+
+abbrev pub t0 : ℕ
+t0 = 5
+
+abbrev pub t1 : ℕ
+t1 = 6
+
+abbrev pub a0 : ℕ
+a0 = 10
+
+abbrev pub slot : M.Local → ℕ
+slot x = 4 + 4 * x
+
+abbrev pub scalar : M.Ty → Build Unit
+scalar (M.int ty) = require (width ty < 33) "integer wider than RV32"
+scalar M.usize = done
+scalar M.isize = done
+scalar M.bool = done
+scalar M.unit = done
+scalar _ = invalid "expected a scalar: (), bool or an integer up to 32 bits"
+
+abbrev signed : M.Ty → Bool
+signed (M.int ty) = is_signed ty
+signed M.isize = true
+signed _ = false
+
+abbrev bits : M.Ty → ℕ
+bits (M.int ty) = width ty
+bits M.bool = 1
+bits _ = 32
+
+-- Normalize the bits of a constant or a result at its declared width.
+abbrev pub extend : ℕ → M.Ty → Build Unit
+extend rd ty = do
+  scalar ty
+  let n = bits ty
+  if n == 32 then done
+      else if n < 12 && not (signed ty) then emit (imm 0x13 7 rd rd (2 ^ n - 1))
+      else do
+        emit (imm 0x13 1 rd rd (32 - n))
+        emit (imm 0x13 5 rd rd ((if signed ty then 1024 else 0) + (32 - n)))
+
+abbrev pub read : (rd : ℕ) → M.Operand → Build Unit
+read rd (M.copy x) = emit (lw rd sp (slot x))
+read rd (M.constant ty n) = do words (li rd n); extend rd ty
+
+-- Switch keys are the original bit pattern: -1i8 has key 255 even
+-- though the working register contains 0xffffffff.
+abbrev pub switch_bits : List M.Ty → M.Operand → Build Unit
+switch_bits types (M.constant ty n) = scalar ty >> words (li t0 n)
+switch_bits types (M.copy x) = do
+  ty ← expect "missing switch local" (get_elem? types x)
+  read t0 (M.copy x)
+  elim ty [ M.int number ↦ extend t0 (M.int (unsigned_of number)) | other ↦ scalar other ]
+
+abbrev pub write : (rd x : ℕ) → Build Unit
+write rd x = emit (sw rd sp (slot x))
+
+abbrev op : (f g : ℕ) → Build Unit
+op f g = emit (alu f g t0 t0 t1)
+
+abbrev invert : Build Unit
+invert = emit (imm 0x13 4 t0 t0 1)
+
+abbrev less : (ty : M.Ty) (a b : ℕ) → Build Unit
+less ty a b = emit (alu 0 (if signed ty then 2 else 3) t0 a b)
+
+abbrev compare : M.BinaryOp → M.Ty → Build Unit
+compare M.lt ty = less ty t0 t1
+compare M.gt ty = less ty t1 t0
+compare M.le ty = less ty t1 t0 >> invert
+compare M.ge ty = less ty t0 t1 >> invert
+compare M.eq _ = op 0 4 >> emit (imm 0x13 3 t0 t0 1)
+compare M.ne _ = op 0 4 >> emit (alu 0 3 t0 0 t0)
+compare _ _ = invalid "unsupported RV32 comparison"
+
+abbrev arithmetic : M.BinaryOp → M.Ty → Build Unit
+arithmetic (M.add M.strict) _ = op 0 0
+arithmetic (M.sub M.strict) _ = op 32 0
+arithmetic (M.mul M.strict) _ = op 1 0
+arithmetic (M.div M.strict) ty = op 1 (if signed ty then 4 else 5)
+arithmetic (M.rem M.strict) ty = op 1 (if signed ty then 6 else 7)
+arithmetic (M.shl M.strict) _ = op 0 1
+arithmetic (M.shr M.strict) ty = op (if signed ty then 32 else 0) 5
+arithmetic M.bit_and _ = op 0 7
+arithmetic M.bit_or _ = op 0 6
+arithmetic M.bit_xor _ = op 0 4
+arithmetic other ty = compare other ty
+
+-- The source evaluator must succeed; strict overflows, invalid shifts,
+-- division by zero and out-of-range casts are rejected before publication.
+abbrev pub compute : M.Rvalue → Build Unit
+compute (M.operand source) = read t0 source
+compute (M.binary how ty a b) = do scalar ty; read t0 a; read t1 b; arithmetic how ty
+compute (M.unary M.neg ty a) = do scalar ty; read t0 a; emit (alu 32 0 t0 0 t0)
+compute (M.unary M.not ty a) = do scalar ty; read t0 a; emit (imm 0x13 4 t0 t0 4095)
+compute (M.cast from to a) = do scalar from; scalar to; read t0 a
+compute _ = invalid "unsupported RV32 value, cast or intrinsic"

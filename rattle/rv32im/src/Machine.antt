@@ -1,0 +1,224 @@
+-- An independent decoder and stepper for the emitted RV32IM subset.
+-- Entry is the first instruction in RAM. Only x0 has a fixed reset value.
+-- The certificate is parametric in every other register and stack word.
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleRV32.Assembler use base, stack_low, stack_top
+from RattleReference.Prelude use if◌then◌else◌
+from RattleReference.Tries use Trie, at, change, empty
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, beq, cond, not, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, get_or, map, none, some
+
+abbrev modulus : ℕ
+modulus = 4294967296
+
+abbrev reduce : ℕ → ℕ
+reduce n = n % modulus
+
+abbrev negative : ℕ → Bool
+negative n = leb 2147483648 n
+
+abbrev negate : ℕ → ℕ
+negate n = reduce (modulus - n)
+
+abbrev magnitude : ℕ → ℕ
+magnitude n = cond (negative n) (negate n) n
+
+abbrev signed_lt : ℕ → ℕ → Bool
+signed_lt a b = ltb (bit_xor a 2147483648) (bit_xor b 2147483648)
+
+abbrev sext : (width n : ℕ) → ℕ
+sext width n = if ltb n (2 ^ (width - 1)) then n else modulus - 2 ^ width + n
+
+abbrev signed_div : ℕ → ℕ → ℕ
+signed_div a b =
+    let q = magnitude a / magnitude b in
+    cond (eqb b 0) (modulus - 1) (cond (beq (negative a) (negative b)) q (negate q))
+
+abbrev signed_rem : ℕ → ℕ → ℕ
+signed_rem a b =
+    let r = magnitude a % magnitude b in cond (eqb b 0) a (cond (negative a) (negate r) r)
+
+abbrev arshift : ℕ → ℕ → ℕ
+arshift a k = sext (32 - k) (a / 2 ^ k)
+
+-- OP and OP-IMM reuse the same base ALU. Only the register form has
+-- SUB and the M extension. Reserved shift encodings have no successor.
+abbrev operation : (f g a b : ℕ) → Option ℕ
+operation f g a b =
+    let k = b % 32 in
+    if eqb f 0
+    then if eqb g 0 then some (reduce (a + b))
+      else if eqb g 1 then some (reduce (a * 2 ^ k))
+      else if eqb g 2 then some (cond (signed_lt a b) 1 0)
+      else if eqb g 3 then some (cond (ltb a b) 1 0)
+      else if eqb g 4 then some (bit_xor a b)
+      else if eqb g 5 then some (a / 2 ^ k)
+      else if eqb g 6 then some (bit_or a b)
+      else some (bit_and a b)
+    else if eqb f 32
+    then if eqb g 0 then some (reduce (modulus + a - b))
+      else if eqb g 5 then some (arshift a k)
+      else none
+    else if not (eqb f 1) then none
+    else if eqb g 0 then some (reduce (a * b))
+    else if eqb g 4 then some (signed_div a b)
+    else if eqb g 5 then some (cond (eqb b 0) (modulus - 1) (a / b))
+    else if eqb g 6 then some (signed_rem a b)
+    else if eqb g 7 then some (cond (eqb b 0) a (a % b))
+    else none
+
+abbrev immediate : (f g a n : ℕ) → Option ℕ
+immediate f g a n =
+    if eqb g 1 then only_if (eqb f 0) (reduce (a * 2 ^ (n % 32)))
+    else if eqb g 5
+    then if eqb f 0 then some (a / 2 ^ (n % 32))
+      else if eqb f 32 then some (arshift a (n % 32))
+      else none
+    else operation 0 g a (sext 12 n)
+
+abbrev branch : (g a b : ℕ) → Option Bool
+branch g a b =
+    if eqb g 0 then some (eqb a b)
+    else if eqb g 1 then some (not (eqb a b))
+    else if eqb g 4 then some (signed_lt a b)
+    else if eqb g 5 then some (not (signed_lt a b))
+    else if eqb g 6 then some (ltb a b)
+    else if eqb g 7 then some (leb b a)
+    else none
+
+-- Indices are register numbers and word offsets from stack_low. Unspecified
+-- words trap on read. 'unknown' catches reliance on pre-existing data while
+-- finding a candidate; the kernel then checks it for *all* initial contents.
+pub record Initial : Type 0 where
+  pub registers : ℕ → Option ℕ
+  pub memory : ℕ → Option ℕ
+
+abbrev pub unknown : Initial
+unknown = record { registers = λ _. none; memory = λ _. none }
+
+pub record State : Type 0 where
+  pub pc : ℕ
+  pub initial : Initial
+  pub regs : Trie ℕ
+  pub stack : Trie ℕ
+
+pub data Step : Type 0 where
+  next : State → Step
+  halt : ℕ → Step
+
+abbrev read : (ℕ → Option ℕ) → Trie ℕ → ℕ → Option ℕ
+read initial slots address = elim (at slots address) [
+  | [] ↦ map reduce (initial address)
+  | value ∷ _ ↦ some value
+]
+
+abbrev register : State → ℕ → Option ℕ
+register s = read s.initial.registers s.regs
+
+abbrev write : Trie ℕ → ℕ → ℕ → Trie ℕ
+write slots address value = change (λ _. [ value ]) slots address
+
+abbrev stack_word : State → ℕ → Bool
+stack_word s a = elim (register s 2) [
+  | some sp ↦ leb stack_low sp && leb sp a && ltb a stack_top && eqb (a % 4) 0
+  | none ↦ std.Bool.false
+]
+
+abbrev store : State → ℕ → ℕ → Option Step
+store state addr value =
+    if stack_word state addr
+    then some (next (record state { stack = write state.stack ((addr - stack_low) / 4) value }))
+    else if eqb addr 0x100000
+    then if eqb value 0x5555
+      then some (halt 0)
+      else only_if (eqb (value % 65536) 0x3333 && ltb 0 (value / 65536) && ltb (value / 65536) 256)
+          (halt (value / 65536))
+    else none
+
+abbrev dest : State → (pc rd value : ℕ) → Step
+dest s pc rd v =
+    next (record s { pc = reduce pc; regs = cond (eqb rd 0) s.regs (write s.regs rd (reduce v)) })
+
+abbrev field : (n start count : ℕ) → ℕ
+field n start count = n / 2 ^ start % 2 ^ count
+
+abbrev pub step : State → ℕ → Option Step
+step s w =
+    let pc = s.pc in
+    let after = pc + 4 in
+    let opcode = w % 128 in
+    let rd = field w 7 5 in
+    let a = register s (field w 15 5) in
+    let b = register s (field w 20 5) in
+    let f = field w 25 7 in
+    let g = field w 12 3 in
+    let n = w / 1048576 in
+    let put = λ (v : ℕ). some (dest s after rd v) in
+    if eqb opcode 0x37 then put (w / 4096 * 4096)
+    else if eqb opcode 0x33 then (do operation f g (← a) (← b) >>= put)
+    else if eqb opcode 0x13 then (do immediate f g (← a) n >>= put)
+    else if eqb opcode 0x03 && eqb g 2
+    then (do
+      let addr = reduce ((← a) + sext 12 n)
+      if stack_word s addr
+          then read s.initial.memory s.stack ((addr - stack_low) / 4) >>= put
+          else none)
+    else if eqb opcode 0x23 && eqb g 2
+    then (do
+      let addr = reduce ((← a) + sext 12 (f * 32 + rd))
+      store (record s { pc = after }) addr (← b))
+    else if eqb opcode 0x63
+    then (do
+      let offset = field w 31 1 * 4096 + field w 7 1 * 2048 + field w 25 6 * 32 + field w 8 4 * 2
+      take ← branch g (← a) (← b)
+      some (dest s (cond take (pc + sext 13 offset) after) 0 0))
+    else if eqb opcode 0x6f
+    then (let offset =
+          field w 31 1 * 1048576 + field w 12 8 * 4096 + field w 20 1 * 2048 + field w 21 10 * 2 in
+        some (dest s (pc + sext 21 offset) rd after))
+    else if eqb opcode 0x67 && eqb g 0
+    then (do let addr = reduce ((← a) + sext 12 n); some (dest s (addr / 2 * 2) rd after))
+    else none
+
+abbrev pub start : Initial → State
+start initial = record { pc = base; initial = initial; regs = write empty 0 0; stack = empty }
+
+-- Return (exit status, retired instructions, maximum allocated stack bytes).
+-- Include the finisher store, but not instructions in QEMU's reset ROM or
+-- the parking loop. Every successor must keep the stack aligned and in RAM.
+abbrev pub Report : Type 0
+Report = ℕ × ℕ × ℕ
+
+-- One architectural step, with no instruction budget or counters.
+abbrev pub advance : List ℕ → State → Option Step
+advance image s = do
+  w ← get_elem? image ((s.pc - base) / 4)
+  if leb base s.pc && ltb s.pc stack_low && eqb (s.pc % 4) 0 && ltb w modulus
+      then step s w
+      else none
+
+-- An uninitialized sp yields zero here, outside the stack region.
+abbrev pub sp_of : State → ℕ
+sp_of s = get_or (register s 2) 0
+
+abbrev pub valid_sp : State → Bool
+valid_sp s = leb stack_low (sp_of s) && leb (sp_of s) stack_top && eqb (sp_of s % 16) 0
+
+abbrev pub resume :
+    (more : ℕ → ℕ → State → Option Report) (count peak : ℕ) → State → Option Step → Option Report
+resume _ _ _ _ none = none
+resume more count peak s (some (next later)) =
+    cond (valid_sp later) (more (suc count) (max peak (stack_top - sp_of later)) later) none
+resume _ count peak s (some (halt status)) =
+    only_if (eqb (sp_of s) stack_top) (status, suc count, peak)
+
+abbrev pub execute : List ℕ → (fuel count peak : ℕ) → State → Option Report
+execute _ zero _ _ _ = none
+execute image (suc fuel) count peak s = resume (execute image fuel) count peak s (advance image s)
+
+abbrev pub run : Initial → List ℕ → ℕ → Option Report
+run initial image limit = execute image limit 0 0 (start initial)

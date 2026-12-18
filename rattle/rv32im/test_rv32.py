@@ -1,0 +1,214 @@
+"""Run the real reference frontend, AnTT checker and QEMU, without a C compiler."""
+
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import rv32
+
+
+class FirmwareTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.work = Path(tmp.name)
+        self.source = self.work / "input.rt"
+        self.out = self.work / "output"
+
+    def build(self, source, *args, error=None):
+        self.source.write_text(source, encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, rv32.HERE / "rv32.py", self.source, "-o", self.out, *args],
+            text=True, capture_output=True, timeout=120,
+        )
+        self.assertEqual(result.returncode, 1 if error else 0, result.stdout + result.stderr)
+        if error:
+            self.assertIn(error, result.stderr)
+        return result.stdout
+
+    def check(self, source, expected):
+        message = self.build(source, "--expect", str(expected), "--run")
+        self.assertIn(f"MIR = model = QEMU = {expected};", message)
+        stats = re.search(r"(\d+) bytes of stack, (\d+) instructions", message)
+        return tuple(map(int, stats.groups()))
+
+    def test_examples(self):
+        for name, expected in [("gcd", 21), ("crc8", 0xF4)]:
+            with self.subTest(name=name):
+                peak, count = self.check((rv32.HERE / f"examples/{name}.rt").read_text(), expected)
+                self.check_raw_boot(expected, peak, count)
+
+    def check_raw_boot(self, expected, peak, count):
+        # Bypass the ELF loader, one instruction per translation block. QEMU
+        # may still retire parking jumps while the finisher shuts it down.
+        cmd = [
+            *rv32.QEMU, "-accel", "tcg,one-insn-per-tb=on",
+            "-device", "loader,file=firmware.bin,addr=0x80000000,force-raw=on,cpu-num=0",
+            "-d", "cpu,nochain", "-D", "trace.log",
+        ]
+        proc = subprocess.run(cmd, cwd=self.out, capture_output=True, timeout=3)
+        self.assertEqual(proc.returncode, expected, proc.stderr)
+        trace = (self.out / "trace.log").read_text()
+        pcs = [int(x, 16) for x in re.findall(r"^\s*pc\s+([a-f0-9]+)", trace, re.M)]
+        sp = [int(x, 16) for x in re.findall(r"x2/sp\s+([a-f0-9]+)", trace)]
+        self.assertEqual(pcs[0], rv32.BASE)
+        raw = (self.out / "firmware.bin").read_bytes()
+        # Stop at the boot stub's sw t0,0(t1), ignoring any parking jumps.
+        stop = raw.index(struct.pack("<I", 0x00532023))
+        self.assertEqual(pcs.index(rv32.BASE + stop) + 1, count)
+        self.assertEqual(sp[count - 1], 0x80020000)
+        self.assertTrue(all(x % 16 == 0 for x in sp[1:count]))
+        self.assertEqual(0x80020000 - min(sp[1:count]), peak)
+
+    def test_widths_control_flow_and_abi(self):
+        cases = [
+            ("fn main() -> u8 { ((!0usize) >> 31) as u8 }", 1),
+            ("""fn pick(x: isize) -> u8 { match x { -1 => 1, _ => 0 } }
+                fn main() -> u8 { let n: isize = -2147483648; pick(n >> 31) }""", 1),
+            ("// ensures in a comment\nfn main() -> u8 { 0 }", 0),
+            ("fn main() -> u8 { !0u8 }", 255),
+            ("""fn tick() {}
+                fn main() -> u8 {
+                    tick();
+                    let spec = 5i8;
+                    if spec == 5 { return 25; }
+                    0
+                }""", 25),
+            ("""fn rem(x: i32, y: i32) -> i32 { x / y + x % y }
+                fn main() -> u8 {
+                    if rem(-31, 4) == -10 && (-7i16 >> 1) == -4 { 178 } else { 1 }
+                }""", 178),
+            ("""fn pick(x: i8) -> u8 { match x { -128 => 100, -1 => 43, _ => 2 } }
+                fn main() -> u8 { pick(-128) + pick(-1) + pick(4) }""", 145),
+            ("""fn f(n: u32) -> u32 { if n < 2 { 1 } else { n * f(n - 1) } }
+                fn main() -> u8 { (f(6) % 251) as u8 }""", 218),
+            ("""fn sum(a:u8,b:u8,c:u8,d:u8,e:u8,f:u8,g:u8,h:u8) -> u8 { a+b+c+d+e+f+g+h }
+                fn main() -> u8 { sum(1,2,3,4,5,6,7,8) }""", 36),
+        ]
+        for source, expected in cases:
+            with self.subTest(source=source):
+                self.check(source, expected)
+
+    def test_rejections_do_not_publish(self):
+        for expression in [
+            "12 / 0", "1u8 << 8", "300u16 as u8", "let x: u8; x",
+            "let x = 0xffffffffusize; (x + 1) as u8",
+        ]:
+            with self.subTest(expression=expression):
+                self.build("fn main() -> u8 { " + expression + " }", error="MIR fault")
+                self.assertFalse(self.out.exists())
+        for source, error in [
+            ("fn main() -> u8 { let x: usize = 0x100000000; (x & 255) as u8 }", "literal doesn't fit"),
+            ("fn main() -> u8 { loop {} }", "no MIR run"),
+            ("fn main() -> u8 { true + 1u8 }", "mismatched types"),
+            ("fn main() -> usize { 0 }", "main isn't a fn"),
+            ("fn main() -> u8 { 1u64 as u8 }", "wider than RV32"),
+            ("fn main() -> u8 ensures { result ≡ 2 } { 1 }", "contracts"),
+            ("fn main() -> u8 { fn f() -> u8 ensures { result ≡ 2 } { 1 } f() }", "nested"),
+            ("#[total] fn main() -> u8 { 1 }", "attributes"),
+            ("static X: u8 = 1; fn main() -> u8 { X }", "plain functions"),
+            ("fn main() -> u8 { let x = 7u8; let y = &x; *y }", "references"),
+            ("fn main() -> u8 { unsafe { 1 } }", "unsafe"),
+            ("fn main() -> u8 { prove! { impossible }; 1 }", "proofs"),
+            ("""fn f(a:u8,b:u8,c:u8,d:u8,e:u8,f:u8,g:u8,h:u8,i:u8) -> u8 { a }
+                fn main() -> u8 { f(1,2,3,4,5,6,7,8,9) }""", "eight arguments"),
+        ]:
+            with self.subTest(source=source):
+                self.build(source, error=error)
+                self.assertFalse(self.out.exists())
+
+    def test_machine_guards(self):
+        rv32.antt(rv32.HERE, "check", "src/Tests.antt")
+
+    def test_encoding_against_gnu_as(self):
+        # Let the GNU linker resolve PC-relative relocations. Exercise carries
+        # into LUI, the scattered J immediate, and the frame offset limits.
+        asm = [".text", ".global _start", "_start:"]
+        expressions = []
+        for n in (0, 1, 2047, 2048, 4095, 4096, 0x7FFFFFFF, 0x80000000,
+                  0x80000800, 0xFFFFF7FF, 0xFFFFF800, 0xFFFFFFFF):
+            asm.append(f"li a0,{n}")
+            expressions.append(f"li 10 {n}")
+        for delta in (-65532, -4096, -2048, -4, 4, 2044, 2048, 4096, 65532):
+            asm.append(f"jal ra,.{delta:+d}")
+            expressions.append(f"[ jal 1 65536 {65536 + delta} ]")
+        asm.extend(["addi sp,sp,-2032", "sw a7,2028(sp)", "lw t0,2028(sp)",
+                    "bgeu sp,t0,.+8", "remu t0,t0,t1", "jalr zero,0(ra)"])
+        expressions.append("[ addi 2 2 2064, sw 17 2 2028, lw 5 2 2028, over 7 2 5, "
+                           "alu 1 7 5 5 6, imm 0x67 0 0 1 0 ]")
+        (self.work / "code.s").write_text("\n".join(asm) + "\n")
+        for cmd in [
+            ["as", "-march=rv32im", "-mabi=ilp32", "-mno-relax", "code.s", "-o", "code.o"],
+            ["ld", "-m", "elf32lriscv", "--no-relax", "-Ttext", "0x80000000",
+             "code.o", "-o", "code.elf"],
+            ["objcopy", "-O", "binary", "code.elf", "code.bin"],
+        ]:
+            subprocess.run(["riscv64-unknown-elf-" + cmd[0], *cmd[1:]], cwd=self.work, check=True)
+        words = [w for (w,) in struct.iter_unpack("<I", (self.work / "code.bin").read_bytes())]
+        (self.work / "src").mkdir()
+        (self.work / "antt-project.json").write_text(rv32.project(self.work))
+        (self.work / rv32.MODULE).write_text(
+            "from RattleRV32.Encode use addi, alu, imm, jal, li, lw, over, sw\n"
+            "from RattleReference.Prelude use List, [], ℕ, ◌++◌, ◌∷◌\n"
+            "from std.Path use refl, ◌≡◌\n\n"
+            "abbrev encoded : List ℕ\nencoded = " + " ++ ".join(expressions) +
+            "\n\npub matches : encoded ≡ " + rv32.numbers(words) + "\nmatches = refl\n",
+            encoding="utf-8",
+        )
+        rv32.antt(self.work, "check", rv32.MODULE)
+
+    def test_verify_checks_each_artifact_and_the_source(self):
+        source = "fn main() -> u8 { 17 }"
+        self.check(source, 17)
+        self.build(source, "--verify", "--no-cache", "--run")
+        self.build(source, "--expect", "9", error="MIR returned 17")
+        self.build(source + " // different bytes", "--verify", error="Lib.antt differs")
+        for name in ["firmware.bin", "firmware.elf", "proof/src/Lib.antt", "proof/antt-project.json"]:
+            with self.subTest(name=name):
+                path = self.out / name
+                original = path.read_bytes()
+                changed = original[:-1] + bytes([original[-1] ^ 1])
+                path.write_bytes(changed)
+                self.build(source, "--verify", error=f"{name} differs")
+                self.assertEqual(path.read_bytes(), changed)
+                path.write_bytes(original)
+
+    def test_failed_publication_preserves_existing_image(self):
+        self.out.mkdir()
+        old = self.out / "firmware.bin"
+        old.write_bytes(b"previous build")
+        (self.out / "proof").symlink_to(self.work, target_is_directory=True)
+        self.build("fn main() -> u8 { 0 }", error="symlink")
+        self.assertEqual(old.read_bytes(), b"previous build")
+        self.assertFalse((self.work / "antt-project.json").exists())
+        self.assertFalse((self.out / "firmware.elf").exists())
+
+    def test_kernel_checks_even_dead_code_and_byte_order(self):
+        peak, count = self.check("fn main() -> u8 { 3 }", 3)
+        raw = (self.out / "firmware.bin").read_bytes()
+        proof = self.out / "proof"
+
+        def reject(words, binary, failed, elf=None):
+            cert = rv32.certificate(self.source.read_bytes(), words, binary,
+                                    elf or rv32.elf32(binary), 3, count, peak)
+            (proof / rv32.MODULE).write_text(cert, encoding="utf-8")
+            with self.assertRaisesRegex(rv32.Error, failed):
+                rv32.antt(proof, "check", rv32.MODULE)
+
+        image = [x for (x,) in struct.iter_unpack("<I", raw)]
+        reject(image, raw[:4][::-1] + raw[4:], "decoded")
+        elf = bytearray((self.out / "firmware.elf").read_bytes())
+        elf[24] ^= 4  # Change e_entry, preserving the segment bytes.
+        reject(image, raw, "segment", elf)
+        # The last word is after main's return. Even changing both representations
+        # consistently to a NOP must invalidate the proof of code generation.
+        reject(image[:-1] + [0x13], raw[:-4] + struct.pack("<I", 0x13), "emitted")
+        reject([0] + image[1:], bytes(4) + raw[4:], "executed")
+
+
+if __name__ == "__main__":
+    unittest.main()

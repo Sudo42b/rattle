@@ -1,0 +1,22 @@
+-- RV32IM, little-endian ILP32. No supervisor, MMU, threads or interrupts.
+from RattleLanguage.Target use Target, bits32, little_endian
+from std.Bool use false
+from std.Path use refl
+
+abbrev pub rv32im : Target
+rv32im = record {
+  pointer_size = bits32;
+  pointer_align = 4;
+  int_max_align = 16;
+  are_powers = (2, 4, refl, refl);
+  endianness = little_endian;
+  -- Target requires at least 4. The backend rejects *all* atomic operations:
+  -- the M extension provides multiply/divide, not A.
+  max_atomic_size = 4;
+  has_fetch = λ _ _. false;
+  page_size = 4096;
+  has_system_calls = false;
+  has_mapping = false;
+  has_threads = false;
+  has_thread_locals = false;
+}
