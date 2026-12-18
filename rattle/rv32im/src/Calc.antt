@@ -5,13 +5,15 @@ from Prim.Native.Nat use
     bit_and, bit_or, bit_xor, min, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleIntegers.Integer use eqb_ℤ, pos, ◌-ℤ◌
 use RattleLanguage.Syntax as M
+from RattleLanguage.Value use bool
 from RattleRV32.Storage use fits_word
-from RattleRV32.Word use Valid, modulus, word
+from RattleRV32.Word use Valid, bit, modulus, word
 from native.Bits use bit_and-le_left, bit_and-le_right, bit_or-lt-two-pow, bit_xor-lt-two-pow
-from native.Bool use ltb-eq-true_iff
+from native.Bool use eqb, leb, ltb, ltb-eq-true_iff
 from native.Nat use
-    div-le_self, div-lt_iff_lt-mul, lt_of_lt_of_le, mod-eq_of_lt, mod-lt, mul-le-mul, one-le-pow
-from std.Bool use false
+    add-zero, div-le_self, div-lt_iff_lt-mul, lt_of_lt_of_le, mod-eq_of_lt, mod-lt, mul-le-mul,
+    one-le-pow
+from std.Bool use Bool, false, not, true
 from std.Path use refl, ◌≡◌
 
 pub record Number : Type 0 where
@@ -163,3 +165,78 @@ mod _ (a b : Number) where
         value = record { n = a.n * b.n; cap = cap; below = below; fits = omega };
         correct = rw (fits_word (a.n * b.n) omega) refl;
       }
+
+-- A comparison has a boolean MIR result; its cast to u8 preserves the
+-- single bit that the target puts in the result register.
+pub record Comparison (a b : Number) : Type 0 where
+  pub op : M.BinaryOp
+  pub test : Bool
+  pub correct : Valid op a.n b.n (bool test)
+
+pub is_bit : (p : Bool) → bit p < 2
+is_bit true = omega
+is_bit false = omega
+
+abbrev pub flag : Bool → Number
+flag p = record { n = bit p; cap = 2; below = is_bit p; fits = omega }
+
+abbrev pub lt : ℕ → ℕ → Bool
+lt a b = ltb a b
+
+abbrev pub le : ℕ → ℕ → Bool
+le a b = leb a b
+
+abbrev pub gt : ℕ → ℕ → Bool
+gt a b = ltb b a
+
+abbrev pub ge : ℕ → ℕ → Bool
+ge a b = leb b a
+
+abbrev pub eq : ℕ → ℕ → Bool
+eq a b = eqb a b
+
+abbrev pub ne : ℕ → ℕ → Bool
+ne a b = not (eqb a b)
+
+mod _ (a b : Number) where
+  abbrev pub compare_lt : Comparison a b
+  compare_lt = record {
+    op = M.lt;
+    test = lt a.n b.n;
+    correct = rw (add-zero a.n, add-zero b.n) refl;
+  }
+
+  abbrev pub compare_le : Comparison a b
+  compare_le = record {
+    op = M.le;
+    test = le a.n b.n;
+    correct = rw (add-zero a.n, add-zero b.n) refl;
+  }
+
+  abbrev pub compare_gt : Comparison a b
+  compare_gt = record {
+    op = M.gt;
+    test = gt a.n b.n;
+    correct = rw (add-zero a.n, add-zero b.n) refl;
+  }
+
+  abbrev pub compare_ge : Comparison a b
+  compare_ge = record {
+    op = M.ge;
+    test = ge a.n b.n;
+    correct = rw (add-zero a.n, add-zero b.n) refl;
+  }
+
+  abbrev pub compare_eq : Comparison a b
+  compare_eq = record {
+    op = M.eq;
+    test = eq a.n b.n;
+    correct = rw (add-zero a.n, add-zero b.n) refl;
+  }
+
+  abbrev pub compare_ne : Comparison a b
+  compare_ne = record {
+    op = M.ne;
+    test = ne a.n b.n;
+    correct = rw (add-zero a.n, add-zero b.n) refl;
+  }

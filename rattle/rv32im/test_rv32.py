@@ -188,6 +188,16 @@ class FirmwareTests(unittest.TestCase):
         }"""
         self.build(source, "--input32", str(x), "--expect", str((x ^ (x >> 16)) % 251), "--run")
 
+    def test_word_comparisons_are_unsigned(self):
+        boundary = 0x80000000
+        for op, results in [("<", (1, 0, 0)), (">", (0, 0, 1)), ("<=", (1, 1, 0)),
+                            (">=", (0, 1, 1)), ("==", (0, 1, 0)), ("!=", (1, 0, 1))]:
+            with self.subTest(op=op):
+                source = f"fn main(x: u32) -> u8 {{ (x {op} 0x80000000) as u8 }}"
+                self.build(source, "--input32", hex(boundary), "--expect", str(results[1]))
+                for x, expected in zip([boundary - 1, boundary, boundary + 1], results):
+                    rv32.emulate(self.out, expected, x, 4)
+
     def test_a_passing_word_sample_is_insufficient(self):
         # All three expressions are defined at zero. Elsewhere they can fault.
         for expr, reason in [("x >> 23", "cannot prove u8 cast"),

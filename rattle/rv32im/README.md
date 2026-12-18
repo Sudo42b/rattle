@@ -87,6 +87,9 @@ The automatic proof covers a smaller fragment than byte input:
   multiplication when the bounds suffice. The [range rules](src/Calc.antt)
   are conservative. For example, `(x >> 23) as u8` fails even at sample
   zero, whereas `((x >> 23) & 255) as u8` works.
+- Unsigned comparisons `==`, `!=`, `<`, `<=`, `>`, `>=` followed by a cast
+  to `u8`. For example, `(x >= 0x80000000) as u8` returns 1 for the upper
+  half of the word range and 0 otherwise.
 - No input-dependent control flow or calls in the word proof. Use
   `--input` for byte programs with branches and loops. There is no
   fallback to certifying only the sample.
@@ -149,8 +152,8 @@ It covers the ten arithmetic and bitwise operators above and all six
 comparisons. It proves the result bits, PC advance and preservation of the
 rest of the state using the real assembler and decoder. [Block.antt](src/Block.antt)
 lifts those steps to an image at any valid PC. The word certificates use
-this theorem for arithmetic and [check the intervening instructions](src/Route.antt)
-from reset through the return to the [finisher](src/Exit.antt).
+this theorem for arithmetic and comparisons and [check the intervening
+instructions](src/Route.antt) from reset through the return to the [finisher](src/Exit.antt).
 [The Python generator](symbolic.py) proposes witnesses. An incorrect
 source trace, operand, bound, instruction address or result invalidates
 the proof.

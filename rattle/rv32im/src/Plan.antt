@@ -10,8 +10,8 @@ from std.Option use some
 pub data Hint : Type 0 where
   unsupported begin_block close binding : Hint
   storage unit_storage unit_literal finish : ℕ → Hint
-  save save_unit fetch literal signed copy narrow : ℕ → ℕ → Hint
-  mask combine toggle plus minus times divide remainder shl shr : ℕ → ℕ → ℕ → Hint
+  save save_unit fetch literal signed copy narrow predicate : ℕ → ℕ → Hint
+  mask combine toggle plus minus times divide remainder shl shr eq ne lt gt le ge : ℕ → ℕ → ℕ → Hint
 
 abbrev operation : M.BinaryOp → ℕ → ℕ → ℕ → Hint
 operation M.bit_and = mask
@@ -24,6 +24,12 @@ operation (M.div M.strict) = divide
 operation (M.rem M.strict) = remainder
 operation (M.shl M.strict) = shl
 operation (M.shr M.strict) = shr
+operation M.eq = eq
+operation M.ne = ne
+operation M.lt = lt
+operation M.gt = gt
+operation M.le = le
+operation M.ge = ge
 operation _ = λ _ _ _. unsupported
 
 abbrev value : ℕ → M.Rvalue → Hint
@@ -33,6 +39,7 @@ value i (M.operand (M.constant (M.int M.u32) n)) = literal i n
 value i (M.operand (M.constant (M.int M.i32) n)) = signed i n
 value i (M.load (M.deref (M.copy j) (M.int M.u32))) = fetch i j
 value i (M.cast (M.int M.u32) (M.int M.u8) (M.copy j)) = narrow i j
+value i (M.cast M.bool (M.int M.u8) (M.copy j)) = predicate i j
 value i (M.binary op (M.int M.u32) (M.copy j) (M.copy k)) = operation op i j k
 value _ _ = unsupported
 

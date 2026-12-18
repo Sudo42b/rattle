@@ -11,16 +11,17 @@ from RattleLanguage.Operators use binary_mode, binary_value
 from RattleLanguage.Options use is_some
 from RattleLanguage.Proofs.Bytes use Agree
 use RattleLanguage.Syntax as M
-from RattleLanguage.Value use Pointer, Value, int, ptr, unit
+from RattleLanguage.Value use Pointer, Value, bool, int, ptr, unit
 from RattleMachine.World use World
+from RattleRV32.Calc use is_bit
 from RattleRV32.Effects use Eval, ready
 use RattleRV32.Storage as A
 from RattleRV32.Storage use OK, after, bytes, context, place, read_at
 use RattleRV32.Straight as S
 from RattleRV32.Target use rv32im
-from RattleRV32.Word use Valid, modulus, word
+from RattleRV32.Word use Valid, bit, modulus, word
 from native.List use get_elem?
-from std.Bool use false, true
+from std.Bool use Bool, false, true
 from std.List use List
 from std.Option use some
 from std.Path use refl, ◌≡◌
@@ -165,6 +166,26 @@ mod _ (e : Environment) (s : Frame) where
       assign i (M.binary op (M.int M.u32) (M.copy j) (M.copy k)) (word n) s.world (M.int M.u32) refl
         found (A.typed_word e.base n hn)
         (rw (left, A.typed_word e.base a ha, rhs, amount, ok, mode) ready)
+
+  abbrev pub compare : (i j k : ℕ) (op : M.BinaryOp) (a b : ℕ) (test : Bool)
+      → get_elem? e.types i ≡ some M.bool
+      → s.locals j ≡ some (word a)
+      → s.locals k ≡ some (word b)
+      → a < modulus
+      → binary_mode op ≡ M.strict
+      → Valid op a b (bool test)
+      → Step e s
+  compare i j k op a b test found left rhs ha mode ok =
+      assign i (M.binary op (M.int M.u32) (M.copy j) (M.copy k)) (bool test) s.world M.bool refl
+        found refl (rw (left, A.typed_word e.base a ha, rhs, ok, mode) ready)
+
+  abbrev pub predicate : (i j : ℕ) (test : Bool)
+      → get_elem? e.types i ≡ some (M.int M.u8)
+      → s.locals j ≡ some (bool test)
+      → Step e s
+  predicate i j test found source =
+      assign i (M.cast M.bool (M.int M.u8) (M.copy j)) (A.byte (bit test)) s.world (M.int M.u8) refl
+        found (A.typed_byte e.base (bit test) (omega (is_bit test))) (rw source ready)
 
   abbrev pub unit_literal : (i : ℕ) → get_elem? e.types i ≡ some M.unit → Step e s
   unit_literal i found =

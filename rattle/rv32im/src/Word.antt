@@ -24,7 +24,7 @@ from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 abbrev pub word : ℕ → Value
 word a = int M.u32 (pos a)
 
-abbrev bit : Bool → ℕ
+abbrev pub bit : Bool → ℕ
 bit b = cond b 1 0
 
 abbrev pub bits : Value → Option ℕ

@@ -25,6 +25,7 @@ from RattleReference.Prelude use true
 """
 
 WORDS = 2**32
+COMPARISONS = {"eq", "ne", "lt", "gt", "le", "ge"}
 BINARY = {"mask", "combine", "toggle", "plus", "minus", "times", "divide", "remainder", "shl", "shr"}
 
 
@@ -40,6 +41,7 @@ class Value:
     loads: int = 0
     kind: str = "u32"
     copies: int = 0
+    predicate: str | None = None
 
     def loaded(self):
         return replace(self, loads=self.loads + 1)
@@ -60,9 +62,9 @@ def hints(outline):
         args = tuple(map(int, args.split()))
         if op == "unsupported":
             raise Unsupported("word proof supports straight-line u32 expressions ending in a u8 cast")
-        if op in BINARY:
+        if op in BINARY | COMPARISONS:
             arity = 3
-        elif op in {"save", "save_unit", "fetch", "literal", "signed", "copy", "narrow"}:
+        elif op in {"save", "save_unit", "fetch", "literal", "signed", "copy", "narrow", "predicate"}:
             arity = 2
         elif op in {"storage", "unit_storage", "unit_literal", "finish"}:
             arity = 1
@@ -133,7 +135,7 @@ def operators(words):
         if inst & 127 == 0x6f and inst & (1 << 31):
             skipped += 1
         if inst & 127 == 0x33:
-            yield pc - entry + 4 - skipped, inst
+            yield pc - entry + 4 - skipped, pc
 
 
 class Builder:
@@ -141,6 +143,7 @@ class Builder:
         self.values = {0: Value("v0", WORDS, loads=1)}
         self.pointers = {}
         self.memory = {}
+        self.words = words
         self.instructions = operators(words)
         self.executed = 0
         self.path = "(R.boot image (supply s x))"
@@ -208,7 +211,8 @@ class Builder:
         self.step(f"T.binary e {self.state} {i} {j} {k} {calc}.op M.{b.kind} {args} "
                   f"refl refl refl (C.small {a.name}) (C.small {name}) refl refl {calc}.correct")
 
-        count, inst = next(self.instructions)
+        count, pc = next(self.instructions)
+        inst = self.words[pc]
         start, end = f"before{calc}", f"after{calc}"
         self.route.extend([
             f"    let {start} = R.forward {self.path} {count - self.executed} refl in",
@@ -219,7 +223,37 @@ class Builder:
         self.executed = count + 1
         self.path = end
 
+    def compare(self, op, i, j, k):
+        a, b = self.values[j], self.values[k]
+        calc = f"c{len(self.answer)}"
+        self.math.extend(["", f"  abbrev {calc} : C.Comparison {a.name} {b.name}",
+                          f"  {calc} = C.compare_{op} {a.name} {b.name}"])
+        test = f"{calc}.test"
+        name = self.number(f"RattleRV32.Word.bit (C.{op} {a.name} {b.name})", f"C.flag {test}")
+        self.values[i] = Value(name, 2, kind="bool", predicate=test)
+        args = f"{a.name}.n {b.name}.n {test}"
+        self.step(f"T.compare e {self.state} {i} {j} {k} {calc}.op {args} "
+                  f"refl refl refl (C.small {a.name}) refl {calc}.correct")
+
+        count, pc = next(self.instructions)
+        length = 1 if op in {"lt", "gt"} else 2
+        instructions = "[ " + ", ".join(map(str, self.words[pc:pc + length])) + " ]"
+        if op == "ne":  # XOR and SLTU are both OP instructions.
+            next(self.instructions)
+        loaded = "(refl, tt)" if length == 1 else "(refl, (refl, tt))"
+        start, end = f"before{calc}", f"after{calc}"
+        self.route.extend([
+            f"    let {start} = R.forward {self.path} {count - self.executed} refl in",
+            f"    let {end} = R.compare {start} {calc}.op {instructions} {args} refl {loaded}",
+            f"        {a.register()} {b.register()}",
+            f"        (C.small {a.name}) (C.small {b.name}) {calc}.correct refl in",
+        ])
+        self.executed = count + length
+        self.path = end
+
     def emit(self, op, args):
+        if op in COMPARISONS:
+            return self.compare(op, *args)
         if op in BINARY:
             return self.binary(op, *args)
         if op == "unit_storage":
@@ -259,6 +293,12 @@ class Builder:
             self.values[i] = v.loaded()
             self.step(f"T.fetch {args} {self.pointers[j]} {v.name}.n (C.small {v.name}) "
                       "refl refl (refl, refl) (A.agree _ _ refl refl refl refl)")
+        elif op == "predicate":
+            v = self.values[j]
+            if v.predicate is None:
+                raise Unsupported("expected a comparison before the boolean cast")
+            self.values[i] = replace(v, kind="u8", copies=1)
+            self.step(f"T.predicate {args} {v.predicate} refl refl")
         elif op == "narrow":
             v = self.values[j]
             if v.cap > 256:
@@ -288,10 +328,12 @@ class Builder:
             f"    P.sound m x {v.name}.n hx (C.octet {v.name} omega) {trace} {local}",
             "      (lower source tt) refl (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)",
         ])
+        returned = (f"Exit.predicate {v.copies} {v.predicate}" if v.predicate else
+                    f"Exit.narrow {v.loads} {v.copies} {v.name}.n h")
         self.route.extend([
             f"    let last = R.forward {self.path} {count - self.executed} refl in",
             f"    let h = C.octet {v.name} omega in",
-            f"    Exit.returns last {v.name}.n h refl (Exit.narrow {v.loads} {v.copies} {v.name}.n h) refl",
+            f"    Exit.returns last {v.name}.n h refl ({returned}) refl",
         ])
         self.answer.append(f"    {v.name}")
         answer, math, source, target = ("\n".join(xs) for xs in

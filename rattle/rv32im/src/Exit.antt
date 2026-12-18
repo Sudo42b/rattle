@@ -5,11 +5,11 @@ from RattleRV32.Inputs use target_ok, target_sound
 from RattleRV32.Machine use Initial, Report, register, run, write
 from RattleRV32.Route use Cursor, Path, clean, resume, wrap
 from RattleRV32.Scalar use a0
-from RattleRV32.Word use modulus
+from RattleRV32.Word use bit, modulus
 from native.Bits use bit_and-two-pow-sub-one
 from native.Bool use all_below, eqb, of_all_below
 from native.Nat use mod-eq_of_lt
-from std.Bool use Bool, cond, true
+from std.Bool use Bool, cond, false, true
 from std.List use List
 from std.Option use get_or, some
 from std.Path use refl, sym, ◌∙◌, ◌≡◌
@@ -69,3 +69,9 @@ narrow loads (suc copies) n h =
     rw (narrow loads copies n h, bit_and-two-pow-sub-one 8 n, mod-eq_of_lt h, mod-eq_of_lt h32,
         mod-eq_of_lt h32)
       refl
+
+-- The boolean result is normalized to a single bit before the byte cast.
+pub predicate :
+    (copies : ℕ) (b : Bool) → copied 0 copies (bit_and (bit b) 1 % modulus % modulus) ≡ bit b
+predicate copies true = narrow 0 copies 1 omega
+predicate copies false = narrow 0 copies 0 omega

@@ -2,13 +2,15 @@
 -- kernel computes ordinary fetch/decode/execute steps, including SP checks.
 from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌
 use RattleLanguage.Syntax as M
+from RattleLanguage.Value use Value, bool
 from RattleRV32.Assembler use stack_top
-from RattleRV32.Block use Steps, done, more, selected
+from RattleRV32.Block use Loaded, Steps, done, more, selected
 from RattleRV32.Machine use
-    Initial, Report, State, Step, advance, execute, fetch, halt, next, register, run, sp_of, start,
+    Initial, Report, State, Step, advance, execute, halt, next, register, run, sp_of, start,
     valid_sp
 from RattleRV32.Scalar use t0, t1
-from RattleRV32.Word use Valid, after, code, modulus, word
+from RattleRV32.Word use Valid, after, bit, bits, code, modulus, word
+from native.List use length
 from native.Nat use add-zero, mod-eq_of_lt
 from std.Bool use Bool, false, true
 from std.List use List, [], ◌∷◌
@@ -82,30 +84,25 @@ mod _ (image : List ℕ) where
           let (aligned, final) = pass (valid_sp t) (walk n (move c t)) rest in
           recurse (move c t) d (extend i c t prefix ok aligned) final
 
-abbrev Inversion : List ℕ → State → List ℕ → State → Type 0
-Inversion image s [] t = s ≡ t
-Inversion image s [ _ ] t = advance image s ≡ some (next t)
-Inversion _ _ _ _ = Unit
-
-invert : {image : List ℕ} {s t : State} {ws : List ℕ} → Steps image s ws t → Inversion image s ws t
-invert done = refl
-invert (more {rest = []} _ ok tail) = ok ∙ ap (λ t. some (next t)) (invert tail)
-invert (more {rest = _ ∷ _} _ _ _) = tt
-
-pub instruction : (image : List ℕ) (s : State) (op : M.BinaryOp) (w a b n : ℕ)
-    → code op ≡ some [ w ]
-    → fetch image s.pc ≡ some w
-    → register s t0 ≡ some a
-    → register s t1 ≡ some b
-    → a < modulus
-    → b < modulus
-    → n < modulus
-    → Valid op a b (word n)
-    → advance image s ≡ some (next (after s [ w ] n))
-instruction image s op w a b n made loaded left right ha hb hn ok =
-    let (v, repr, steps) =
-      selected image [ w ] s op a b (word n) made (loaded, tt) left right ha hb ok in
-    let exact : n ≡ v = sym (mod-eq_of_lt hn) ∙ some-injective _ _ repr in rw exact (invert steps)
+-- A checked walk through a selected block must end in the same state,
+-- even when it takes several instructions to implement the operation.
+mod _ (image : List ℕ) where
+  pub destination_state : {ws : List ℕ} {s t : State}
+      → Steps image s ws t
+      → (c d : Cursor) → c.state ≡ s
+      → walk image (length ws) c ≡ some d
+      → d.state ≡ t
+  destination_state done c d at_start eq =
+      ap (λ cursor. cursor.state) (sym (some-injective _ _ eq)) ∙ at_start
+  destination_state (more {t} {rest} _ step tail) c d at_start eq =
+      let next_walk = rw (at_start, step) at eq in
+      destination_state tail (move c t) d refl (passed (valid_sp t) _ next_walk)
+    where
+      passed : (b : Bool) (final : Option Cursor)
+          → elim b [ true ↦ final | false ↦ none ] ≡ some d
+          → final ≡ some d
+      passed true _ ok = ok
+      passed false _ bad = absurd (none-ne-some _ bad)
 
 abbrev pub wrap : ℕ → ℕ → ℕ
 wrap zero x = x
@@ -136,21 +133,55 @@ mod _ {image : List ℕ} {i : Initial} (path : Path image i) where
     covered = follow image i n path.cursor _ path.covered ok;
   }
 
+  abbrev pub block : (op : M.BinaryOp) (ws : List ℕ) (a b n : ℕ) (v : Value)
+      → code op ≡ some ws
+      → Loaded image path.cursor.state.pc ws
+      → register path.cursor.state t0 ≡ some a
+      → register path.cursor.state t1 ≡ some b
+      → a < modulus
+      → b < modulus
+      → bits v ≡ some n
+      → Valid op a b v
+      → walk image (length ws) path.cursor ≡ some (destination image (length ws) path.cursor)
+      → Path image i
+  block op ws a b n v made loaded left right ha hb repr ok walked =
+      let (m, found, steps) =
+        selected image ws path.cursor.state op a b v made loaded left right ha hb ok in
+      let next_cursor = destination image (length ws) path.cursor in
+      let state_ok : next_cursor.state ≡ after path.cursor.state ws n =
+        destination_state image steps path.cursor next_cursor refl walked
+        ∙ ap (after path.cursor.state ws) (some-injective _ _ (sym found ∙ repr)) in
+      record {
+        cursor = record next_cursor { state = after path.cursor.state ws n };
+        covered =
+            subst (λ s. Covered image i (record next_cursor { state = s })) state_ok
+              (forward (length ws) walked).covered;
+      }
+
   abbrev pub apply : (op : M.BinaryOp) (w a b n : ℕ)
       → code op ≡ some [ w ]
-      → fetch image path.cursor.state.pc ≡ some w
+      → RattleRV32.Machine.fetch image path.cursor.state.pc ≡ some w
       → register path.cursor.state t0 ≡ some a
       → register path.cursor.state t1 ≡ some b
       → a < modulus
       → b < modulus
       → n < modulus
       → Valid op a b (word n)
-      → valid_sp (after path.cursor.state [ w ] n) ≡ true
+      → walk image 1 path.cursor ≡ some (destination image 1 path.cursor)
       → Path image i
-  apply op w a b n made loaded left right ha hb hn ok aligned = record {
-    cursor = move path.cursor (after path.cursor.state [ w ] n);
-    covered =
-        extend image i path.cursor (after path.cursor.state [ w ] n) path.covered
-          (instruction image path.cursor.state op w a b n made loaded left right ha hb hn ok)
-          aligned;
-  }
+  apply op w a b n made loaded left right ha hb hn ok =
+      block op [ w ] a b n (word n) made (loaded, tt) left right ha hb (ap some (mod-eq_of_lt hn))
+        ok
+
+  abbrev pub compare : (op : M.BinaryOp) (ws : List ℕ) (a b : ℕ) (test : Bool)
+      → code op ≡ some ws
+      → Loaded image path.cursor.state.pc ws
+      → register path.cursor.state t0 ≡ some a
+      → register path.cursor.state t1 ≡ some b
+      → a < modulus
+      → b < modulus
+      → Valid op a b (bool test)
+      → walk image (length ws) path.cursor ≡ some (destination image (length ws) path.cursor)
+      → Path image i
+  compare op ws a b test made loaded left right ha hb ok =
+      block op ws a b (bit test) (bool test) made loaded left right ha hb refl ok
