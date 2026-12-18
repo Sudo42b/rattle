@@ -14,6 +14,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 RATTLE = HERE.parent
 BASE = 0x80000000
+MAILBOX = 0x80020000
 FUEL = 100_000
 STEP_LIMIT = "10000000000"
 MODULE = Path("src/Lib.antt")
@@ -76,42 +77,70 @@ source = {numbers(source)}
 """
 
 
-def candidate(work, source):
+UNIT = r"(?:tt(?:\s*\{0\})?|record\s*\{\})"
+ACCEPT = r"(?:\w+\.)*accepted\s+"
+REFUSE = r"(?:\w+\.)*refused\s+"
+
+
+def check_failure(text, prefix=""):
+    failure = re.fullmatch(REFUSE + r"(.*)", text, re.S)
+    if failure:
+        reason = failure[1]
+        detail = re.fullmatch(r'\((?:\w+\.)*invalid "(.*)"\)', reason)
+        raise Error(prefix + (detail[1] if detail else reason))
+
+
+def candidate(work, source, byte_input):
+    signature = "byte_input" if byte_input else "closed"
     (work / MODULE).write_text(
         "from RattleReference.Prelude use Outcome\n"
-        "from RattleRV32.Verify use candidate\n" + inputs(source) +
-        "\nabbrev pub reply : Outcome ((ℕ × ℕ × ℕ × List ℕ) × Unit)\n"
-        f"reply = candidate source {FUEL}\n", encoding="utf-8",
+        "from RattleRV32.Verify use survey\n"
+        "from RattleRV32.Machine use Report\n"
+        f"from RattleRV32.Target use {signature}\n" + inputs(source) +
+        "\nabbrev pub reply : Outcome ((List ℕ × List (Outcome (Report × Unit))) × Unit)\n"
+        f"reply = survey {signature} source {FUEL} tt\n", encoding="utf-8",
     )
     reply = antt(work, "nf", "--whole", MODULE, "reply")
-    if ".refused " in reply:
-        reason = reply.split(".refused ", 1)[1]
-        detail = re.fullmatch(r'\((?:\w+\.)*invalid "(.*)"\)', reason)
-        raise Error(detail[1] if detail else reason)
+    check_failure(reply)
     match = re.fullmatch(
-        r"(?:\w+\.)*accepted\s+\(\((\d+),\s*(\d+),\s*(\d+),\s*"
-        r"((?:\d+\s*∷\s*)+)\[\]\),\s*(?:tt(?:\s*\{0\})?|record\s*\{\})\)",
-        reply,
+        ACCEPT + r"\(\(((?:\d+\s*∷\s*)+)\[\],\s*(.+)\s*∷\s*\[\]\),\s*" + UNIT + r"\)",
+        reply, re.S,
     )
     if not match:
         raise Error(f"unexpected AnTT output: {reply[:120]} ... {reply[-80:]}")
-    status, count, peak = map(int, match.groups()[:3])
-    words = [int(n) for n in re.findall(r"\d+", match[4])]
-    if not 0 < count <= FUEL or peak > 65536 or peak % 16:
-        raise Error("invalid execution statistics")
-    if status > 255 or len(words) > 16384 or max(words) >= 2**32:
-        raise Error("invalid status or instruction image")
-    return status, count, peak, words
+    words = [int(n) for n in re.findall(r"\d+", match[1])]
+    if len(words) > 16384 or max(words) >= 2**32:
+        raise Error("invalid instruction image")
+    reports = []
+    for i, item in enumerate(match[2].split("∷")):
+        check_failure(item.strip(), f"input {i}: " if byte_input else "")
+        row = re.fullmatch(
+            ACCEPT + r"\(\((\d+),\s*(\d+),\s*(\d+)\),\s*" + UNIT + r"\)", item.strip(),
+        )
+        if not row:
+            raise Error(f"unexpected AnTT report: {item[:120]}")
+        status, count, peak = map(int, row.groups())
+        if status > 255 or not 0 < count <= FUEL or peak > 65536 or peak % 16:
+            raise Error("invalid execution report")
+        reports.append((status, count, peak))
+    if len(reports) != (256 if byte_input else 1):
+        raise Error("incomplete execution reports")
+    return words, reports
 
 
-def certificate(source, words, raw, elf, status, count, peak):
-    return (
+def certificate(source, words, raw, elf, status, count, peak, reports=None):
+    imports = """from RattleRV32.Frontend use lower
+from RattleRV32.Verify use agrees, generated, observed, permitted, refines, validate
+from RattleRV32.Source use result
+from RattleRV32.Machine use Initial, run
+""" if reports is None else """from Prim.Native.Nat use ◌<◌
+from RattleRV32.Inputs use agrees, checked, generated, lower, permitted, refines, validate
+from RattleRV32.Machine use Initial, Report, supply
+from RattleReference.Prelude use length, true
+"""
+    common = (
         "from RattleRV32.Parsing use parser\n"
-        "from RattleRV32.Frontend use lower\n"
-        "from RattleRV32.Loader use Boots, decode, payload\n"
-        "from RattleRV32.Verify use agrees, generated, observed, permitted, refines, validate\n"
-        "from RattleRV32.Source use result\n"
-        "from RattleRV32.Machine use Initial, run\n"
+        "from RattleRV32.Loader use Boots, decode, payload\n" + imports +
         "from RattleReference.Prelude use accepted, some\n"
         "from std.Path use refl, ◌≡◌\n" + inputs(source) + f"""
 abbrev pub image : List ℕ
@@ -127,15 +156,37 @@ emitted : generated source ≡ accepted (image, tt)
 unfolding parser
 emitted = refl
 
-ran : observed (lower source tt) ≡ some (result {status}, [])
-unfolding parser
-ran = refl
-
 segment : payload elf ≡ some binary
 segment = refl
 
 decoded : decode binary ≡ some image
 decoded = refl
+
+"""
+    )
+    if reports is not None:
+        rows = numbers(reports)
+        return common + f"""abbrev pub table : List Report
+table = {rows}
+
+complete : length table ≡ 256
+complete = refl
+
+tested : (s : Initial) → checked source image binary elf table s ≡ true
+unfolding parser
+tested s = refl
+
+pub valid : agrees source image binary elf table
+valid = validate source image binary elf table emitted segment decoded complete tested
+
+pub refinement : (s : Initial) (i : ℕ) → i < 256
+    → (n : ℕ) → Boots elf (supply s i) n → permitted (lower source tt) i n
+refinement = refines source image binary elf table valid
+"""
+
+    return common + f"""ran : observed (lower source tt) ≡ some (result {status}, [])
+unfolding parser
+ran = refl
 
 executed : (initial : Initial) → run initial image {count} ≡ some ({status}, {count}, {peak})
 executed initial = refl
@@ -146,7 +197,6 @@ valid = validate source image binary elf {status} {count} {peak} emitted ran seg
 pub refinement : (initial : Initial) (n : ℕ) → Boots elf initial n → permitted (lower source tt) n
 refinement = refines source image binary elf {status} {count} {peak} valid
 """
-    )
 
 
 def elf32(code):
@@ -165,10 +215,16 @@ def elf32(code):
     return payload.ljust(sections, b"\0") + bytes(40) + text + shstrtab
 
 
-def emulate(work, expected):
+def boot_input(value):
+    if value is None:
+        return []
+    return ["-device", f"loader,addr={MAILBOX:#x},data={value},data-len=1"]
+
+
+def emulate(work, expected, value=None):
     trace = work / "guest-errors.log"
     proc = subprocess.run([
-        *QEMU, "-kernel", work / "firmware.elf", "-d", "guest_errors", "-D", trace,
+        *QEMU, *boot_input(value), "-kernel", work / "firmware.elf", "-d", "guest_errors", "-D", trace,
     ], timeout=10, capture_output=True, text=True)
     errors = trace.read_text() if trace.exists() else "QEMU did not create a guest log"
     if proc.returncode != expected or proc.stderr or errors:
@@ -203,12 +259,15 @@ def execute(args):
         work = Path(tmp)
         (work / "src").mkdir()
         (work / "antt-project.json").write_text(project(work), encoding="utf-8")
-        status, count, peak, words = candidate(work, source)
+        byte_input = args.input is not None
+        words, reports = candidate(work, source, byte_input)
+        status, count, peak = reports[args.input if byte_input else 0]
         if args.expect is not None and status != args.expect:
             raise Error(f"expected main to return {args.expect}, MIR returned {status}")
         raw = struct.pack(f"<{len(words)}I", *words)
         elf = elf32(raw)
-        proof = certificate(source, words, raw, elf, status, count, peak)
+        proof = certificate(source, words, raw, elf, status, count, peak,
+                            reports if byte_input else None)
         (work / MODULE).write_text(proof, encoding="utf-8")
         antt(work, "check", MODULE, cold=args.no_cache)
         (work / "firmware.elf").write_bytes(elf)
@@ -227,10 +286,11 @@ def execute(args):
                 if (output / name).read_bytes() != contents:
                     raise Error(f"{name} differs from the checked build")
         if args.run:
-            emulate(work, status)
+            emulate(work, status, args.input)
         if not args.verify:
             publish(output, files, args.source)
-        print(f"{args.source}: RV32IM, {len(raw)} bytes, {peak} bytes of stack, "
+        mode = f"all 256 inputs certified, input {args.input}, " if byte_input else ""
+        print(f"{args.source}: RV32IM, {mode}{len(raw)} bytes, {peak} bytes of stack, "
               f"{count} instructions, MIR = model"
               f"{' = QEMU' if args.run else ''} = {status}; checked {output}")
 
@@ -244,8 +304,10 @@ def expected_status(value):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", type=Path, help="single .rt file with fn main() -> u8")
+    parser.add_argument("source", type=Path, help="single .rt file with main returning u8")
     parser.add_argument("-o", "--output", type=Path, required=True, help="artifact directory")
+    parser.add_argument("--input", type=expected_status, metavar="U8",
+                        help="certify every u8 input and select this byte for --expect and --run")
     parser.add_argument("--expect", type=expected_status, metavar="U8",
                         help="required return value of main (decimal or 0x-prefixed)")
     parser.add_argument("--run", action="store_true", help="also execute the ELF in QEMU")

@@ -4,9 +4,11 @@ from Rattle.limits.specs.TheConstants use
 from Rattle.syntax.specs.Ast use Ast, Sort
 use Rattle.syntax.specs.Grammar
 from RattleDenotation.Program use Program
+use RattleLanguage.Syntax as M
 from RattleLanguage.Syntax use Function
-from RattleRV32.Target use rv32im
+from RattleRV32.Target use Entry, byte_input, closed, rv32im
 from RattleReference.Encoding.BuiltIn use Definition, of_code
+from RattleReference.Names.Crates use main_of
 from RattleReference.Names.Declarations use Written, parse_items
 from RattleReference.Prelude use
     Bool, List, Result, Text, [], expect, false, for_each, invalid, none, pure, require, some, text,
@@ -17,6 +19,7 @@ from RattleReference.Program.Linking use link, no_crates_for
 pub record App : Type 0 where
   pub program : Program
   pub entry : ℕ
+  pub signature : Entry
   pub code : List (ℕ × Function)
 
 abbrev code_of : Definition → Result (ℕ × Function)
@@ -88,8 +91,12 @@ standalone
           "expected scalar functions without nested items, proofs, references or unsafe code"
 standalone _ = invalid "expected plain functions without contracts, attributes or generics"
 
-abbrev pub lower : Text → Result App
-lower source = do
+abbrev byte_entry : Function → Result Unit
+byte_entry record { parameters = [ M.int M.u8 ]; result = M.int M.u8; .. } = pure tt
+byte_entry _ = invalid "expected fn main(input: u8) -> u8"
+
+abbrev pub lower_for : Entry → Text → Result App
+lower_for signature source = do
   for_each (← parse_items source) standalone
   let empty =
       no_crates_for rv32im (record { max_type_depth = DEFAULT_TYPE_DEPTH })
@@ -98,6 +105,16 @@ lower source = do
       compile_crate empty (record { name = text "core"; dependencies = []; files = [ ([], []) ] })
   crates ←
       compile_crate core (record { name = text "app"; dependencies = []; files = [ ([], source) ] })
-  entry ← main_id crates
+  let program = link (λ _. none) crates
+  entry ← elim signature [
+    | closed ↦ main_id crates
+    | byte_input ↦ do
+      entry ← main_of crates.items
+      byte_entry (← expect "main isn't a function" (program.functions entry.id))
+      pure entry.id
+  ]
   code ← try_map crates.definitions code_of
-  pure (record { program = link (λ _. none) crates; entry = entry; code = code })
+  pure (record { program = program; entry = entry; signature = signature; code = code })
+
+abbrev pub lower : Text → Result App
+lower = lower_for closed

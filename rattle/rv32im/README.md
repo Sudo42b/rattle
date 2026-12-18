@@ -18,6 +18,7 @@ QEMU 8.2.2. From the repository root:
 cd rattle/rv32im
 python3 rv32.py examples/gcd.rt -o ../build/rv32im/gcd --expect 21 --run
 python3 rv32.py examples/crc8.rt -o ../build/rv32im/crc8 --expect 0xf4 --run
+python3 rv32.py examples/gray.rt -o ../build/rv32im/gray --input 0x80 --expect 0xc0 --run
 ```
 
 The driver finds `antt/target/release/antt` or `antt` on PATH. Set `ANTT`
@@ -27,6 +28,7 @@ to override it. Building the self-hosted compiler is unnecessary.
 | --- | ---: | ---: | ---: | ---: |
 | [Euclid: gcd(1071, 462)](examples/gcd.rt) | 21 | 572 B | 272 B | 281 |
 | [CRC-8/SMBUS of `123456789`](examples/crc8.rt) | 244 (0xf4) | 1,360 B | 528 B | 2,520 |
+| [Gray code, byte input](examples/gray.rt) | `x ^ (x >> 1)` | 228 B | 96 B | 48 or 50 |
 
 Counts start at the image's first instruction and include the exit store.
 They exclude the reset ROM and the parking loop. These are instruction
@@ -38,6 +40,23 @@ with the original source bytes, words, raw bytes, ELF file bytes and checked cla
 `--expect` requires a particular return value. `--run` also boots the ELF in
 QEMU and compares its exit status before writing the files. The driver
 returns zero on agreement, even for a nonzero guest result.
+
+## Supplying a byte at boot
+
+With `--input`, the entry point is `fn main(input: u8) -> u8`. The boot
+loader places a byte at `0x80020000`, just above the stack. The stub reads
+it with `lbu` into a0. The image and its proof are identical for every
+choice of input. Try a different value on the existing image:
+
+```sh
+python3 rv32.py examples/gray.rt -o ../build/rv32im/gray --verify --input 0xff --expect 0x80 --run
+```
+
+The selected input affects only the displayed report, `--expect` and the
+QEMU run. A fault or a timeout for **any** of the 256 inputs rejects the
+build. The [input proof](src/Inputs.antt) checks all 256 reports in AnTT,
+then uses `of_all_below` to prove the claim for an arbitrary byte. The proof
+contains the table of results; the firmware computes its answer directly.
 
 ## Check an existing image
 
@@ -59,6 +78,7 @@ The tests compare boundary encodings with GNU `as` and `ld`, boot the flat
 binaries directly and compare stack and instruction counts against QEMU
 traces. They cover signed and unsigned arithmetic, recursion, pattern matching,
 calls, invalid or altered builds, and [bad reset code](src/Tests.antt).
+They run the same Gray-code ELF in QEMU for all 256 bytes.
 
 ## What is proved
 
@@ -89,7 +109,7 @@ sequence of architectural steps and that its result is unique. The generated
 `refinement` theorem therefore quantifies over **every terminating execution
 of this ELF in that model**, without a fuel bound in its premise.
 
-This is translation validation for a closed program. It establishes a
+This validates each image for its entire input domain. It establishes a
 permitted MIR execution, not freedom from faults on every MIR execution,
 proof of source contracts, or a general compiler theorem. The statement
 relies on the reference lowering, Rattle's semantics, AnTT (including its
@@ -99,12 +119,13 @@ the actual QEMU loader, emulator and physical hardware are outside the proof.
 
 ## Target and limits
 
-- One file of plain functions with `fn main() -> u8`, direct calls with up
+- One file of plain functions with a zero-argument or byte-input entry
+  point returning `u8`, direct calls with up
   to eight arguments, recursion, conditionals, loops and integer matches.
   Values are `()`, `bool`, 8/16/32-bit signed or unsigned integers,
   and 32-bit `isize`/`usize`. Strict overflow, invalid shifts, division
   by zero and out-of-range casts fault if executed.
-- No application inputs, standard library, allocator, user pointers, arrays,
+- No streaming I/O, standard library, allocator, user pointers, arrays,
   structs, enums, statics, generics, floating point, atomics, threads,
   interrupts or peripheral APIs. The reference does not check borrowing,
   moves or mutability. The driver rejects contracts, attributes and unsafe

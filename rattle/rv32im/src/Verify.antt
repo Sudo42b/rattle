@@ -4,47 +4,56 @@ from RattleDenotation.Platform use Event
 use RattleMachine.Machine as MIR
 from RattleRV32.Codegen use generate
 from RattleRV32.Execution use halts
-from RattleRV32.Frontend use App, lower
+from RattleRV32.Frontend use App, lower, lower_for
 from RattleRV32.Loader use Boots, boots, decode, payload, same_result
 use RattleRV32.Machine as Machine
 use RattleRV32.Source as Source
+from RattleRV32.Target use Entry, byte_input, closed
 from RattleReference.Prelude use
-    List, Outcome, Result, Text, [], accepted, expect, pure, refused, require, some, ℕ, ◌==◌, ◌>>=◌,
-    ◌>>◌
+    List, Outcome, Result, Text, [], accepted, count_from, expect, map, pure, refused, require,
+    some, ℕ, ◌==◌, ◌>>=◌, ◌>>◌
 from std.Option use Option, none, none-ne-some
 from std.Path use subst, ◌≡◌
 
-abbrev build : Text → ℕ → Result (ℕ × ℕ × ℕ × List ℕ)
-build source limit = do
-  app ← lower source
-  image ← generate app
-  n ← Source.status (Source.run app)
+abbrev pub measure : App → List ℕ → ℕ → ℕ → Result Machine.Report
+measure app image limit input = do
+  n ← Source.status (Source.run app input)
+  let initial : Machine.Initial = elim app.signature [
+    | closed ↦ Machine.unknown
+    | byte_input ↦ Machine.supply Machine.unknown input
+  ]
   (status, count, peak) ←
       expect "RV32 trap, invalid state or instruction limit exhausted"
-        (Machine.run Machine.unknown image limit)
+        (Machine.run initial image limit)
   require (status == n) "RV32 result differs from the MIR return value"
-  pure (n, count, peak, image)
+  pure (n, count, peak)
 
-abbrev pub candidate : Text → ℕ → Outcome ((ℕ × ℕ × ℕ × List ℕ) × Unit)
-candidate source limit = build source limit tt
+-- Generate the image exactly once. Each row has its own outcome so that
+-- a failure can be reported at the offending input.
+abbrev pub survey : Entry → Text → ℕ → Result (List ℕ × List (Outcome (Machine.Report × Unit)))
+survey signature source limit = do
+  app ← lower_for signature source
+  image ← generate app
+  let size : ℕ = elim signature [ closed ↦ 1 | byte_input ↦ 256 ]
+  pure (image, map (λ i. measure app image limit i tt) (count_from 0 size))
 
 abbrev pub generated : Text → Outcome (List ℕ × Unit)
 generated source = (lower source >>= generate) tt
 
 abbrev pub observed : Outcome (App × Unit) → Option (MIR.Outcome × List Event)
 observed (refused _) = none
-observed (accepted (app, _)) = Source.run app
+observed (accepted (app, _)) = Source.run app 0
 
 -- A failed parse cannot inhabit this type.
 abbrev pub permitted : Outcome (App × Unit) → ℕ → Type 0
 permitted (refused _) _ = ⊥
-permitted (accepted (app, _)) n = MIR.MayEnd app.program (Source.main app) (Source.result n) []
+permitted (accepted (app, _)) n = MIR.MayEnd app.program (Source.invoke app 0) (Source.result n) []
 
 confirm : (loaded : Outcome (App × Unit)) (n : ℕ)
     → observed loaded ≡ some (Source.result n, [])
     → permitted loaded n
 confirm (refused _) _ found = none-ne-some _ found
-confirm (accepted (app, _)) n found = Source.possible app n found
+confirm (accepted (app, _)) n found = Source.possible app 0 n found
 
 mod _ (source : Text) (image bytes elf : List ℕ) (status count peak : ℕ) where
   abbrev pub agrees : Type 0

@@ -1,0 +1,4 @@
+// Convert the byte supplied by the boot loader to reflected Gray code.
+fn main(input: u8) -> u8 {
+    input ^ (input >> 1)
+}

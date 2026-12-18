@@ -121,6 +121,28 @@ class FirmwareTests(unittest.TestCase):
                 self.build(source, error=error)
                 self.assertFalse(self.out.exists())
 
+    def test_every_input_uses_the_same_image(self):
+        source = (rv32.HERE / "examples/gray.rt").read_text()
+        self.build(source, "--input", "128", "--expect", "0xc0", "--run")
+        self.build(source, "--input", "0", "--expect", "0", "--run", "--verify")
+        # The host writes one byte to RAM. Never patch or rebuild the code.
+        original = (self.out / "firmware.elf").read_bytes()
+        for i in range(256):
+            with self.subTest(i=i):
+                rv32.emulate(self.out, i ^ (i >> 1), i)
+        self.assertEqual((self.out / "firmware.elf").read_bytes(), original)
+
+    def test_input_faults_are_not_hidden_by_the_selected_byte(self):
+        self.build("fn main(x: u8) -> u8 { x + 1 }", "--input", "0", "--expect", "1",
+                   error="input 255: MIR fault")
+        self.build("fn main(x: u8) -> u8 { if x == 37 { loop {} } x }",
+                   "--input", "0", error="input 37: no MIR run")
+        self.build("fn main(x: u16) -> u8 { 42 }", "--input", "0",
+                   error="expected fn main(input: u8)")
+        self.build("fn main() -> u8 { 42 }", "--input", "0", error="expected fn main(input: u8)")
+        self.build("fn main(x: u8) -> u8 { x }", error="main isn't a fn")
+        self.assertFalse(self.out.exists())
+
     def test_machine_guards(self):
         rv32.antt(rv32.HERE, "check", "src/Tests.antt")
 

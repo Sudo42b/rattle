@@ -9,6 +9,7 @@ pub mod Codegen
 pub mod Machine
 pub mod Source
 pub mod Verify
+pub mod Inputs
 pub mod Parsing
 pub mod Execution
 pub mod Loader

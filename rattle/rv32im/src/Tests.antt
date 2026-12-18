@@ -20,7 +20,7 @@ abbrev leak : List ℕ
 leak = frame ++ [ lw 10 2 0, addi 2 2 16 ] ++ finish
 
 abbrev filled : ℕ → Initial
-filled n = record { registers = λ _. none; memory = λ _. some n }
+filled n = record unknown { memory = λ _. some n }
 
 pub first : run (filled 0x5555) leak 6 ≡ some (0, 6, 16)
 first = refl

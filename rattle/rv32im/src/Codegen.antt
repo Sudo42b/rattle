@@ -8,6 +8,7 @@ from RattleRV32.Assembler use
 from RattleRV32.Encode use addi, alu, imm, li, lw, over, sw
 from RattleRV32.Frontend use App
 from RattleRV32.Scalar use a0, compute, extend, read, scalar, sp, switch_bits, t0, t1, write
+from RattleRV32.Target use Entry, byte_input, closed, mailbox
 from RattleReference.Encoding.Numbering use never_type
 from RattleReference.Prelude use
     List, Result, [], done, expect, for_each, get_elem?, invalid, length, numbered, require, ℕ, ◌*◌,
@@ -122,6 +123,10 @@ function stop (id, f) = do
   body types f.generics.terms stop [] f.body
   go 0 stop
 
+abbrev parameters : Entry → Build Unit
+parameters closed = done
+parameters byte_input = do words (li t0 mailbox); emit (imm 0x03 4 a0 t0 0)  -- lbu a0, 0(t0)
+
 -- QEMU virt's test finisher: zero is PASS; otherwise the top halfword
 -- carries the status. A separate invalid instruction traps failed assertions.
 abbrev boot : App → Build Unit
@@ -130,6 +135,7 @@ boot app = do
   nonzero ← label
   finish ← label
   words (li sp stack_top)
+  parameters app.signature
   go 1 (function_label app.entry)
   emit (over 0 a0 0)
   go 0 nonzero

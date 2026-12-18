@@ -4,6 +4,7 @@
 from Prim.Native.Nat use bit_and, bit_or, bit_xor, max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from RattleLanguage.Options use only_if, ◌>>=◌
 from RattleRV32.Assembler use base, stack_low, stack_top
+from RattleRV32.Target use mailbox
 from RattleReference.Prelude use if◌then◌else◌
 from RattleReference.Tries use Trie, at, change, empty
 from native.Bool use eqb, leb, ltb
@@ -96,9 +97,13 @@ branch g a b =
 pub record Initial : Type 0 where
   pub registers : ℕ → Option ℕ
   pub memory : ℕ → Option ℕ
+  pub input : Option ℕ
 
 abbrev pub unknown : Initial
-unknown = record { registers = λ _. none; memory = λ _. none }
+unknown = record { registers = λ _. none; memory = λ _. none; input = none }
+
+abbrev pub supply : Initial → ℕ → Initial
+supply s n = record s { input = some n }
 
 pub record State : Type 0 where
   pub pc : ℕ
@@ -161,6 +166,10 @@ step s w =
     if eqb opcode 0x37 then put (w / 4096 * 4096)
     else if eqb opcode 0x33 then (do operation f g (← a) (← b) >>= put)
     else if eqb opcode 0x13 then (do immediate f g (← a) n >>= put)
+    else if eqb opcode 0x03 && eqb g 4
+    then (do
+      let addr = reduce ((← a) + sext 12 n)
+      if eqb addr mailbox then (do put ((← s.initial.input) % 256)) else none)
     else if eqb opcode 0x03 && eqb g 2
     then (do
       let addr = reduce ((← a) + sext 12 n)
