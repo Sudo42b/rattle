@@ -47,8 +47,8 @@ takes op τ = is_integer τ || elim op [
 
 abbrev pub check_operands : Items → Expr → Result Unit
 check_operands _ (literal _ (bytes _)) = done
-check_operands _ (literal τ value) =
-    require (is_some (literal_bits τ value)) "a literal doesn't fit"
+check_operands items (literal τ value) =
+    require (is_some (literal_bits items.target τ value)) "a literal doesn't fit"
 check_operands items (apply τ how operands) = do
   let all_are = λ (is_allowed : Ty → Bool).
       require {S = Unit} (all is_allowed (map type_of (from_many operands))) "no such operator"

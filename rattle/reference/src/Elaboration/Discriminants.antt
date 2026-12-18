@@ -6,6 +6,7 @@
 use Rattle.body.specs.Syntax as Code
 from Rattle.body.specs.Syntax use Variable
 use RattleLanguage.Syntax as Mir
+from RattleLanguage.Target use unsigned_word
 from RattleLanguage.Value use width
 from RattleReference.Elaboration.Builder use
     Build, all_items, as_body, compute, constant, emit, move_to, new_local, to_body
@@ -43,7 +44,11 @@ discriminants place = do
 -- `place as τ`
 abbrev pub discriminant_as : Ty → Place → Build Variable
 discriminant_as τ place = do
-  let bits : ℕ = elim τ [ leaf (of_scalar (Mir.int it)) ↦ width it | _ ↦ 64 ]
+  items ← all_items
+  let bits : ℕ = elim τ [
+    | leaf (of_scalar (Mir.int it)) ↦ width it
+    | _ ↦ width (unsigned_word items.target)
+  ]
   by_variant τ place (map (λ n. n % 2 ^ bits) (← discriminants place))
 
 -- How many variants have a smaller discriminant, as a `u32`.

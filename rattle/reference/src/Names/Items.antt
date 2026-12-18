@@ -5,6 +5,7 @@
 
 from Rattle.syntax.specs.Ast use Ast, Sort
 from RattleLanguage.Limits use CompilationConfig
+from RattleLanguage.Target use Target, x86_64
 from RattleReference.Prelude use
     Bool, List, Option, String, Text, [], count_from, false, filter_map, find, flat_map, length,
     map, max, nested, none, only_if, same_list, some, spells, suc, take, text, true, zero, ℕ, ◌%◌,
@@ -128,6 +129,7 @@ pub record EffortConfig : Type 0 where
 
 -- The lists of ids are only there for speed. Each has the latest first.
 pub record Items : Type 0 where
+  pub target : Target
   pub limits : CompilationConfig
   pub effort : EffortConfig
   pub count : ℕ
@@ -170,6 +172,7 @@ no_item = record {
 
 abbrev pub no_items : CompilationConfig → EffortConfig → Items
 no_items limits effort = record {
+  target = x86_64;
   limits = limits;
   effort = effort;
   count = 0;
