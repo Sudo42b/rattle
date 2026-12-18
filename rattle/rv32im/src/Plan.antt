@@ -1,0 +1,65 @@
+-- Untrusted suggestions for the driver. The proof checks the reconstructed
+-- body against the linked function, independently of this traversal.
+from Prim.Native.Nat use suc, zero, ℕ
+use RattleLanguage.Syntax as M
+from RattleRV32.Frontend use App
+from RattleReference.Prelude use Outcome, accepted
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+
+pub data Hint : Type 0 where
+  unsupported begin_block close binding : Hint
+  storage unit_storage unit_literal finish : ℕ → Hint
+  save save_unit fetch literal signed copy narrow : ℕ → ℕ → Hint
+  mask combine toggle plus minus times divide remainder shl shr : ℕ → ℕ → ℕ → Hint
+
+abbrev operation : M.BinaryOp → ℕ → ℕ → ℕ → Hint
+operation M.bit_and = mask
+operation M.bit_or = combine
+operation M.bit_xor = toggle
+operation (M.add M.strict) = plus
+operation (M.sub M.strict) = minus
+operation (M.mul M.strict) = times
+operation (M.div M.strict) = divide
+operation (M.rem M.strict) = remainder
+operation (M.shl M.strict) = shl
+operation (M.shr M.strict) = shr
+operation _ = λ _ _ _. unsupported
+
+abbrev value : ℕ → M.Rvalue → Hint
+value i (M.operand (M.constant M.unit zero)) = unit_literal i
+value i (M.operand (M.copy j)) = copy i j
+value i (M.operand (M.constant (M.int M.u32) n)) = literal i n
+value i (M.operand (M.constant (M.int M.i32) n)) = signed i n
+value i (M.load (M.deref (M.copy j) (M.int M.u32))) = fetch i j
+value i (M.cast (M.int M.u32) (M.int M.u8) (M.copy j)) = narrow i j
+value i (M.binary op (M.int M.u32) (M.copy j) (M.copy k)) = operation op i j k
+value _ _ = unsupported
+
+abbrev mutual
+  body : M.Body → List Hint
+  body M.skip = []
+  body (M.seq stmt rest) = statement stmt ++ body rest
+
+  statement : M.Statement → List Hint
+  statement (M.assign i r) = [ value i r ]
+  statement (M.store (M.deref (M.copy i) (M.int M.u32)) (M.copy j)) = [ save i j ]
+  statement (M.store (M.deref (M.copy i) M.unit) (M.copy j)) = [ save_unit i j ]
+  statement (M.with_storage i M.unit inner) = unit_storage i ∷ (body inner ++ [ close ])
+  statement (M.with_storage i (M.int M.u32) inner) = storage i ∷ (body inner ++ [ close ])
+  statement
+        (M.block (
+          M.seq
+            (M.block (M.seq a (M.seq b (M.seq (M.exit (suc zero)) M.skip))))
+            (M.seq M.unreachable M.skip))) =
+      statement a ++ statement b ++ [ binding ]
+  statement (M.block inner) = begin_block ∷ (body inner ++ [ close ])
+  statement (M.return (M.copy i)) = [ finish i ]
+  statement _ = [ unsupported ]
+
+abbrev pub plan : Outcome (App × Unit) → List Hint
+plan (accepted (app, _)) = elim (app.program.functions app.entry) [
+  | some f ↦ body f.body
+  | _ ↦ [ unsupported ]
+]
+plan _ = [ unsupported ]

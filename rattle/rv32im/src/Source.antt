@@ -12,7 +12,7 @@ from RattleMachine.Machine use MayEnd, Outcome, aborted, faulted, returned
 from RattleMachineTests.Run use by_running, ending_from, first_memory
 from RattleMachineTests.Script use no_scripts
 from RattleRV32.Frontend use App
-from RattleRV32.Target use Entry, byte_input, closed
+from RattleRV32.Target use Entry, byte_input, closed, word_input
 from RattleReference.Prelude use Result, invalid, pure
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
@@ -21,6 +21,7 @@ from std.Path use ◌≡◌
 abbrev arguments : Entry → ℕ → List Value
 arguments closed _ = []
 arguments byte_input n = [ int M.u8 (pos n) ]
+arguments word_input n = [ int M.u32 (pos n) ]
 
 abbrev pub invoke : App → ℕ → Invocation
 invoke app n =

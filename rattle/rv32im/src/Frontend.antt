@@ -6,7 +6,7 @@ use Rattle.syntax.specs.Grammar
 from RattleDenotation.Program use Program
 use RattleLanguage.Syntax as M
 from RattleLanguage.Syntax use Function
-from RattleRV32.Target use Entry, byte_input, closed, rv32im
+from RattleRV32.Target use Entry, byte_input, closed, rv32im, word_input
 from RattleReference.Encoding.BuiltIn use Definition, of_code
 from RattleReference.Names.Crates use main_of
 from RattleReference.Names.Declarations use Written, parse_items
@@ -91,9 +91,11 @@ standalone
           "expected scalar functions without nested items, proofs, references or unsafe code"
 standalone _ = invalid "expected plain functions without contracts, attributes or generics"
 
-abbrev byte_entry : Function → Result Unit
-byte_entry record { parameters = [ M.int M.u8 ]; result = M.int M.u8; .. } = pure tt
-byte_entry _ = invalid "expected fn main(input: u8) -> u8"
+abbrev check_entry : Entry → Function → Result Unit
+check_entry byte_input record { parameters = [ M.int M.u8 ]; result = M.int M.u8; .. } = pure tt
+check_entry word_input record { parameters = [ M.int M.u32 ]; result = M.int M.u8; .. } = pure tt
+check_entry byte_input _ = invalid "expected fn main(input: u8) -> u8"
+check_entry _ _ = invalid "expected fn main(input: u32) -> u8"
 
 abbrev pub lower_for : Entry → Text → Result App
 lower_for signature source = do
@@ -108,9 +110,9 @@ lower_for signature source = do
   let program = link (λ _. none) crates
   entry ← elim signature [
     | closed ↦ main_id crates
-    | byte_input ↦ do
+    | kind ↦ do
       entry ← main_of crates.items
-      byte_entry (← expect "main isn't a function" (program.functions entry.id))
+      check_entry kind (← expect "main isn't a function" (program.functions entry.id))
       pure entry.id
   ]
   code ← try_map crates.definitions code_of

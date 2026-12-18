@@ -1,0 +1,100 @@
+-- Derivation rules for straight-line fragments of the real MIR denotation.
+from RattleDenotation.Context use Context, has_type, have_types
+from RattleDenotation.Denotation use
+    Flow, after_block, and_then, exiting, finish_with, normally, or_fault, returned_value,
+    returning, run_action, run_body, run_function, run_rvalue, run_statement, write
+from RattleDenotation.Expressions use Locals, begin_storage, end_storage, evaluate, update
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use
+    Body, Function, Local, Rvalue, Statement, Ty, assign, block, exit, local_types, skip,
+    unreachable, with_storage, ◌⨾◌
+from RattleLanguage.Value use Value, unit
+from RattleMachine.World use World
+from RattleRV32.Effects use Eval, bind, ready
+from RattleTrees.Tree use pure, ◌>>=◌
+from native.List use get_elem?
+from std.Bool use false, true
+from std.List use List
+from std.Option use some
+from std.Path use ◌≡◌
+
+mod _ (ctx : Context) (types : List Ty) where
+  abbrev pub Does : Statement → Locals → World → Locals → World → Type 0
+  Does stmt l w m z = Eval ctx.declarations.target (run_statement ctx types stmt l) w (normally m) z
+
+  abbrev pub Runs : Body → Locals → World → Flow → World → Type 0
+  Runs body l = Eval ctx.declarations.target (run_body ctx types body l)
+
+  pub sequence : (stmt : Statement) (rest : Body) {l m : Locals} {w mid z : World} {flow : Flow}
+      → is_some (late_method stmt) ≡ false
+      → Does stmt l w m mid
+      → Runs rest m mid flow z
+      → Runs (stmt ⨾ rest) l w flow z
+  sequence stmt rest early head tail =
+      rw early (bind (and_then (run_body ctx types rest)) head tail)
+
+  pub scope : (body : Body) {l m : Locals} {w z : World}
+      → Runs body l w (normally m) z
+      → Does (block body) l w m z
+  scope body steps = bind (λ flow. pure (after_block flow)) steps ready
+
+  pub set : (dst : Local) (r : Rvalue) {l : Locals} {w z : World} (v : Value)
+      → Eval ctx.declarations.target (run_rvalue ctx.declarations.target r (evaluate ctx l r)) w v z
+      → write ctx types l dst v ≡ some (update l dst v)
+      → Does (assign dst r) l w (update l dst v) z
+  set dst r {l} v rhs ok = bind (finish_with ctx types l dst) rhs (rw ok ready)
+
+  pub storage :
+      (dst : Local) (ty : Ty) (body : Body) {l m : Locals} {w i j z : World} (pointer : Value)
+      → Eval ctx.declarations.target (run_action (begin_storage ctx ty)) w pointer i
+      → write ctx types l dst pointer ≡ some (update l dst pointer)
+      → Runs body (update l dst pointer) i (normally m) j
+      → Eval ctx.declarations.target (run_action (end_storage ctx ty pointer)) j unit z
+      → Does (with_storage dst ty body) l w m z
+  storage dst ty body {l} {m} pointer alloc ok inner free =
+      bind
+        (λ p. or_fault (write ctx types l dst p) >>= λ changed.
+          run_body ctx types body changed >>= λ flow.
+          run_action (end_storage ctx ty p) >>= λ _. pure flow)
+        alloc
+        (bind
+          (λ changed. run_body ctx types body changed >>= λ flow.
+            run_action (end_storage ctx ty pointer) >>= λ _. pure flow)
+          (rw ok ready)
+          (bind (λ flow. run_action (end_storage ctx ty pointer) >>= λ _. pure flow) inner
+            (bind (λ _. pure (normally m)) free ready)))
+
+-- The reference lowers an irrefutable local binding to two nested
+-- blocks. Exiting at depth one skips the unreachable failure arm.
+abbrev pub binding : Statement → Statement → Statement
+binding a b = block (block (a ⨾ b ⨾ exit 1 ⨾ skip) ⨾ unreachable ⨾ skip)
+
+pub bind_pair :
+    (ctx : Context) (types : List Ty) (a b : Statement) {l m n : Locals} {w mid z : World}
+    → is_some (late_method a) ≡ false
+    → is_some (late_method b) ≡ false
+    → Does ctx types a l w m mid
+    → Does ctx types b m mid n z
+    → Does ctx types (binding a b) l w n z
+bind_pair ctx types a b {n = n} {z = z} ea eb first second =
+    let exit_both : Runs ctx types (exit 1 ⨾ skip) n z (exiting 1 n) z =
+      bind (and_then (run_body ctx types skip)) ready ready in
+    let leaves =
+      sequence ctx types a (b ⨾ exit 1 ⨾ skip) ea first
+        (sequence ctx types b (exit 1 ⨾ skip) eb second exit_both) in
+    let inner = bind (λ flow. pure (after_block flow)) leaves ready in
+    let next = bind (and_then (run_body ctx types (unreachable ⨾ skip))) inner ready in
+    bind (λ flow. pure (after_block flow)) next ready
+
+pub function : (ctx : Context) (f : Function) (args : List Value) (v : Value) {w z : World}
+    → have_types ctx args f.parameters ≡ true
+    → Runs ctx (local_types f) f.body (get_elem? args) w (returning v) z
+    → has_type ctx v f.result ≡ true
+    → Eval ctx.declarations.target (run_function ctx f args) w v z
+function ctx f args v accepts body returns =
+    bind
+      (λ l. run_body ctx (local_types f) f.body l >>= λ flow.
+        or_fault (returned_value ctx f.result flow))
+      (rw accepts ready)
+      (bind (λ flow. or_fault (returned_value ctx f.result flow)) body (rw returns ready))

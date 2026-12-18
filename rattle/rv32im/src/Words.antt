@@ -1,0 +1,56 @@
+-- A universal, per-image word-input certificate, without a table of inputs.
+from Prim.Native.Nat use ◌+◌, ◌<◌
+from RattleRV32.Codegen use generate
+from RattleRV32.Execution use halts
+from RattleRV32.Exit use cost, report
+from RattleRV32.Frontend use App, lower_for
+from RattleRV32.Inputs use permitted
+from RattleRV32.Loader use Boots, boots, decode, payload, same_result
+from RattleRV32.Machine use Initial, run, supply
+from RattleRV32.Target use word_input
+from RattleRV32.Word use modulus
+from RattleReference.Prelude use List, Outcome, Result, Text, accepted, some, ℕ, ◌>>=◌
+from std.Path use subst, ◌≡◌
+
+abbrev pub lower : Text → Result App
+lower = lower_for word_input
+
+abbrev pub generated : Text → Outcome (List ℕ × Unit)
+generated source = (lower source >>= generate) tt
+
+mod _ (source : Text) (image binary elf : List ℕ) (answer : ℕ → ℕ) (count peak : ℕ) where
+  abbrev pub agrees : Type 0
+  agrees =
+      (generated source ≡ accepted (image, tt))
+      × (payload elf ≡ some binary)
+      × (decode binary ≡ some image)
+      × ((s : Initial) (x : ℕ)
+          → x < modulus
+          → permitted (lower source tt) x (answer x)
+            × (run (supply s x) image (cost (answer x) + count)
+                ≡ some (report count peak (answer x)))
+            × Boots elf (supply s x) (answer x))
+
+  pub validate :
+      generated source ≡ accepted (image, tt)
+      → payload elf ≡ some binary
+      → decode binary ≡ some image
+      → ((x : ℕ) → x < modulus → permitted (lower source tt) x (answer x))
+      → ((s : Initial) (x : ℕ)
+          → x < modulus
+          → run (supply s x) image (cost (answer x) + count) ≡ some (report count peak (answer x)))
+      → agrees
+  validate made packed decoded mir rv = (made, packed, decoded,
+      λ s x h. (mir x h, rv s x h,
+        boots {elf = elf} {initial = supply s x} packed decoded
+          (halts (supply s x) image _ (answer x) peak (rv s x h))))
+
+  pub refines :
+      agrees
+      → (s : Initial) (x : ℕ) → x < modulus
+      → (n : ℕ) → Boots elf (supply s x) n
+      → permitted (lower source tt) x n
+  refines (_, _, _, every) s x h n other =
+      let (allowed, _, actual) = every s x h in
+      subst (permitted (lower source tt) x)
+        (same_result {elf = elf} {initial = supply s x} actual other) allowed

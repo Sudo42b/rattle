@@ -11,6 +11,8 @@ import struct
 import subprocess
 import tempfile
 
+import symbolic
+
 HERE = Path(__file__).resolve().parent
 RATTLE = HERE.parent
 BASE = 0x80000000
@@ -51,9 +53,12 @@ def antt(work, command, *args, cold=False):
     return proc.stdout.strip()
 
 
-def project(path):
+def project(path, word=False):
     mounts = {"RattleRV32": HERE, "RattleReference": RATTLE / "reference",
               "std": RATTLE / "antt/lib"}
+    if word:
+        mounts.update({"RattleLanguage": RATTLE / "logic/semantics/language",
+                       "RattleMemory": RATTLE / "logic/semantics/memory"})
     return json.dumps({
         "name": "CheckedFirmware",
         "mounts": {name: os.path.relpath(location, path) for name, location in mounts.items()},
@@ -90,15 +95,15 @@ def check_failure(text, prefix=""):
         raise Error(prefix + (detail[1] if detail else reason))
 
 
-def candidate(work, source, byte_input):
-    signature = "byte_input" if byte_input else "closed"
+def candidate(work, source, signature, sample):
+    byte_input = signature == "byte_input"
     (work / MODULE).write_text(
         "from RattleReference.Prelude use Outcome\n"
         "from RattleRV32.Verify use survey\n"
         "from RattleRV32.Machine use Report\n"
         f"from RattleRV32.Target use {signature}\n" + inputs(source) +
         "\nabbrev pub reply : Outcome ((List ℕ × List (Outcome (Report × Unit))) × Unit)\n"
-        f"reply = survey {signature} source {FUEL} tt\n", encoding="utf-8",
+        f"reply = survey {signature} source {FUEL} {sample} tt\n", encoding="utf-8",
     )
     reply = antt(work, "nf", "--whole", MODULE, "reply")
     check_failure(reply)
@@ -128,7 +133,18 @@ def candidate(work, source, byte_input):
     return words, reports
 
 
-def certificate(source, words, raw, elf, status, count, peak, reports=None):
+def word_derivation(work, source, words, count, peak, status):
+    (work / MODULE).write_text(
+        "from RattleRV32.Plan use Hint, plan\n"
+        "from RattleRV32.Words use lower\n" + inputs(source) +
+        "\nabbrev pub outline : List Hint\n"
+        "outline = plan (lower source tt)\n", encoding="utf-8",
+    )
+    outline = antt(work, "nf", "--whole", MODULE, "outline")
+    return symbolic.derivation(outline, words, count - (6 if status == 0 else 8), peak)
+
+
+def certificate(source, words, raw, elf, status, count, peak, reports=None, word_proof=None):
     imports = """from RattleRV32.Frontend use lower
 from RattleRV32.Verify use agrees, generated, observed, permitted, refines, validate
 from RattleRV32.Source use result
@@ -138,6 +154,8 @@ from RattleRV32.Inputs use agrees, checked, generated, lower, permitted, refines
 from RattleRV32.Machine use Initial, Report, supply
 from RattleReference.Prelude use length, true
 """
+    if word_proof is not None:
+        imports = symbolic.IMPORTS
     common = (
         "from RattleRV32.Parsing use parser\n"
         "from RattleRV32.Loader use Boots, decode, payload\n" + imports +
@@ -164,6 +182,9 @@ decoded = refl
 
 """
     )
+    if word_proof is not None:
+        return common + word_proof
+
     if reports is not None:
         rows = numbers(reports)
         return common + f"""abbrev pub table : List Report
@@ -215,16 +236,16 @@ def elf32(code):
     return payload.ljust(sections, b"\0") + bytes(40) + text + shstrtab
 
 
-def boot_input(value):
+def boot_input(value, size=1):
     if value is None:
         return []
-    return ["-device", f"loader,addr={MAILBOX:#x},data={value},data-len=1"]
+    return ["-device", f"loader,addr={MAILBOX:#x},data={value},data-len={size}"]
 
 
-def emulate(work, expected, value=None):
+def emulate(work, expected, value=None, size=1):
     trace = work / "guest-errors.log"
     proc = subprocess.run([
-        *QEMU, *boot_input(value), "-kernel", work / "firmware.elf", "-d", "guest_errors", "-D", trace,
+        *QEMU, *boot_input(value, size), "-kernel", work / "firmware.elf", "-d", "guest_errors", "-D", trace,
     ], timeout=10, capture_output=True, text=True)
     errors = trace.read_text() if trace.exists() else "QEMU did not create a guest log"
     if proc.returncode != expected or proc.stderr or errors:
@@ -258,16 +279,19 @@ def execute(args):
     with tempfile.TemporaryDirectory(prefix="rv32im-") as tmp:
         work = Path(tmp)
         (work / "src").mkdir()
-        (work / "antt-project.json").write_text(project(work), encoding="utf-8")
         byte_input = args.input is not None
-        words, reports = candidate(work, source, byte_input)
+        word_input = args.input32 is not None
+        (work / "antt-project.json").write_text(project(work, word_input), encoding="utf-8")
+        signature = "byte_input" if byte_input else "word_input" if word_input else "closed"
+        words, reports = candidate(work, source, signature, args.input32 or 0)
         status, count, peak = reports[args.input if byte_input else 0]
         if args.expect is not None and status != args.expect:
             raise Error(f"expected main to return {args.expect}, MIR returned {status}")
         raw = struct.pack(f"<{len(words)}I", *words)
         elf = elf32(raw)
+        word_proof = word_derivation(work, source, words, count, peak, status) if word_input else None
         proof = certificate(source, words, raw, elf, status, count, peak,
-                            reports if byte_input else None)
+                            reports if byte_input else None, word_proof)
         (work / MODULE).write_text(proof, encoding="utf-8")
         antt(work, "check", MODULE, cold=args.no_cache)
         (work / "firmware.elf").write_bytes(elf)
@@ -278,7 +302,7 @@ def execute(args):
             raise Error("ELF .text differs from the validated image")
         files = {
             "firmware.bin": raw, "firmware.elf": elf,
-            "proof/antt-project.json": project(output / "proof").encode(),
+            "proof/antt-project.json": project(output / "proof", word_input).encode(),
             "proof/src/Lib.antt": proof.encode(),
         }
         if args.verify:
@@ -286,10 +310,12 @@ def execute(args):
                 if (output / name).read_bytes() != contents:
                     raise Error(f"{name} differs from the checked build")
         if args.run:
-            emulate(work, status, args.input)
+            emulate(work, status, args.input32 if word_input else args.input, 4 if word_input else 1)
         if not args.verify:
             publish(output, files, args.source)
         mode = f"all 256 inputs certified, input {args.input}, " if byte_input else ""
+        if word_input:
+            mode = f"all 2^32 inputs certified, input {args.input32:#010x}, "
         print(f"{args.source}: RV32IM, {mode}{len(raw)} bytes, {peak} bytes of stack, "
               f"{count} instructions, MIR = model"
               f"{' = QEMU' if args.run else ''} = {status}; checked {output}")
@@ -302,12 +328,22 @@ def expected_status(value):
     return n
 
 
+def input_word(value):
+    n = int(value, 0)
+    if not 0 <= n < 2**32:
+        raise argparse.ArgumentTypeError("expected a u32 in 0..4294967295")
+    return n
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="single .rt file with main returning u8")
     parser.add_argument("-o", "--output", type=Path, required=True, help="artifact directory")
-    parser.add_argument("--input", type=expected_status, metavar="U8",
-                        help="certify every u8 input and select this byte for --expect and --run")
+    entry = parser.add_mutually_exclusive_group()
+    entry.add_argument("--input", type=expected_status, metavar="U8",
+                       help="certify every u8 input and select this byte for --expect and --run")
+    entry.add_argument("--input32", type=input_word, metavar="U32",
+                       help="prove a straight-line word program for every u32; select this word to run")
     parser.add_argument("--expect", type=expected_status, metavar="U8",
                         help="required return value of main (decimal or 0x-prefixed)")
     parser.add_argument("--run", action="store_true", help="also execute the ELF in QEMU")
@@ -315,7 +351,7 @@ def main():
     parser.add_argument("--no-cache", action="store_true", help="check the proof and all imports afresh")
     try:
         execute(parser.parse_args())
-    except (Error, OSError, subprocess.SubprocessError) as problem:
+    except (Error, symbolic.Unsupported, OSError, subprocess.SubprocessError) as problem:
         parser.exit(1, f"error: {problem}\n")
 
 

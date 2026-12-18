@@ -1,0 +1,116 @@
+-- Connect a straight-line trace to the function entered by the linked MIR.
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleDenotation.Context use Context
+from RattleDenotation.Denotation use
+    aborting, and_then, check_result, context_of, goes_on, or_fault, prologue, returning, run_body,
+    run_function
+from RattleDenotation.Program use enter
+from RattleDenotation.Tables use builds_tables
+from RattleLanguage.Options use is_some
+use RattleLanguage.Syntax as M
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use MayEnd, is_asleep
+from RattleMachineTests.Run use first_memory
+from RattleMachineTests.Script use no_scripts
+from RattleMemory.Result use done
+from RattleRV32.Effects use Eval, TreeOf, bind, initial, possible, ready, space
+from RattleRV32.Frontend use App
+from RattleRV32.Inputs use permitted
+from RattleRV32.Source use invoke, result
+from RattleRV32.Storage use byte, context, typed_byte, typed_word
+from RattleRV32.Straight use function, scope, sequence
+from RattleRV32.Target use rv32im
+from RattleRV32.Trace use Environment, Frame, Trace
+from RattleRV32.Word use modulus, word
+from RattleReference.Prelude use Outcome, accepted, refused
+from RattleTrees.Tree use pure, ◌>>=◌
+from native.List use get_elem?
+from std.Bool use cond, false, false≢true, true
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, sym, ◌≡◌
+
+pub record Main : Type 0 where
+  pub app : App
+  pub f : M.Function
+  pub base : Context
+
+abbrev pub lookup : Outcome (App × Unit) → Option Main
+lookup (refused _) = none
+lookup (accepted (app, _)) = elim (app.program.functions app.entry) [
+  | none ↦ none
+  | some f ↦ elim (context_of app.program.declarations f []) [
+    | some ctx ↦ some (record { app = app; f = f; base = ctx })
+    | none ↦ none
+  ]
+]
+
+abbrev pub extract : (found : Option Main) → is_some found ≡ true → Main
+extract (some m) _ = m
+extract none h = absurd (false≢true h)
+
+abbrev pub env : Main → Environment
+env m = record { base = m.base; types = M.local_types m.f }
+
+abbrev pub start : ℕ → Frame
+start x = record { locals = get_elem? [ word x ]; world = initial }
+
+-- The continuation after the context and return type checks succeed.
+abbrev resume : Main → ℕ → Context → TreeOf Value
+resume m x ctx =
+    cond (goes_on ctx m.f [ word x ] (scalar (M.int M.u8)))
+      (or_fault (check_result ctx m.f (scalar (M.int M.u8))) >>= λ _.
+        run_function ctx m.f [ word x ])
+      (aborting M.type_overflow)
+
+abbrev pub entered : Main → ℕ → TreeOf Value
+entered m x = prologue m.f (pure (context m.base) >>= resume m x)
+
+mod _ (m : Main) (x n : ℕ) (input : x < modulus) (output : n < 256) (t : Trace (env m) (start x))
+    (r : ℕ) where
+  abbrev pub Obligations : Type 0
+  Obligations =
+      (m.app.program.declarations.target ≡ rv32im)
+      × (enter m.app.program (invoke m.app x) ≡ entered m x)
+      × (builds_tables m.f ≡ true)
+      × (resume m x (context m.base)
+          ≡ (pure tt >>= λ _. run_function (context m.base) m.f [ word x ]))
+      × (m.f.parameters ≡ [ M.int M.u32 ])
+      × (m.f.result ≡ M.int M.u8)
+      × (m.f.body ≡ M.seq (M.block t.body) (M.seq (M.return (M.copy r)) M.skip))
+      × (t.end.locals r ≡ some (byte n))
+      × (first_memory m.app.program (no_scripts m.app.program) ≡ done [])
+      × (is_asleep t.end.world 0 ≡ false)
+      × (t.end.world.trace ≡ [])
+
+  run : Obligations → Eval rv32im (entered m x) initial (byte n) t.end.world
+  run (_, _, tables, go, args, result_ty, body, found, _, _, _) = rw tables (
+      space refl (
+        space refl (
+          bind (resume m x) ready (
+            rw go (
+              bind (λ _. run_function (context m.base) m.f [ word x ]) ready
+                (function (context m.base) m.f [ word x ] (byte n)
+                  (rw (args, typed_word m.base x input) refl)
+                  (rw body (
+                    sequence (context m.base) (env m).types (M.block t.body)
+                      (M.seq (M.return (M.copy r)) M.skip) refl
+                      (scope (context m.base) (env m).types t.body t.proof)
+                      (bind (and_then (run_body (context m.base) (env m).types M.skip))
+                        {mid = t.end.world} {x = returning (byte n)} (rw found ready) ready)))
+                  (rw result_ty (typed_byte m.base n output))))))))
+
+  pub sound : (loaded : Outcome (App × Unit))
+      → loaded ≡ accepted (m.app, tt)
+      → Obligations
+      → permitted loaded x n
+  sound loaded linked all =
+      let (target, tree, _, _, _, _, _, _, empty, awake, silent) = all in
+      let witness =
+        possible m.app.program (invoke m.app x) (byte n) t.end.world empty
+          (rw tree (
+            subst (λ arch. Eval arch (entered m x) initial (byte n) t.end.world) (sym target)
+              (run all)))
+          awake in
+      rw linked (subst (MayEnd m.app.program (invoke m.app x) (result n)) silent witness)

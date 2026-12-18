@@ -7,7 +7,7 @@ AnTT. The self-hosted `rattle` compiler still targets x86-64 Linux.
 
 ## Build and run
 
-Use Python 3, the repository's AnTT, GNU RISC-V bare-metal binutils
+Use Python 3.10 or newer, the repository's AnTT, GNU RISC-V bare-metal binutils
 (`riscv64-unknown-elf-objcopy`), and QEMU with `qemu-system-riscv32`.
 On Debian/Ubuntu the latter two packages are `binutils-riscv64-unknown-elf`
 and `qemu-system-misc`. The examples and single-step tests were exercised on
@@ -19,6 +19,8 @@ cd rattle/rv32im
 python3 rv32.py examples/gcd.rt -o ../build/rv32im/gcd --expect 21 --run
 python3 rv32.py examples/crc8.rt -o ../build/rv32im/crc8 --expect 0xf4 --run
 python3 rv32.py examples/gray.rt -o ../build/rv32im/gray --input 0x80 --expect 0xc0 --run
+python3 rv32.py examples/high_byte.rt -o ../build/rv32im/high_byte --input32 0x89abcdef --expect 0x89 --run
+python3 rv32.py examples/rgb332.rt -o ../build/rv32im/rgb332 --input32 0x00ffaa7f --expect 0xf5 --run
 ```
 
 The driver finds `antt/target/release/antt` or `antt` on PATH. Set `ANTT`
@@ -29,6 +31,8 @@ to override it. Building the self-hosted compiler is unnecessary.
 | [Euclid: gcd(1071, 462)](examples/gcd.rt) | 21 | 572 B | 272 B | 281 |
 | [CRC-8/SMBUS of `123456789`](examples/crc8.rt) | 244 (0xf4) | 1,360 B | 528 B | 2,520 |
 | [Gray code, byte input](examples/gray.rt) | `x ^ (x >> 1)` | 228 B | 96 B | 48 or 50 |
+| [High byte of a word](examples/high_byte.rt) | `x >> 24` | 192 B | 80 B | 39 or 41 |
+| [RGB888 to RGB332](examples/rgb332.rt) | `0xXXRRGGBB` → `RRRGGGBB` | 592 B | 240 B | 136 or 138 |
 
 Counts start at the image's first instruction and include the exit store.
 They exclude the reset ROM and the parking loop. These are instruction
@@ -58,6 +62,35 @@ build. The [input proof](src/Inputs.antt) checks all 256 reports in AnTT,
 then uses `of_all_below` to prove the claim for an arbitrary byte. The proof
 contains the table of results; the firmware computes its answer directly.
 
+## Supplying a word at boot
+
+With `--input32` the entry point is `fn main(input: u32) -> u8`. The stub
+uses `lw` at the same address, reading a little-endian word. For example,
+this runs the same high-byte image with a different input:
+
+```sh
+python3 rv32.py examples/high_byte.rt -o ../build/rv32im/high_byte --verify --input32 0x00ffffff --expect 0 --run
+```
+
+The selected word supplies a sample run and a resource estimate. AnTT
+then checks the generated [word theorem](src/Words.antt) with a symbolic
+variable `x < 4294967296`. The proof and image are independent of the sample.
+For the high-byte example the certificate's `answer x` is `x / 2^24`.
+Only the exit stub needs a case check over its 256 possible **outputs**.
+
+The automatic proof covers a smaller fragment than byte input:
+
+- Straight-line `u32` expressions, including named locals, reuse and
+  reassignment, ending in an exact cast to `u8`.
+- `&`, `|`, `^`, left and right shifts by constants below 32, division
+  and remainder by positive constants, and addition, subtraction and
+  multiplication when the bounds suffice. The [range rules](src/Calc.antt)
+  are conservative. For example, `(x >> 23) as u8` fails even at sample
+  zero, whereas `((x >> 23) & 255) as u8` works.
+- No input-dependent control flow or calls in the word proof. Use
+  `--input` for byte programs with branches and loops. There is no
+  fallback to certifying only the sample.
+
 ## Check an existing image
 
 From this directory:
@@ -82,7 +115,9 @@ They run the same Gray-code ELF in QEMU for all 256 bytes.
 
 ## What is proved
 
-[Verify.antt](src/Verify.antt) defines the claim. The initial `antt nf`
+[Verify.antt](src/Verify.antt), [Inputs.antt](src/Inputs.antt) and
+[Words.antt](src/Words.antt) define the closed, byte and word claims.
+The initial `antt nf`
 evaluation proposes a result and image. A separate `antt check` checks
 the generated theorem `valid`:
 
@@ -91,11 +126,15 @@ the generated theorem `valid`:
    instructions. The [loader model](src/Loader.antt) checks the ELF32 entry
    point and load segment, extracts exactly the recorded binary and decodes
    its little-endian bytes to exactly those words.
-2. The [source witness](src/Source.antt) uses Rattle's
+2. For closed and byte programs the [source witness](src/Source.antt) uses Rattle's
    [proof-producing runner](../logic/semantics/machine/tests/src/Run.antt)
    and its `by_running` theorem. The linked MIR program
    [may return](../logic/semantics/machine/src/Machine.antt) that `u8`
-   with an empty external event trace.
+   with an empty external event trace. For word input a [symbolic
+   trace](src/Trace.antt) reconstructs the linked function's exact body.
+   [Effects.antt](src/Effects.antt) derives the same machine-level claim
+   by composing actual frame reservations and memory requests, including
+   stack allocation, byte encoding, load, store and free.
 3. An [independent instruction decoder](src/Machine.antt) executes those
    words from the entry PC. Only x0 is fixed to zero. For **every initial
    value of the other registers and stack words**, including unspecified
@@ -103,6 +142,18 @@ the generated theorem `valid`:
    instruction count and peak stack use.
    An invalid instruction, undefined read, out-of-bounds access, misaligned
    stack, failed restoration of sp or exhausted budget cannot count as success.
+
+The [instruction selection theorem](src/Word.antt) holds for arbitrary
+`u32` operands in t0/t1 whenever the corresponding MIR operation is defined.
+It covers the ten arithmetic and bitwise operators above and all six
+comparisons. It proves the result bits, PC advance and preservation of the
+rest of the state using the real assembler and decoder. [Block.antt](src/Block.antt)
+lifts those steps to an image at any valid PC. The word certificates use
+this theorem for arithmetic and [check the intervening instructions](src/Route.antt)
+from reset through the return to the [finisher](src/Exit.antt).
+[The Python generator](symbolic.py) proposes witnesses. An incorrect
+source trace, operand, bound, instruction address or result invalidates
+the proof.
 
 [Execution.antt](src/Execution.antt) proves that success yields a finite
 sequence of architectural steps and that its result is unique. The generated
@@ -119,7 +170,7 @@ the actual QEMU loader, emulator and physical hardware are outside the proof.
 
 ## Target and limits
 
-- One file of plain functions with a zero-argument or byte-input entry
+- One file of plain functions with a zero-argument, byte-input or word-input entry
   point returning `u8`, direct calls with up
   to eight arguments, recursion, conditionals, loops and integer matches.
   Values are `()`, `bool`, 8/16/32-bit signed or unsigned integers,
@@ -130,7 +181,7 @@ the actual QEMU loader, emulator and physical hardware are outside the proof.
   interrupts or peripheral APIs. The reference does not check borrowing,
   moves or mutability. The driver rejects contracts, attributes and unsafe
   blocks; see [the reference's limitations](../reference/README.md#what-it-doesnt-check).
-- The upstream witness searches up to 100 iterations per loop and 2,000
+- The upstream witness (also used for the selected word sample) searches up to 100 iterations per loop and 2,000
   MIR machine steps. The RV32 checker allows 100,000 instructions. AnTT
   can also reach resource limits before these bounds.
 - The [boot stub](src/Codegen.antt) enters at `0x80000000`. Code occupies

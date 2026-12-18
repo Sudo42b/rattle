@@ -1,0 +1,176 @@
+-- Stack-word witnesses for the single-threaded MIR machine. A state projection
+-- alone is never enough: every use proves that perform succeeded.
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from RattleDenotation.Context use Context, has_type
+from RattleDenotation.Denotation use normally, run_action
+from RattleDenotation.Expressions use Locals, begin_storage, end_storage, evaluate, store_action
+from RattleDenotation.Operations use plain
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, number_bytes
+from RattleLanguage.Layout.Scalars use int_layout
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, allocate_stack, free_stack, load, store
+from RattleLanguage.Proofs.Bytes use Agree, read_written_number
+from RattleLanguage.Proofs.Value use from_bits-to_bits, to_bits-lt
+use RattleLanguage.Syntax as M
+from RattleLanguage.Value use Pointer, Value, fits, int, no_provenance, ptr, to_bits, uninit, unit
+from RattleMachine.Machine use is_asleep
+from RattleMachine.World use World, perform
+from RattleMemory.Memory use MemoryChoice
+from RattleMemory.Result use done
+from RattleRV32.Effects use Eval, bind, effect, ready
+from RattleRV32.Straight use Does
+from RattleRV32.Target use rv32im
+from RattleRV32.Word use modulus, word
+from RattleTrees.Tree use pure, ◌>>=◌
+from std.Bool use false, true
+from std.List use List
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+abbrev pub byte : ℕ → Value
+byte n = int M.u8 (pos n)
+
+pub fits_word : (x : ℕ) → x < modulus → fits M.u32 (pos x) ≡ true
+fits_word x h = grind_qf
+
+pub fits_byte : (x : ℕ) → x < 256 → fits M.u8 (pos x) ≡ true
+fits_byte x h = grind_qf
+
+abbrev pub bytes : ℕ → Bytes
+bytes x = number_bytes rv32im.endianness 4 (to_bits M.u32 (pos x)) no_provenance
+
+abbrev pub after : (w : World) (o : MemoryOp) → MemoryChoice o → World
+after w o choice = elim (perform rv32im 0 (plain o) choice w) [ done (_, z) ↦ z | _ ↦ w ]
+
+abbrev pub read_at : World → Pointer → Bytes
+read_at w p = elim (perform rv32im 0 (plain (load p 4 4)) tt w) [
+  | done (loaded, _) ↦ loaded
+  | _ ↦ λ _. uninit
+]
+
+abbrev pub OK : (w : World) (o : MemoryOp) (choice : MemoryChoice o) → MemoryAnswer o → Type 0
+OK w o choice answer =
+    (is_asleep w 0 ≡ false)
+    × (perform rv32im 0 (plain o) choice w ≡ done (answer, after w o choice))
+
+pub agree : (a b : Bytes) → a 0 ≡ b 0 → a 1 ≡ b 1 → a 2 ≡ b 2 → a 3 ≡ b 3 → Agree 4 a b
+agree a b p _ _ _ zero _ = p
+agree a b _ p _ _ (suc zero) _ = p
+agree a b _ _ p _ (suc (suc zero)) _ = p
+agree a b _ _ _ p (suc (suc (suc zero))) _ = p
+agree a b _ _ _ _ (suc (suc (suc (suc n)))) h = absurd omega
+
+pub read_word : (x : ℕ)
+    → x < modulus
+    → (loaded : Bytes) → Agree 4 loaded (bytes x)
+    → (int_layout rv32im M.u32).decode loaded ≡ some (word x)
+read_word x h loaded same =
+    rw
+      (read_written_number rv32im.endianness 4 (to_bits M.u32 (pos x)) no_provenance loaded
+          (to_bits-lt M.u32 (pos x)) same,
+        from_bits-to_bits M.u32 (pos x) (fits_word x h))
+      refl
+
+abbrev pub context : Context → Context
+context base = record base { declarations = record base.declarations { target = rv32im } }
+
+mod _ (base : Context) where
+  pub typed_word : (x : ℕ) → x < modulus → has_type (context base) (word x) (M.int M.u32) ≡ true
+  typed_word x h = rw (fits_word x h) refl
+
+  pub typed_byte : (x : ℕ) → x < 256 → has_type (context base) (byte x) (M.int M.u8) ≡ true
+  typed_byte x h = rw (fits_byte x h) refl
+
+-- Assignments also reserve a zero-sized slot for their unit result.
+pub data Kind : Type 0 where
+  u32_slot unit_slot : Kind
+
+abbrev pub ty : Kind → M.Ty
+ty u32_slot = M.int M.u32
+ty unit_slot = M.unit
+
+abbrev pub size : Kind → ℕ
+size u32_slot = 4
+size unit_slot = 0
+
+abbrev pub request : Kind → MemoryOp
+request k = allocate_stack (size k) (elim k [ u32_slot ↦ 4 | unit_slot ↦ 1 ])
+
+mod _ (base : Context) where
+  pub alloc : (w : World) (p : Pointer) (k : Kind)
+      → OK w (request k) p.address p
+      → Eval rv32im
+          (run_action (begin_storage (context base) (ty k)))
+          w
+          (ptr p)
+          (after w (request k) p.address)
+  alloc w p u32_slot (awake, ok) = effect (plain (allocate_stack 4 4)) p.address p awake ok ready
+  alloc w p unit_slot (awake, ok) = effect (plain (allocate_stack 0 1)) p.address p awake ok ready
+
+  pub free : (w : World) (p : Pointer) (k : Kind)
+      → OK w (free_stack p (size k)) tt tt
+      → Eval rv32im
+          (run_action (end_storage (context base) (ty k) (ptr p)))
+          w unit
+          (after w (free_stack p (size k)) tt)
+  free w p u32_slot (awake, ok) = effect (plain (free_stack p 4)) tt tt awake ok ready
+  free w p unit_slot (awake, ok) = effect (plain (free_stack p 0)) tt tt awake ok ready
+
+abbrev pub place : ℕ → M.Place
+place i = M.deref (M.copy i) (M.int M.u32)
+
+mod _ (base : Context) (l : Locals) (w : World) (i : ℕ) (p : Pointer) (x : ℕ) (hx : x < modulus)
+    (address : l i ≡ some (ptr p)) where
+  pub fetch :
+      OK w (load p 4 4) tt (read_at w p)
+      → Agree 4 (read_at w p) (bytes x)
+      → Eval rv32im
+          (run_action (evaluate (context base) l (M.load (place i))))
+          w
+          (word x)
+          (after w (load p 4 4) tt)
+  fetch (awake, ok) same = rw address (
+      effect (plain (load p 4 4)) tt (read_at w p) awake ok
+        (rw (read_word x hx (read_at w p) same) ready))
+
+  pub save : (types : List M.Ty) (src : ℕ)
+      → l src ≡ some (word x)
+      → OK w (store p 4 4 (bytes x)) tt tt
+      → Does
+          (context base)
+          types
+          (M.store (place i) (M.copy src))
+          l w l
+          (after w (store p 4 4 (bytes x)) tt)
+  save types src source (awake, ok) =
+      bind
+        (λ nans. run_action (store_action (context base) l (place i) (M.copy src) nans) >>= λ _.
+          pure (normally l))
+        {mid = w} {x = 0} (rw source ready)
+        (bind (λ _. pure (normally l)) {mid = after w (store p 4 4 (bytes x)) tt} {x = unit}
+          (rw (address, source, fits_word x hx)
+            (effect (plain (store p 4 4 (bytes x))) tt tt awake ok ready))
+          ready)
+
+abbrev pub store_unit : Pointer → MemoryOp
+store_unit p = store p 0 1 λ _. uninit
+
+pub save_unit :
+    (base : Context) (types : List M.Ty) (l : Locals) (w : World) (i j : ℕ) (p : Pointer)
+    → l i ≡ some (ptr p)
+    → l j ≡ some unit
+    → OK w (store_unit p) tt tt
+    → Does
+        (context base)
+        types
+        (M.store (M.deref (M.copy i) M.unit) (M.copy j))
+        l w l
+        (after w (store_unit p) tt)
+save_unit base types l w i j p address source (awake, ok) =
+    bind
+      (λ nans.
+        run_action (store_action (context base) l (M.deref (M.copy i) M.unit) (M.copy j) nans)
+        >>= λ _. pure (normally l))
+      {mid = w} {x = 0} (rw source ready)
+      (bind (λ _. pure (normally l)) {mid = after w (store_unit p) tt} {x = unit}
+        (rw (address, source) (effect (plain (store_unit p)) tt tt awake ok ready)) ready)

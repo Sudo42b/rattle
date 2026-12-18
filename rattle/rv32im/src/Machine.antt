@@ -13,7 +13,7 @@ from std.Bool use Bool, beq, cond, not, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, get_or, map, none, some
 
-abbrev modulus : ℕ
+abbrev pub modulus : ℕ
 modulus = 4294967296
 
 abbrev reduce : ℕ → ℕ
@@ -121,10 +121,11 @@ read initial slots address = elim (at slots address) [
   | value ∷ _ ↦ some value
 ]
 
-abbrev register : State → ℕ → Option ℕ
-register s = read s.initial.registers s.regs
+abbrev pub register : State → ℕ → Option ℕ
+register _ zero = some 0
+register s (suc i) = read s.initial.registers s.regs (suc i)
 
-abbrev write : Trie ℕ → ℕ → ℕ → Trie ℕ
+abbrev pub write : Trie ℕ → ℕ → ℕ → Trie ℕ
 write slots address value = change (λ _. [ value ]) slots address
 
 abbrev stack_word : State → ℕ → Bool
@@ -173,7 +174,8 @@ step s w =
     else if eqb opcode 0x03 && eqb g 2
     then (do
       let addr = reduce ((← a) + sext 12 n)
-      if stack_word s addr
+      if eqb addr mailbox then (do put (← s.initial.input))
+          else if stack_word s addr
           then read s.initial.memory s.stack ((addr - stack_low) / 4) >>= put
           else none)
     else if eqb opcode 0x23 && eqb g 2
@@ -194,7 +196,7 @@ step s w =
     else none
 
 abbrev pub start : Initial → State
-start initial = record { pc = base; initial = initial; regs = write empty 0 0; stack = empty }
+start initial = record { pc = base; initial = initial; regs = empty; stack = empty }
 
 -- Return (exit status, retired instructions, maximum allocated stack bytes).
 -- Include the finisher store, but not instructions in QEMU's reset ROM or
@@ -202,13 +204,15 @@ start initial = record { pc = base; initial = initial; regs = write empty 0 0; s
 abbrev pub Report : Type 0
 Report = ℕ × ℕ × ℕ
 
+-- Fetch is shared by whole-machine execution and the proof for code blocks.
+abbrev pub fetch : List ℕ → ℕ → Option ℕ
+fetch image pc = do
+  w ← get_elem? image ((pc - base) / 4)
+  only_if (leb base pc && ltb pc stack_low && eqb (pc % 4) 0 && ltb w modulus) w
+
 -- One architectural step, with no instruction budget or counters.
 abbrev pub advance : List ℕ → State → Option Step
-advance image s = do
-  w ← get_elem? image ((s.pc - base) / 4)
-  if leb base s.pc && ltb s.pc stack_low && eqb (s.pc % 4) 0 && ltb w modulus
-      then step s w
-      else none
+advance image s = fetch image s.pc >>= step s
 
 -- An uninitialized sp yields zero here, outside the stack region.
 abbrev pub sp_of : State → ℕ

@@ -9,7 +9,7 @@ abbrev pub mailbox : ℕ
 mailbox = 0x80020000
 
 pub data Entry : Type 0 where
-  closed byte_input : Entry
+  closed byte_input word_input : Entry
 
 abbrev pub rv32im : Target
 rv32im = record {

@@ -87,7 +87,7 @@ compare M.eq _ = op 0 4 >> emit (imm 0x13 3 t0 t0 1)
 compare M.ne _ = op 0 4 >> emit (alu 0 3 t0 0 t0)
 compare _ _ = invalid "unsupported RV32 comparison"
 
-abbrev arithmetic : M.BinaryOp → M.Ty → Build Unit
+abbrev pub arithmetic : M.BinaryOp → M.Ty → Build Unit
 arithmetic (M.add M.strict) _ = op 0 0
 arithmetic (M.sub M.strict) _ = op 32 0
 arithmetic (M.mul M.strict) _ = op 1 0

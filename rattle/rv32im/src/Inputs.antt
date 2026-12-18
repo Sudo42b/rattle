@@ -40,11 +40,11 @@ source_sound n (some (returned (int M.u8 (pos k)), [])) proof =
     ap (λ j. some (Source.result j, [])) (sym ((eqb-eq-true_iff n k).0 proof))
 source_sound _ _ proof = absurd (false≢true proof)
 
-abbrev target_ok : Report → Option Report → Bool
+abbrev pub target_ok : Report → Option Report → Bool
 target_ok (n, t, p) (some (m, u, q)) = eqb n m && (eqb t u && eqb p q)
 target_ok _ none = false
 
-target_sound : (r : Report) (it : Option Report) → target_ok r it ≡ true → it ≡ some r
+pub target_sound : (r : Report) (it : Option Report) → target_ok r it ≡ true → it ≡ some r
 target_sound (n, t, p) (some (m, u, q)) proof =
     let (a, bc) = (and-eq-true_iff (eqb n m) (eqb t u && eqb p q)).0 proof in
     let (b, c) = (and-eq-true_iff (eqb t u) (eqb p q)).0 bc in

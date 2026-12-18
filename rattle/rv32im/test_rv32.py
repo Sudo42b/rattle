@@ -42,11 +42,11 @@ class FirmwareTests(unittest.TestCase):
                 peak, count = self.check((rv32.HERE / f"examples/{name}.rt").read_text(), expected)
                 self.check_raw_boot(expected, peak, count)
 
-    def check_raw_boot(self, expected, peak, count):
+    def check_raw_boot(self, expected, peak, count, word=None):
         # Bypass the ELF loader, one instruction per translation block. QEMU
         # may still retire parking jumps while the finisher shuts it down.
         cmd = [
-            *rv32.QEMU, "-accel", "tcg,one-insn-per-tb=on",
+            *rv32.QEMU, *rv32.boot_input(word, 4), "-accel", "tcg,one-insn-per-tb=on",
             "-device", "loader,file=firmware.bin,addr=0x80000000,force-raw=on,cpu-num=0",
             "-d", "cpu,nochain", "-D", "trace.log",
         ]
@@ -132,6 +132,35 @@ class FirmwareTests(unittest.TestCase):
                 rv32.emulate(self.out, i ^ (i >> 1), i)
         self.assertEqual((self.out / "firmware.elf").read_bytes(), original)
 
+        # Corrupt only the last input's report. The generated certificate
+        # must not be able to hide it behind the selected input's result.
+        proof = self.out / "proof"
+        module = proof / rv32.MODULE
+        source = module.read_text()
+        head, sep, tail = source.rpartition("(128, 50, 96)")
+        self.assertTrue(sep)
+        module.write_text(head + "(129, 50, 96)" + tail)
+        with self.assertRaisesRegex(rv32.Error, "tested"):
+            rv32.antt(proof, "check", rv32.MODULE)
+
+    def test_word_image_and_proof_are_independent_of_the_sample(self):
+        source = (rv32.HERE / "examples/high_byte.rt").read_text()
+        self.build(source, "--input32", "0x89abcdef", "--expect", "137", "--run")
+        self.check_raw_boot(137, 80, 41, 0x89abcdef)
+        self.build(source, "--input32", "0xffffff", "--expect", "0", "--run", "--verify", "--no-cache")
+        self.check_raw_boot(0, 80, 39, 0xffffff)
+        for x in [0, 1, 0x01000000, 0x7fffffff, 0x80000000, 0xffffffff]:
+            rv32.emulate(self.out, x >> 24, x, 4)
+
+    def test_word_rgb332(self):
+        source = (rv32.HERE / "examples/rgb332.rt").read_text()
+        self.build(source, "--input32", "0x00ffaa7f", "--expect", "0xf5", "--run")
+        self.check_raw_boot(0xf5, 240, 138, 0x00ffaa7f)
+        for rgb in [0, 0xff000000, 0x1f1f3f, 0x202040, 0xff0000, 0xff00, 0xff, 0xffffffff]:
+            r, g, b = (rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255
+            expected = (r // 32) * 32 + (g // 32) * 4 + b // 64
+            rv32.emulate(self.out, expected, rgb, 4)
+
     def test_input_faults_are_not_hidden_by_the_selected_byte(self):
         self.build("fn main(x: u8) -> u8 { x + 1 }", "--input", "0", "--expect", "1",
                    error="input 255: MIR fault")
@@ -142,6 +171,47 @@ class FirmwareTests(unittest.TestCase):
         self.build("fn main() -> u8 { 42 }", "--input", "0", error="expected fn main(input: u8)")
         self.build("fn main(x: u8) -> u8 { x }", error="main isn't a fn")
         self.assertFalse(self.out.exists())
+
+    def test_word_operations_and_reassignment(self):
+        x = 0x86ab13f4
+        for expr, expected in [
+            ("((x & 15) * 15) + 20", 80), ("255 - (x & 255)", 11),
+            ("(x << 3) >> 24", 53), ("x / 0x80000800", 1),
+        ]:
+            with self.subTest(expression=expr):
+                self.build("fn main(x: u32) -> u8 { (" + expr + ") as u8 }",
+                           "--input32", str(x), "--expect", str(expected), "--run")
+        source = """fn main(x: u32) -> u8 {
+            let mut y = x;
+            y = y ^ (y >> 16);
+            (y % 251) as u8
+        }"""
+        self.build(source, "--input32", str(x), "--expect", str((x ^ (x >> 16)) % 251), "--run")
+
+    def test_a_passing_word_sample_is_insufficient(self):
+        # All three expressions are defined at zero. Elsewhere they can fault.
+        for expr, reason in [("x >> 23", "cannot prove u8 cast"),
+                             ("(x + 1) & 255", "without overflow"),
+                             ("(0u32 - x) & 255", "without underflow")]:
+            with self.subTest(expression=expr):
+                self.build("fn main(x: u32) -> u8 { (" + expr + ") as u8 }",
+                           "--input32", "0", error=reason)
+        self.build("fn main(x: u8) -> u8 { x }", "--input32", "0", error="expected fn main(input: u32)")
+        self.assertFalse(self.out.exists())
+
+    def test_word_kernel_rejects_a_different_answer_agreeing_at_zero(self):
+        source = (rv32.HERE / "examples/high_byte.rt").read_text()
+        self.build(source, "--input32", "0", "--expect", "0")
+        proof = self.out / "proof"
+        module = proof / rv32.MODULE
+        original = module.read_text()
+        # Change only the function in the theorem. Both expressions return
+        # zero at x = 0; the symbolic proof must reject their disagreement.
+        changed = re.sub(r"answer x =.*?\n\n", "answer x = 0\n\n", original, flags=re.S)
+        self.assertNotEqual(changed, original)
+        module.write_text(changed)
+        with self.assertRaisesRegex(rv32.Error, "in `mir`|in `rv`"):
+            rv32.antt(proof, "check", rv32.MODULE)
 
     def test_machine_guards(self):
         rv32.antt(rv32.HERE, "check", "src/Tests.antt")
