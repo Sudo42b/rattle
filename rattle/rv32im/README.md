@@ -22,6 +22,7 @@ python3 rv32.py examples/gray.rt -o ../build/rv32im/gray --input 0x80 --expect 0
 python3 rv32.py examples/high_byte.rt -o ../build/rv32im/high_byte --input32 0x89abcdef --expect 0x89 --run
 python3 rv32.py examples/rgb332.rt -o ../build/rv32im/rgb332 --input32 0x00ffaa7f --expect 0xf5 --run
 python3 rv32.py examples/clamp.rt -o ../build/rv32im/clamp --input32 0x100 --expect 255 --run
+python3 rv32.py examples/byte_length.rt -o ../build/rv32im/byte_length --input32 0x10000 --expect 3 --run
 ```
 
 The driver finds `antt/target/release/antt` or `antt` on PATH. Set `ANTT`
@@ -35,6 +36,7 @@ to override it. Building the self-hosted compiler is unnecessary.
 | [High byte of a word](examples/high_byte.rt) | `x >> 24` | 192 B | 80 B | 39 or 41 |
 | [RGB888 to RGB332](examples/rgb332.rt) | `0xXXRRGGBB` → `RRRGGGBB` | 592 B | 240 B | 136 or 138 |
 | [Saturating cast](examples/clamp.rt) | `min(x, 255)` | 268 B | 96 B | 49, 50 or 51 |
+| [Significant bytes](examples/byte_length.rt) | 0 to 4 | 496 B | 192 B | 63, 132, 199, 266 or 333 |
 
 Counts start at the image's first instruction and include the exit store.
 They exclude the reset ROM and the parking loop. These are instruction
@@ -108,7 +110,14 @@ The automatic proof covers a smaller fragment than byte input:
   `if x == 0 { 0 } else { (255u32 / x) as u8 }`. Proof size grows with
   the number of paths. Unsupported or excessively complex cases fail the
   build. There is no fallback to certifying only the sample.
-- Loops and calls currently require a closed or byte-input program.
+- Bounded `while` and `loop`, including `break` and early return. Each
+  [iteration](src/Loop.antt) must check against the same body, starting
+  with the previous iteration's locals and memory. The driver expands
+  at most 100 iterations including the final guard. For `byte_length`,
+  each shift reduces the upper bound by a factor of 256. After four
+  shifts only zero is possible, so there are five paths to check. The
+  firmware itself still contains the loop.
+- Calls currently require a closed or byte-input program.
 
 ## Check an existing image
 
@@ -152,7 +161,7 @@ the generated theorem `valid`:
    with an empty external event trace. For word input a [symbolic
    trace](src/Trace.antt) reconstructs the linked function's exact body.
    [Effects.antt](src/Effects.antt) derives the same machine-level claim
-   by composing actual frame reservations and memory requests, including
+   by composing actual frame reservations, loop steps and memory requests, including
    stack allocation, byte encoding, load, store and free.
 3. An [independent instruction decoder](src/Machine.antt) executes those
    words from the entry PC. Only x0 is fixed to zero. For **every initial

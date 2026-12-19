@@ -18,6 +18,7 @@ use RattleRV32.Calc as C
 use RattleRV32.Exit as Exit
 from RattleRV32.Inputs use permitted
 from RattleRV32.Machine use Initial, Report, run, supply
+use RattleRV32.Loop as L
 use RattleRV32.Main as P
 use RattleRV32.Route as R
 use RattleRV32.Storage as A
@@ -31,7 +32,7 @@ WORDS = 2**32
 COMPARISONS = {"eq", "ne", "lt", "gt", "le", "ge"}
 REVERSE = dict(eq="eq", ne="ne", lt="gt", gt="lt", le="ge", ge="le")
 COMPLEMENT = dict(eq="ne", ne="eq", lt="ge", ge="lt", le="gt", gt="le")
-SCOPES = {"storage", "unit_storage", "begin_block", "repeat_loop"}
+SCOPES = {"never_storage", "storage", "unit_storage", "begin_block", "repeat_loop"}
 BINARY = {"mask", "combine", "toggle", "plus", "minus", "times", "divide", "remainder", "shl", "shr"}
 
 
@@ -69,7 +70,7 @@ def hints(outline):
         args = tuple(map(int, args.split()))
         if op in BINARY | COMPARISONS:
             arity = 3
-        elif op in {"save", "save_unit", "fetch", "literal", "signed", "octet", "copy", "narrow", "predicate"}:
+        elif op in {"never_storage", "save", "save_unit", "fetch", "literal", "signed", "octet", "copy", "narrow", "predicate"}:
             arity = 2
         elif op in {"storage", "unit_storage", "unit_literal", "finish", "guard", "leave"}:
             arity = 1
@@ -287,19 +288,33 @@ class Builder:
             trail, depth = self.trace(stmt.parts[0], f"(T.inside {source})")
             name, _ = self.step(f"T.block e {start} {trail}")
             return name, depth - 1 if depth else None
-        if op in {"storage", "unit_storage"}:
-            slot, = args
+        if op in {"storage", "unit_storage", "never_storage"}:
+            slot = args[0]
             kind = "u32_slot" if op == "storage" else "unit_slot"
+            ty = f"(M.generic {args[1]})" if op == "never_storage" else f"(A.ty A.{kind})"
             index = self.allocations
             self.allocations += 1
             ptr = self.bind(f"pointer_into {index} {(index + 1) * 4096}")
             self.pointers[slot] = ptr
             self.state = self.bind(f"T.opened e {start} A.{kind} {slot} {ptr}")
             trail, depth = self.trace(stmt.parts[0], f"(T.inside {source})")
-            name, _ = self.step(f"T.slot e {start} A.{kind} {slot} {ptr} {trail} "
-                                "(refl, refl) refl (refl, refl)")
+            name, _ = self.step(f"T.slot e {start} A.{kind} {ty} {slot} {ptr} {trail} "
+                                "refl refl (refl, refl) refl (refl, refl)")
             return name, depth
-        if op in {"unsupported", "repeat_loop", "finish"}:
+        if op == "repeat_loop":
+            rounds = []
+            for _ in range(100):
+                before = self.state
+                trail, depth = self.trace(stmt.parts[0], f"(T.inside {source})")
+                if depth:
+                    last = self.bind(f"L.done e {before} {trail}")
+                    for frame, earlier in reversed(rounds):
+                        last = self.bind(f"L.more e {frame} {earlier} {last} refl refl refl")
+                    self.state = last + ".post"
+                    return last, depth - 1
+                rounds.append((before, self.bind(trail)))
+            raise Unsupported("word proof cannot establish loop exit within 100 iterations")
+        if op in {"unsupported", "finish"}:
             raise Unsupported(f"unsupported word MIR statement: {op}")
         return self.emit(op, args)
 
@@ -316,7 +331,17 @@ class Builder:
         self.math.extend(["", f"  abbrev {calc} : C.Calculation {a.name} {b.name}",
                           f"  {calc} = C.{op} {a.name} {b.name}{extra}"])
         name = self.number(expr, f"{calc}.value")
-        self.values[i] = Value(name, cap)
+        constant = None
+        if a.constant is not None and b.constant is not None:
+            fn = {"mask": operator.and_, "combine": operator.or_, "toggle": operator.xor,
+                  "plus": operator.add, "minus": operator.sub, "times": operator.mul,
+                  "divide": operator.floordiv, "remainder": operator.mod,
+                  "shl": operator.lshift, "shr": operator.rshift}
+            constant = fn[op](a.constant, b.constant) % WORDS
+        if constant is not None and cap != constant + 1:  # The kernel reduces the operation.
+            name = self.number(name, f"C.literal {constant} omega")
+            cap = constant + 1
+        self.values[i] = Value(name, cap, constant, minimum=constant or 0)
         args = f"{a.name}.n {b.name}.n {name}.n"
         step = self.step(f"T.binary e {self.state} {i} {j} {k} {calc}.op M.{b.kind} {args} "
                   f"refl refl refl (C.small {a.name}) (C.small {name}) refl refl {calc}.correct")
@@ -339,6 +364,17 @@ class Builder:
         term = f"C.{op} {a.name} {b.name}"
         if a.constant is not None and b.constant is not None:
             return str(getattr(operator, op)(a.constant, b.constant)).lower(), "refl"
+        # A proved disjoint range or singleton can decide a later loop
+        # guard. The comparison still executes in both the MIR and the ELF.
+        if op in {"eq", "ne"}:
+            known = a.cap <= b.minimum or b.cap <= a.minimum or (
+                a.minimum + 1 == a.cap and b.minimum + 1 == b.cap)
+        else:
+            compare = getattr(operator, op)
+            known = compare(a.minimum, b.cap - 1) == compare(a.cap - 1, b.minimum)
+        if known or a.name == b.name:
+            result = getattr(operator, op)(a.minimum, b.minimum)
+            return str(result).lower(), f"(grind_qf ({a.name}.below, {b.name}.below))"
         if self.chosen == len(self.decisions):
             raise Split("\n".join(self.answer + ["    " + term]))
         guard, result = self.decisions[self.chosen]
@@ -378,6 +414,10 @@ class Builder:
         bit = f"RattleRV32.Word.bit (C.{op} {a.name} {b.name})"
         if i in self.guard_locals:
             test, reason = self.condition(op, a, b)
+            if reason.startswith("(grind_qf"):
+                self.math.extend(["", f"  fixed{calc} : {calc}.test ≡ {test}",
+                                  f"  fixed{calc} = {reason}"])
+                reason = f"fixed{calc}"
             proof = f"(C.decide {calc} {test} {reason})"
             bit = f"RattleRV32.Word.bit {test}"
         name = self.number(bit, f"C.flag {test}")
@@ -447,7 +487,7 @@ class Builder:
             v = self.values[j]
             if v.kind == "unit":
                 self.values[i] = v
-                return self.step(f"T.copy {args} RattleLanguage.Value.unit M.unit refl refl refl")
+                return self.step(f"T.copy {args} unit M.unit refl refl refl")
             if v.kind == "u8":
                 self.values[i] = replace(v, copies=v.copies + 1)
                 term = f"(A.byte {v.name}.n) (M.int M.u8) refl refl"

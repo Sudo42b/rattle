@@ -9,14 +9,14 @@ from RattleMachine.History use empty_history
 from RattleMachine.Machine use
     MayEnd, State, Steps, first_step, halted, halts, is_asleep, moves, no_steps, performs, returned,
     running, schedules
-from RattleMachine.Thread use at_node, calls, new_thread, reserves, returns
+from RattleMachine.Thread use at_node, calls, chooses, new_thread, reserves, returns
 from RattleMachine.World use RequestChoice, World, perform
 from RattleMachineTests.Run use first_memory, placement
 from RattleMachineTests.Script use no_scripts
 from RattleMemory.Result use done
-from RattleTrees.Node use op, ◌⊕◌
-from RattleTrees.Proofs.Tree use node-bind, pure-bind, root-node
-from RattleTrees.Tree use Tree, node, pure, root, ◌>>=◌
+from RattleTrees.Node use choose, fin, op, ◌⊕◌
+from RattleTrees.Proofs.Tree use node-bind, pure-bind, root-node, step-bind
+from RattleTrees.Tree use Tree, node, pure, root, step, ◌>>=◌
 from std.Bool use false
 from std.List use [], ◌∷◌
 from std.Logic use inl
@@ -27,6 +27,10 @@ TreeOf = Tree (Op ⊕ Call)
 
 pub data Eval (target : Target) {A : Type 0} : TreeOf A → World → A → World → Type 0 where
   ready : {x : A} {w : World} → Eval target (pure x) w x w
+  silent : {t : TreeOf A} {w z : World} {v : A}
+      → is_asleep w 0 ≡ false
+      → Eval target t w v z
+      → Eval target (step t) w v z
   space : {room : Room} {next : Unit → TreeOf A} {w z : World} {v : A}
       → is_asleep w 0 ≡ false
       → Eval target (next tt) w v z
@@ -46,6 +50,7 @@ pub bind :
     → Eval target (rest x) mid y z
     → Eval target (first >>= rest) w y z
 bind rest ready tail = rw pure-bind tail
+bind rest (silent awake head) tail = rw step-bind (silent awake (bind rest head tail))
 bind rest (space awake head) tail = rw node-bind (space awake (bind rest head tail))
 bind rest (effect r choice answer awake ok head) tail =
     rw node-bind (effect r choice answer awake ok (bind rest head tail))
@@ -58,6 +63,10 @@ mod _ (program : Program) where
       → Eval program.declarations.target tree w v z
       → Steps program (active tree w) (active (pure v) z)
   steps ready = no_steps _
+  steps (silent {t} {w} awake head) = rw (root-node (choose (fin 0) λ _. t)) (
+      first_step
+        (schedules _ w 0 _ refl awake (moves (chooses (fin 0) (λ _. t) [ pure ] (0, omega))))
+        (steps head))
   steps (space {room} {next} {w} awake head) =
       rw (root-node (op (inl (reserve room)) next)) (
         first_step (schedules _ w 0 _ refl awake (moves (reserves room next [ pure ])))

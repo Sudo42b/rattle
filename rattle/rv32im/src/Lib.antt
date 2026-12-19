@@ -16,6 +16,7 @@ pub mod Effects
 pub mod Straight
 pub mod Storage
 pub mod Trace
+pub mod Loop
 pub mod Main
 pub mod Calc
 pub mod Plan

@@ -1,0 +1,9 @@
+// Bytes needed to encode an unsigned word without leading zeroes.
+fn main(mut x: u32) -> u8 {
+    let mut bytes = 0u32;
+    while x != 0 {
+        x = x >> 8;
+        bytes = bytes + 1;
+    }
+    bytes as u8
+}

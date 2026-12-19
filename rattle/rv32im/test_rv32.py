@@ -231,6 +231,31 @@ class FirmwareTests(unittest.TestCase):
             self.build("fn main(x:u32) -> u8 { if x == 0 { 42 } else { " + expr + " } }",
                        "--input32", "0", "--expect", "42", error=error)
 
+    def test_word_loop_exits_on_every_iteration(self):
+        source = (rv32.HERE / "examples/byte_length.rt").read_text()
+        self.build(source, "--input32", "0xffffffff", "--run", "--expect", "4")
+        self.build(source, "--input32", "0", "--verify", "--expect", "0")
+        for n, count in enumerate([63, 132, 199, 266, 333]):
+            hi = (1 << (8 * n)) - 1
+            self.check_raw_boot(n, 192, count, hi)
+            if n:
+                rv32.emulate(self.out, n, (hi >> 8) + 1, 4)
+
+    def test_word_break_return_and_nontermination(self):
+        source = """fn main(mut x:u32) -> u8 {
+            loop {
+                if x < 256 { break; }
+                x = x >> 8;
+            }
+            x as u8
+        }"""
+        self.build(source, "--input32", "0x12345678", "--run", "--expect", "0x12")
+        source = "fn main(x:u32) -> u8 { if x > 255 { return 255; } x as u8 }"
+        self.build(source, "--input32", "256", "--run", "--expect", "255")
+        rv32.emulate(self.out, 123, 123, 4)
+        self.build("fn main(x:u32) -> u8 { while x != 0 {} 0 }", "--input32", "0",
+                   error="cannot establish loop exit")
+
     def test_a_passing_word_sample_is_insufficient(self):
         # All three expressions are defined at zero. Elsewhere they can fault.
         for expr, reason in [("x >> 23", "cannot prove u8 cast"),

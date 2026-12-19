@@ -10,7 +10,7 @@ from std.Option use some
 pub data Hint : Type 0 where
   unsupported begin_block close repeat_loop : Hint
   storage unit_storage unit_literal finish guard leave : ℕ → Hint
-  save save_unit fetch literal octet signed copy narrow predicate : ℕ → ℕ → Hint
+  never_storage save save_unit fetch literal octet signed copy narrow predicate : ℕ → ℕ → Hint
   mask combine toggle plus minus times divide remainder shl shr eq ne lt gt le ge : ℕ → ℕ → ℕ → Hint
 
 abbrev operation : M.BinaryOp → ℕ → ℕ → ℕ → Hint
@@ -53,6 +53,7 @@ abbrev mutual
   statement (M.assign i r) = [ value i r ]
   statement (M.store (M.deref (M.copy i) (M.int M.u32)) (M.copy j)) = [ save i j ]
   statement (M.store (M.deref (M.copy i) M.unit) (M.copy j)) = [ save_unit i j ]
+  statement (M.with_storage i (M.generic j) inner) = never_storage i j ∷ (body inner ++ [ close ])
   statement (M.with_storage i M.unit inner) = unit_storage i ∷ (body inner ++ [ close ])
   statement (M.with_storage i (M.int M.u32) inner) = storage i ∷ (body inner ++ [ close ])
   statement (M.cond (M.copy i) on_true on_false) =

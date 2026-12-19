@@ -4,7 +4,7 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
 from RattleDenotation.Context use Context, gives, has_type
 from RattleDenotation.Denotation use
     Flow, after_block, and_then, exiting, normally, run_body, run_rvalue, run_statement, write
-from RattleDenotation.Expressions use Locals, evaluate, update
+from RattleDenotation.Expressions use Locals, begin_storage, end_storage, evaluate, update
 from RattleDenotation.Tables use late_method
 from RattleIntegers.Integer use pos
 from RattleLanguage.MemoryOp use free_stack, load, store
@@ -153,18 +153,24 @@ mod _ (e : Environment) (s : Frame) where
     world = after s.world (A.request k) p.address;
   }
 
-  abbrev pub slot : (k : A.Kind) (i : ℕ) (p : Pointer) {d : Option ℕ} (t : Trace e (opened k i p) d)
+  -- The temporary of type ! around an early return must have exactly the
+  -- same allocation and release as a zero-sized unit, even on an exit.
+  abbrev pub slot :
+      (k : A.Kind) (ty : M.Ty) (i : ℕ) (p : Pointer) {d : Option ℕ} (t : Trace e (opened k i p) d)
+      → begin_storage (context e.base) ty ≡ begin_storage (context e.base) (A.ty k)
+      → end_storage (context e.base) ty (ptr p) ≡ end_storage (context e.base) (A.ty k) (ptr p)
       → OK s.world (A.request k) p.address p
       → write (context e.base) e.types s.locals i (ptr p) ≡ some (opened k i p).locals
       → OK t.end.world (free_stack p (A.size k)) tt tt
       → Action e s d
-  slot k i p t alloc wrote free = record {
-    stmt = M.with_storage i (A.ty k) t.body;
+  slot k ty i p t begin end alloc wrote free = record {
+    stmt = M.with_storage i ty t.body;
     post = record t.end { world = after t.end.world (free_stack p (A.size k)) tt };
     early = refl;
     proof =
-        S.storage (context e.base) e.types i (A.ty k) t.body (ptr p)
-          (A.alloc e.base s.world p k alloc) wrote t.proof (A.free e.base t.end.world p k free);
+        S.storage (context e.base) e.types i ty t.body (ptr p)
+          (rw begin (A.alloc e.base s.world p k alloc)) wrote t.proof
+          (rw end (A.free e.base t.end.world p k free));
   }
 
   abbrev pub save : (i j : ℕ) (p : Pointer) (x : ℕ)
