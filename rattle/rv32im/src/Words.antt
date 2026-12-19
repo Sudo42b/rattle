@@ -1,16 +1,16 @@
 -- A universal, per-image word-input certificate, without a table of inputs.
-from Prim.Native.Nat use ◌+◌, ◌<◌
+from Prim.Native.Nat use ◌<◌
 from RattleRV32.Codegen use generate
 from RattleRV32.Execution use halts
-from RattleRV32.Exit use cost, report
 from RattleRV32.Frontend use App, lower_for
 from RattleRV32.Inputs use permitted
 from RattleRV32.Loader use Boots, boots, decode, payload, same_result
-from RattleRV32.Machine use Initial, run, supply
+from RattleRV32.Machine use Initial, Report, run, supply
 from RattleRV32.Target use word_input
 from RattleRV32.Word use modulus
 from RattleReference.Prelude use List, Outcome, Result, Text, accepted, some, ℕ, ◌>>=◌
-from std.Path use subst, ◌≡◌
+from std.Bool use Bool, cond, false, true
+from std.Path use refl, subst, ◌≡◌
 
 abbrev pub lower : Text → Result App
 lower = lower_for word_input
@@ -18,7 +18,21 @@ lower = lower_for word_input
 abbrev pub generated : Text → Outcome (List ℕ × Unit)
 generated source = (lower source >>= generate) tt
 
-mod _ (source : Text) (image binary elf : List ℕ) (answer : ℕ → ℕ) (count peak : ℕ) where
+-- Each leaf proves an exact result, instruction count and high-water mark.
+-- Splitting on a guard requires both continuations, even when the sample
+-- input used by the simulator follows only one of them.
+abbrev pub Certified : Text → List ℕ → ℕ → Report → Type 0
+Certified source image x r =
+    permitted (lower source tt) x r.0 × ((s : Initial) → run (supply s x) image r.1 ≡ some r)
+
+pub split : {P : Report → Type 0} (b : Bool) (left right : Report)
+    → (b ≡ true → P left)
+    → (b ≡ false → P right)
+    → P (cond b left right)
+split true _ _ on_true _ = on_true refl
+split false _ _ _ on_false = on_false refl
+
+mod _ (source : Text) (image binary elf : List ℕ) (profile : ℕ → Report) where
   abbrev pub agrees : Type 0
   agrees =
       (generated source ≡ accepted (image, tt))
@@ -26,24 +40,22 @@ mod _ (source : Text) (image binary elf : List ℕ) (answer : ℕ → ℕ) (coun
       × (decode binary ≡ some image)
       × ((s : Initial) (x : ℕ)
           → x < modulus
-          → permitted (lower source tt) x (answer x)
-            × (run (supply s x) image (cost (answer x) + count)
-                ≡ some (report count peak (answer x)))
-            × Boots elf (supply s x) (answer x))
+          → permitted (lower source tt) x (profile x).0
+            × (run (supply s x) image (profile x).1 ≡ some (profile x))
+            × Boots elf (supply s x) (profile x).0)
 
   pub validate :
       generated source ≡ accepted (image, tt)
       → payload elf ≡ some binary
       → decode binary ≡ some image
-      → ((x : ℕ) → x < modulus → permitted (lower source tt) x (answer x))
-      → ((s : Initial) (x : ℕ)
-          → x < modulus
-          → run (supply s x) image (cost (answer x) + count) ≡ some (report count peak (answer x)))
+      → ((x : ℕ) → x < modulus → Certified source image x (profile x))
       → agrees
-  validate made packed decoded mir rv = (made, packed, decoded,
-      λ s x h. (mir x h, rv s x h,
-        boots {elf = elf} {initial = supply s x} packed decoded
-          (halts (supply s x) image _ (answer x) peak (rv s x h))))
+  validate made packed decoded proven = (made, packed, decoded,
+      λ s x h.
+        let (mir, rv) = proven x h in
+        (mir, rv s,
+          boots {elf = elf} {initial = supply s x} packed decoded
+            (halts (supply s x) image _ (profile x).0 (profile x).2 (rv s))))
 
   pub refines :
       agrees

@@ -21,6 +21,7 @@ python3 rv32.py examples/crc8.rt -o ../build/rv32im/crc8 --expect 0xf4 --run
 python3 rv32.py examples/gray.rt -o ../build/rv32im/gray --input 0x80 --expect 0xc0 --run
 python3 rv32.py examples/high_byte.rt -o ../build/rv32im/high_byte --input32 0x89abcdef --expect 0x89 --run
 python3 rv32.py examples/rgb332.rt -o ../build/rv32im/rgb332 --input32 0x00ffaa7f --expect 0xf5 --run
+python3 rv32.py examples/clamp.rt -o ../build/rv32im/clamp --input32 0x100 --expect 255 --run
 ```
 
 The driver finds `antt/target/release/antt` or `antt` on PATH. Set `ANTT`
@@ -33,6 +34,7 @@ to override it. Building the self-hosted compiler is unnecessary.
 | [Gray code, byte input](examples/gray.rt) | `x ^ (x >> 1)` | 228 B | 96 B | 48 or 50 |
 | [High byte of a word](examples/high_byte.rt) | `x >> 24` | 192 B | 80 B | 39 or 41 |
 | [RGB888 to RGB332](examples/rgb332.rt) | `0xXXRRGGBB` → `RRRGGGBB` | 592 B | 240 B | 136 or 138 |
+| [Saturating cast](examples/clamp.rt) | `min(x, 255)` | 268 B | 96 B | 49, 50 or 51 |
 
 Counts start at the image's first instruction and include the exit store.
 They exclude the reset ROM and the parking loop. These are instruction
@@ -72,27 +74,41 @@ this runs the same high-byte image with a different input:
 python3 rv32.py examples/high_byte.rt -o ../build/rv32im/high_byte --verify --input32 0x00ffffff --expect 0 --run
 ```
 
-The selected word supplies a sample run and a resource estimate. AnTT
+The selected word supplies a sample run. AnTT
 then checks the generated [word theorem](src/Words.antt) with a symbolic
 variable `x < 4294967296`. The proof and image are independent of the sample.
 For the high-byte example the certificate's `answer x` is `x / 2^24`.
-Only the exit stub needs a case check over its 256 possible **outputs**.
+The certificate's `profile x` gives the result, instruction count and
+peak stack for that word. Only the exit stub needs a case check over its
+256 possible **outputs**.
+
+For example, the clamp has two MIR paths. Under `x < 256` the exact cast
+to `u8` is safe. The other path returns 255. Both proofs check the linked
+function, including the code skipped by each jump, and follow the actual
+branch instructions from reset through return. Input 255 takes 51
+instructions; 256 takes 50. Try them with the same proof:
+
+```sh
+python3 rv32.py examples/clamp.rt -o ../build/rv32im/clamp --verify --input32 255 --expect 255 --run
+```
 
 The automatic proof covers a smaller fragment than byte input:
 
-- Straight-line `u32` expressions, including named locals, reuse and
-  reassignment, ending in an exact cast to `u8`.
-- `&`, `|`, `^`, left and right shifts by constants below 32, division
-  and remainder by positive constants, and addition, subtraction and
+- `u32` expressions, including named locals, reuse and
+  reassignment, returning a byte literal or an exact cast to `u8`.
+- `&`, `|`, `^`, left and right shifts by counts below 32, division
+  and remainder by positive values, and addition, subtraction and
   multiplication when the bounds suffice. The [range rules](src/Calc.antt)
   are conservative. For example, `(x >> 23) as u8` fails even at sample
   zero, whereas `((x >> 23) & 255) as u8` works.
-- Unsigned comparisons `==`, `!=`, `<`, `<=`, `>`, `>=` followed by a cast
-  to `u8`. For example, `(x >= 0x80000000) as u8` returns 1 for the upper
+- Unsigned comparisons `==`, `!=`, `<`, `<=`, `>`, `>=` in nested `if`/`else`
+  expressions or followed by a cast to `u8`. For example, `(x >= 0x80000000) as u8` returns 1 for the upper
   half of the word range and 0 otherwise.
-- No input-dependent control flow or calls in the word proof. Use
-  `--input` for byte programs with branches and loops. There is no
-  fallback to certifying only the sample.
+- A branch can establish a lower or upper bound for later uses, e.g.
+  `if x == 0 { 0 } else { (255u32 / x) as u8 }`. Proof size grows with
+  the number of paths. Unsupported or excessively complex cases fail the
+  build. There is no fallback to certifying only the sample.
+- Loops and calls currently require a closed or byte-input program.
 
 ## Check an existing image
 

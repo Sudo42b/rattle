@@ -198,6 +198,39 @@ class FirmwareTests(unittest.TestCase):
                 for x, expected in zip([boundary - 1, boundary, boundary + 1], results):
                     rv32.emulate(self.out, expected, x, 4)
 
+    def test_word_clamp_follows_both_paths(self):
+        source = (rv32.HERE / "examples/clamp.rt").read_text()
+        self.build(source, "--input32", "0", "--expect", "0", "--run")
+        self.build(source, "--input32", "0xffffffff", "--expect", "255", "--run", "--verify")
+        for x, count in [(0, 49), (1, 51), (255, 51), (256, 50), (0xffffffff, 50)]:
+            self.check_raw_boot(min(x, 255), 96, count, x)
+
+        # The profile of the arm skipped at x = 0 must also be exact.
+        proof = self.out / "proof"
+        module = proof / rv32.MODULE
+        original = module.read_text()
+        changed = original.replace("Exit.report 42 96", "Exit.report 43 96")
+        self.assertNotEqual(original, changed)
+        module.write_text(changed)
+        with self.assertRaisesRegex(rv32.Error, r"in `Path\d+\.rv`"):
+            rv32.antt(proof, "check", rv32.MODULE)
+
+    def test_word_guarded_arithmetic(self):
+        for body, x, expected in [
+            ("if x == 0 { 0 } else { (255u32 / x) as u8 }", 10, 25),
+            ("if x >= 32 { 0 } else { ((1u32 << x) & 255) as u8 }", 7, 128),
+            ("if x >= 0xffffff00 { (x - 0xffffff00) as u8 } else { 0 }", 0xffffffff, 255),
+            ("let y = if x < 32 { x * 4 } else { x >> 25 }; y as u8", 31, 124),
+            ("if x > 255 { 255 } else { if x < 100 { 0 } else { x as u8 } }", 100, 100),
+        ]:
+            with self.subTest(body=body):
+                self.build("fn main(x:u32) -> u8 { " + body + " }",
+                           "--input32", str(x), "--expect", str(expected), "--run")
+        for expr, error in [("(x + 1) as u8", "without overflow"), ("x as u8", "cannot prove u8"),
+                            ("(1u32 >> x) as u8", "shift count"), ("(1u32 / 0) as u8", "divisor")]:
+            self.build("fn main(x:u32) -> u8 { if x == 0 { 42 } else { " + expr + " } }",
+                       "--input32", "0", "--expect", "42", error=error)
+
     def test_a_passing_word_sample_is_insufficient(self):
         # All three expressions are defined at zero. Elsewhere they can fault.
         for expr, reason in [("x >> 23", "cannot prove u8 cast"),

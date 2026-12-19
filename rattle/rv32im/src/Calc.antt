@@ -12,9 +12,9 @@ from native.Bits use bit_and-le_left, bit_and-le_right, bit_or-lt-two-pow, bit_x
 from native.Bool use eqb, leb, ltb, ltb-eq-true_iff
 from native.Nat use
     add-zero, div-le_self, div-lt_iff_lt-mul, lt_of_lt_of_le, mod-eq_of_lt, mod-lt, mul-le-mul,
-    one-le-pow
+    mul-le-mul_left, one-le-pow, pow-le-pow_right
 from std.Bool use Bool, false, not, true
-from std.Path use refl, ◌≡◌
+from std.Path use refl, subst, ◌≡◌
 
 pub record Number : Type 0 where
   pub n : ℕ
@@ -34,6 +34,9 @@ input n h = record { n = n; cap = modulus; below = h; fits = omega }
 abbrev pub literal : (n : ℕ) → n < modulus → Number
 literal n h = record { n = n; cap = suc n; below = omega; fits = omega }
 
+abbrev pub tighten : (a : Number) (limit : ℕ) → a.n < limit → limit ≤ modulus → Number
+tighten a limit h fits = record { n = a.n; cap = limit; below = h; fits = fits }
+
 pub record Calculation (a b : Number) : Type 0 where
   pub op : M.BinaryOp
   pub value : Number
@@ -44,6 +47,14 @@ difference a b h = grind_qf
 
 pub nonzero : (n : ℕ) → 0 < n → eqb_ℤ (pos n) (pos 0) ≡ false
 nonzero n h = grind_qf
+
+pub scale : (n d limit minimum : ℕ) → minimum ≤ d → n ≤ limit * minimum → n ≤ limit * d
+scale n d limit minimum bound small_enough = omega (mul-le-mul_left limit bound)
+
+pub shift_bound :
+    (n d limit minimum : ℕ) → minimum ≤ d → n ≤ limit * 2 ^ minimum → n ≤ limit * 2 ^ d
+shift_bound n d limit minimum bound =
+    scale n (2 ^ d) limit (2 ^ minimum) (pow-le-pow_right omega bound)
 
 mod _ (a b : Number) where
   abbrev pub mask : Calculation a b
@@ -129,9 +140,9 @@ mod _ (a b : Number) where
     op = M.rem M.strict;
     value = record {
       n = a.n % b.n;
-      cap = b.n;
-      below = mod-lt a.n positive;
-      fits = omega (small b);
+      cap = b.cap - 1;
+      below = omega (mod-lt a.n positive, b.below);
+      fits = omega b.fits;
     };
     correct =
         rw (nonzero b.n positive, fits_word (a.n / b.n) (omega (div-le_self a.n b.n, small a)))
@@ -147,10 +158,15 @@ mod _ (a b : Number) where
         correct = rw (fits_word (a.n + b.n) (lt_of_lt_of_le below fits)) refl;
       }
 
-  abbrev pub minus : b.n ≤ a.n → Calculation a b
-  minus ordered = record {
+  abbrev pub minus : (minimum : ℕ) → minimum ≤ b.n → b.n ≤ a.n → Calculation a b
+  minus minimum bound ordered = record {
     op = M.sub M.strict;
-    value = record { n = a.n - b.n; cap = a.cap; below = omega a.below; fits = a.fits };
+    value = record {
+      n = a.n - b.n;
+      cap = a.cap - minimum;
+      below = omega a.below;
+      fits = omega a.fits;
+    };
     correct = rw (difference a.n b.n ordered, fits_word (a.n - b.n) (omega (small a))) refl;
   }
 
@@ -172,6 +188,10 @@ pub record Comparison (a b : Number) : Type 0 where
   pub op : M.BinaryOp
   pub test : Bool
   pub correct : Valid op a.n b.n (bool test)
+
+pub decide :
+    {a b : Number} (c : Comparison a b) (t : Bool) → c.test ≡ t → Valid c.op a.n b.n (bool t)
+decide {a} {b} c t h = subst (λ p. Valid c.op a.n b.n (bool p)) h c.correct
 
 pub is_bit : (p : Bool) → bit p < 2
 is_bit true = omega

@@ -5,27 +5,33 @@ instruction counts. AnTT checks them against the linked MIR and loaded words.
 """
 
 from dataclasses import dataclass, replace
+import operator
 import re
+from textwrap import indent
 
 IMPORTS = """from Prim.Native.Nat use bit_and, bit_or, bit_xor, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
 from RattleLanguage.Options use is_some
 use RattleLanguage.Syntax as M
+from RattleLanguage.Value use unit
 from RattleMemory.Memory use pointer_into
 use RattleRV32.Calc as C
 use RattleRV32.Exit as Exit
 from RattleRV32.Inputs use permitted
-from RattleRV32.Machine use Initial, run, supply
+from RattleRV32.Machine use Initial, Report, run, supply
 use RattleRV32.Main as P
 use RattleRV32.Route as R
 use RattleRV32.Storage as A
 use RattleRV32.Trace as T
 from RattleRV32.Word use modulus, word
-from RattleRV32.Words use agrees, generated, lower, refines, validate
-from RattleReference.Prelude use true
+from RattleRV32.Words use Certified, agrees, generated, lower, refines, split, validate
+from std.Bool use Bool, cond, false, true
 """
 
 WORDS = 2**32
 COMPARISONS = {"eq", "ne", "lt", "gt", "le", "ge"}
+REVERSE = dict(eq="eq", ne="ne", lt="gt", gt="lt", le="ge", ge="le")
+COMPLEMENT = dict(eq="ne", ne="eq", lt="ge", ge="lt", le="gt", gt="le")
+SCOPES = {"storage", "unit_storage", "begin_block", "repeat_loop"}
 BINARY = {"mask", "combine", "toggle", "plus", "minus", "times", "divide", "remainder", "shl", "shr"}
 
 
@@ -38,6 +44,7 @@ class Value:
     name: str
     cap: int  # Exclusive upper bound
     constant: int | None = None
+    minimum: int = 0
     loads: int = 0
     kind: str = "u32"
     copies: int = 0
@@ -60,15 +67,13 @@ def hints(outline):
             raise Unsupported("unexpected MIR hint")
         op, args = match.groups()
         args = tuple(map(int, args.split()))
-        if op == "unsupported":
-            raise Unsupported("word proof supports straight-line u32 expressions ending in a u8 cast")
         if op in BINARY | COMPARISONS:
             arity = 3
-        elif op in {"save", "save_unit", "fetch", "literal", "signed", "copy", "narrow", "predicate"}:
+        elif op in {"save", "save_unit", "fetch", "literal", "signed", "octet", "copy", "narrow", "predicate"}:
             arity = 2
-        elif op in {"storage", "unit_storage", "unit_literal", "finish"}:
+        elif op in {"storage", "unit_storage", "unit_literal", "finish", "guard", "leave"}:
             arity = 1
-        elif op in {"begin_block", "close", "binding"}:
+        elif op in {"begin_block", "close", "unsupported", "repeat_loop"}:
             arity = 0
         else:
             raise Unsupported("unknown MIR hint")
@@ -87,19 +92,22 @@ def calculate(op, a, b):
         fn = "bit_or" if op == "combine" else "bit_xor"
         return 2**width, f" {width} omega omega omega", f"{fn} {x} {y}"
     if op in {"shr", "shl"}:
-        if b.constant is None or b.constant >= 32:
-            raise Unsupported("word proof requires a constant shift in 0..31")
+        if b.cap > 32:
+            raise Unsupported("cannot prove shift count in 0..31")
+        count = f"(omega {y}.below)"
         if op == "shr":
-            cap = ((a.cap - 1) >> b.constant) + 1
-            return cap, f" {cap} omega omega omega", f"{x} / 2 ^ {y}"
-        return WORDS, " omega", f"{x} * 2 ^ {y} % modulus"
+            cap = ((a.cap - 1) >> b.minimum) + 1
+            bound = f"(C.shift_bound {x}.cap {y}.n {cap} {b.minimum} grind_qf omega)"
+            return cap, f" {cap} {count} {bound} omega", f"{x} / 2 ^ {y}"
+        return WORDS, f" {count}", f"{x} * 2 ^ {y} % modulus"
     if op in {"divide", "remainder"}:
-        if not b.constant:
-            raise Unsupported("word proof requires a positive constant divisor")
+        if not b.minimum:
+            raise Unsupported("cannot prove a positive divisor")
         if op == "divide":
-            cap = (a.cap - 1) // b.constant + 1
-            return cap, f" {cap} omega omega omega", f"{x} / {y}"
-        return b.constant, " omega", f"{x} % {y}"
+            cap = (a.cap - 1) // b.minimum + 1
+            bound = f"(C.scale {x}.cap {y}.n {cap} {b.minimum} grind_qf omega)"
+            return cap, f" {cap} grind_qf {bound} omega", f"{x} / {y}"
+        return b.cap - 1, " grind_qf", f"{x} % {y}"
     if op == "plus":
         cap = a.cap + b.cap - 1
         term = f"{x} + {y}"
@@ -107,44 +115,116 @@ def calculate(op, a, b):
         cap = (a.cap - 1) * (b.cap - 1) + 1
         term = f"{x} * {y}"
     else:
-        if not (b.constant == 0 or a.name == b.name or
-                (a.constant is not None and a.constant >= b.cap - 1)):
+        if a.minimum < b.cap - 1 and a.name != b.name:
             raise Unsupported("cannot establish u32 subtraction without underflow")
-        return a.cap, f" (omega {b.name}.below)", f"{x} - {y}"
+        return a.cap - b.minimum, f" {b.minimum} grind_qf (grind_qf {b.name}.below)", f"{x} - {y}"
     if cap > WORDS:
         raise Unsupported(f"cannot establish u32 {op} without overflow")
     return cap, " omega", term
 
 
-def operators(words):
-    """Locate OP instructions in the entry function; the proof checks each PC."""
-    # The boot stub executes four words through jal ra,main. The prologue
-    # skips the overflow trap. Within this fragment control is then linear.
-    if len(words) < 4 or words[3] & 0xfff != 0xef:
-        raise Unsupported("unexpected word entry stub")
-    jal = words[3]
-    offset = ((jal >> 21 & 1023) << 1 | (jal >> 20 & 1) << 11 |
-              (jal >> 12 & 255) << 12 | (jal >> 31) << 20)
-    entry = 3 + offset // 4
-    # Each successful let skips one additional jump to the trap.
-    skipped = 0
-    for pc in range(entry, len(words)):
-        inst = words[pc]
-        if inst == 0x8067:  # ret
-            return
-        if inst & 127 == 0x6f and inst & (1 << 31):
-            skipped += 1
-        if inst & 127 == 0x33:
-            yield pc - entry + 4 - skipped, pc
+@dataclass(frozen=True)
+class Statement:
+    op: str
+    args: tuple
+    parts: tuple
+
+
+def parse(outline):
+    """Restore the block structure of Plan.body, including skipped suffixes."""
+    stream = iter(hints(outline))
+
+    def body(nested):
+        result = []
+        for op, args in stream:
+            if op == "close":
+                if nested:
+                    return result
+                raise Unsupported("unmatched MIR scope")
+            count = 2 if op == "guard" else int(op in SCOPES)
+            result.append(Statement(op, args, tuple(body(True) for _ in range(count))))
+        if nested:
+            raise Unsupported("unterminated MIR scope")
+        return result
+
+    return body(False)
+
+
+def guards(body):
+    for stmt in body:
+        if stmt.op == "guard":
+            yield stmt.args[0]
+        for inner in stmt.parts:
+            yield from guards(inner)
+
+
+class Walk:
+    """Locate ALU instructions along a candidate path through the actual image.
+
+    Follows the backend's branch-over-JAL convention. AnTT checks the full
+    fetch/decode trace, including every jump, return address and stack check.
+    """
+    def __init__(self, words):
+        self.words = words
+        self.decisions = []
+        self.count = self.peak = 0
+        self.instructions = self.follow()
+
+    def follow(self):
+        pc = used = branch = 0
+        stack = []
+        while pc != 4:  # Back at the boot stub after main's return.
+            if not 0 <= pc < len(self.words) or self.count >= 100_000:
+                raise Unsupported("word path does not reach the board exit")
+            word = self.words[pc]
+            code = word & 127
+            advance = 1
+            if code == 0x33:
+                yield self.count, pc
+            elif code == 0x6f:  # JAL: J-immediate is a signed byte offset.
+                offset = ((word >> 21 & 1023) << 1 | (word >> 20 & 1) << 11 |
+                          (word >> 12 & 255) << 12) - ((word >> 31) << 20)
+                if word >> 7 & 31 == 1:
+                    stack.append(pc + 1)
+                advance = offset // 4
+            elif word == 0x8067 and stack:
+                advance = stack.pop() - pc
+            elif code == 0x63:
+                kind = word >> 12 & 7
+                if kind == 7:  # BGEU sp,t0 in the prologue.
+                    advance = 2
+                elif kind == 1 and branch < len(self.decisions):
+                    advance = 2 if self.decisions[branch] else 1
+                    branch += 1
+                else:
+                    raise Unsupported("unexpected branch on word path")
+            elif word & 0xfffff == 0x10113:  # ADDI sp,sp,imm
+                used -= (word >> 20 & 2047) - ((word >> 31) << 11)
+                self.peak = max(self.peak, used)
+            elif word == 0:
+                raise Unsupported("word path reaches a trap")
+            pc += advance
+            self.count += 1
+        if used or stack or branch != len(self.decisions):
+            raise Unsupported("incomplete word path")
+
+
+class Split(Exception):
+    """Request two proofs of the same program, one under each hypothesis."""
 
 
 class Builder:
-    def __init__(self, words):
+    def __init__(self, words, decisions, body):
         self.values = {0: Value("v0", WORDS, loads=1)}
         self.pointers = {}
         self.memory = {}
+        self.allocations = 0
+        self.guard_locals = set(guards(body))
+        self.decisions = decisions
+        self.chosen = 0
         self.words = words
-        self.instructions = operators(words)
+        self.walk = Walk(words)
+        self.instructions = self.walk.instructions
         self.executed = 0
         self.path = "(R.boot image (supply s x))"
         self.route = []
@@ -153,9 +233,6 @@ class Builder:
         self.steps = ["    let m = P.extract (P.lookup (lower source tt)) found in",
                       "    let e = P.env m in", "    let initial = P.start x in"]
         self.state = "initial"
-        self.scopes = []
-        self.body = []
-        self.root = None
         self.serial = 0
 
     def bind(self, expr):
@@ -166,32 +243,65 @@ class Builder:
 
     def step(self, expr):
         name = self.bind(expr)
-        self.body.append(name)
         self.state = name + ".post"
+        return name, None
 
-    def open(self, slot, kind="u32_slot"):
-        self.scopes.append((self.state, self.body, slot, kind))
-        self.body = []
-        if slot is not None:
-            index = len(self.pointers)
+    def trace(self, body, source):
+        # 'source' is a projection from the linked function, used only to
+        # recover skipped MIR. The complete reconstructed body must match.
+        previous = []
+        for stmt in body:
+            name, depth = self.statement(stmt, source)
+            source = f"(T.tail {source})"
+            if depth is not None:
+                trail = f"(T.stop {name} {source})"
+                break
+            previous.append(name)
+        else:
+            trail = f"(T.empty e {self.state})"
+            depth = None
+        for first in reversed(previous):
+            trail = f"(T.then_do {first} {trail})"
+        return trail, depth
+
+    def statement(self, stmt, source):
+        op, args = stmt.op, stmt.args
+        start = self.state
+        if op == "leave":
+            name, _ = self.step(f"T.leave e {start} {args[0]}")
+            return name, args[0]
+        if op == "guard":
+            test = self.values[args[0]].predicate
+            if test not in {"true", "false"}:
+                raise Unsupported("expected a boolean guard")
+            self.walk.decisions.append(test == "true")
+            parts = [f"(T.arm {b} {source})" for b in ("true", "false")]
+            index = int(test == "false")
+            parts[index], depth = self.trace(stmt.parts[index], parts[index])
+            result = self.bind(parts[index])
+            parts[index] = result + ".body"
+            name, _ = self.step(f"T.branch e {start} {args[0]} {test} {result} "
+                                f"{parts[0]} {parts[1]} refl refl")
+            return name, depth
+        if op == "begin_block":
+            trail, depth = self.trace(stmt.parts[0], f"(T.inside {source})")
+            name, _ = self.step(f"T.block e {start} {trail}")
+            return name, depth - 1 if depth else None
+        if op in {"storage", "unit_storage"}:
+            slot, = args
+            kind = "u32_slot" if op == "storage" else "unit_slot"
+            index = self.allocations
+            self.allocations += 1
             ptr = self.bind(f"pointer_into {index} {(index + 1) * 4096}")
             self.pointers[slot] = ptr
-            self.state = self.bind(f"T.opened e {self.state} A.{kind} {slot} {ptr}")
-
-    def close(self):
-        if not self.scopes:
-            raise Unsupported("unmatched MIR scope")
-        trace = f"(T.empty e {self.state})"
-        for name in reversed(self.body):
-            trace = f"(T.then_do {name} {trace})"
-        self.state, self.body, slot, kind = self.scopes.pop()
-        if slot is None and not self.scopes:
-            self.root = trace
-        elif slot is None:
-            self.step(f"T.block e {self.state} {trace}")
-        else:
-            self.step(f"T.slot e {self.state} A.{kind} {slot} {self.pointers[slot]} {trace} "
-                      "(refl, refl) refl (refl, refl)")
+            self.state = self.bind(f"T.opened e {start} A.{kind} {slot} {ptr}")
+            trail, depth = self.trace(stmt.parts[0], f"(T.inside {source})")
+            name, _ = self.step(f"T.slot e {start} A.{kind} {slot} {ptr} {trail} "
+                                "(refl, refl) refl (refl, refl)")
+            return name, depth
+        if op in {"unsupported", "repeat_loop", "finish"}:
+            raise Unsupported(f"unsupported word MIR statement: {op}")
+        return self.emit(op, args)
 
     def number(self, expr, proof):
         name = f"v{len(self.answer)}"
@@ -208,7 +318,7 @@ class Builder:
         name = self.number(expr, f"{calc}.value")
         self.values[i] = Value(name, cap)
         args = f"{a.name}.n {b.name}.n {name}.n"
-        self.step(f"T.binary e {self.state} {i} {j} {k} {calc}.op M.{b.kind} {args} "
+        step = self.step(f"T.binary e {self.state} {i} {j} {k} {calc}.op M.{b.kind} {args} "
                   f"refl refl refl (C.small {a.name}) (C.small {name}) refl refl {calc}.correct")
 
         count, pc = next(self.instructions)
@@ -223,17 +333,58 @@ class Builder:
         self.executed = count + 1
         self.path = end
 
+        return step
+
+    def condition(self, op, a, b):
+        term = f"C.{op} {a.name} {b.name}"
+        if a.constant is not None and b.constant is not None:
+            return str(getattr(operator, op)(a.constant, b.constant)).lower(), "refl"
+        if self.chosen == len(self.decisions):
+            raise Split("\n".join(self.answer + ["    " + term]))
+        guard, result = self.decisions[self.chosen]
+        self.chosen += 1
+        proof = f"h{guard}"
+        # Use the comparison as a range fact for every alias of its operand,
+        # including values subsequently reloaded through a stack address.
+        for x, y, relation in [(a, b, op), (b, a, REVERSE[op])]:
+            if not result:
+                relation = COMPLEMENT[relation]
+            if y.constant is None:
+                continue
+            limit, minimum = x.cap, x.minimum
+            if relation in {"lt", "le", "eq"}:
+                limit = min(limit, y.constant + int(relation != "lt"))
+            if relation in {"gt", "ge", "eq"}:
+                minimum = max(minimum, y.constant + int(relation == "gt"))
+            if relation == "ne" and y.constant == minimum:
+                minimum += 1
+            if relation == "ne" and y.constant + 1 == limit:
+                limit -= 1
+            name = x.name
+            if limit < x.cap:
+                name = self.number(name, f"C.tighten {name} {limit} (grind_qf {name}.below) omega")
+            for table in [self.memory, self.values]:
+                for i, v in table.items():
+                    if v.name == x.name:
+                        table[i] = replace(v, name=name, cap=limit, minimum=minimum)
+        return str(result).lower(), proof
+
     def compare(self, op, i, j, k):
         a, b = self.values[j], self.values[k]
         calc = f"c{len(self.answer)}"
         self.math.extend(["", f"  abbrev {calc} : C.Comparison {a.name} {b.name}",
                           f"  {calc} = C.compare_{op} {a.name} {b.name}"])
-        test = f"{calc}.test"
-        name = self.number(f"RattleRV32.Word.bit (C.{op} {a.name} {b.name})", f"C.flag {test}")
+        test, proof = f"{calc}.test", f"{calc}.correct"
+        bit = f"RattleRV32.Word.bit (C.{op} {a.name} {b.name})"
+        if i in self.guard_locals:
+            test, reason = self.condition(op, a, b)
+            proof = f"(C.decide {calc} {test} {reason})"
+            bit = f"RattleRV32.Word.bit {test}"
+        name = self.number(bit, f"C.flag {test}")
         self.values[i] = Value(name, 2, kind="bool", predicate=test)
         args = f"{a.name}.n {b.name}.n {test}"
-        self.step(f"T.compare e {self.state} {i} {j} {k} {calc}.op {args} "
-                  f"refl refl refl (C.small {a.name}) refl {calc}.correct")
+        step = self.step(f"T.compare e {self.state} {i} {j} {k} {calc}.op {args} "
+                         f"refl refl refl (C.small {a.name}) refl {proof}")
 
         count, pc = next(self.instructions)
         length = 1 if op in {"lt", "gt"} else 2
@@ -246,67 +397,57 @@ class Builder:
             f"    let {start} = R.forward {self.path} {count - self.executed} refl in",
             f"    let {end} = R.compare {start} {calc}.op {instructions} {args} refl {loaded}",
             f"        {a.register()} {b.register()}",
-            f"        (C.small {a.name}) (C.small {b.name}) {calc}.correct refl in",
+            f"        (C.small {a.name}) (C.small {b.name}) {proof} refl in",
         ])
         self.executed = count + length
         self.path = end
+        return step
 
     def emit(self, op, args):
         if op in COMPARISONS:
             return self.compare(op, *args)
         if op in BINARY:
             return self.binary(op, *args)
-        if op == "unit_storage":
-            return self.open(args[0], "unit_slot")
         if op == "unit_literal":
+            self.values[args[0]] = Value("", 1, kind="unit")
             return self.step(f"T.unit_literal e {self.state} {args[0]} refl")
         if op == "save_unit":
             i, j = args
             return self.step(f"T.save_unit e {self.state} {i} {j} {self.pointers[i]} refl refl (refl, refl)")
-        if op == "storage":
-            return self.open(args[0])
-        if op == "begin_block":
-            return self.open(None)
-        if op == "close":
-            return self.close()
-        if op == "binding":
-            if len(self.body) < 2:
-                raise Unsupported("incomplete binding")
-            a, b = self.body[-2:]
-            del self.body[-2:]
-            self.step(f"T.binding {a} {b}")
-            return
         i, j = args
         args = f"e {self.state} {i} {j}"
-        if op in {"literal", "signed"}:
-            kind = "i32" if op == "signed" else "u32"
+        if op in {"literal", "signed", "octet"}:
+            kind = {"literal": "u32", "signed": "i32", "octet": "u8"}[op]
             name = self.number(str(j), f"C.literal {j} omega")
-            self.values[i] = Value(name, j + 1, j, kind=kind)
-            self.step(f"T.literal {args} M.{kind} refl refl refl")
+            self.values[i] = Value(name, j + 1, j, minimum=j, kind=kind)
+            return self.step(f"T.literal {args} M.{kind} refl refl refl")
         elif op == "save":
             v = self.values[j]
             self.memory[i] = v.loaded()
-            self.step(f"T.save {args} {self.pointers[i]} {v.name}.n (C.small {v.name}) "
+            return self.step(f"T.save {args} {self.pointers[i]} {v.name}.n (C.small {v.name}) "
                       "refl refl (refl, refl)")
         elif op == "fetch":
             v = self.memory[j]
             self.values[i] = v.loaded()
-            self.step(f"T.fetch {args} {self.pointers[j]} {v.name}.n (C.small {v.name}) "
+            return self.step(f"T.fetch {args} {self.pointers[j]} {v.name}.n (C.small {v.name}) "
                       "refl refl (refl, refl) (A.agree _ _ refl refl refl refl)")
         elif op == "predicate":
             v = self.values[j]
             if v.predicate is None:
                 raise Unsupported("expected a comparison before the boolean cast")
             self.values[i] = replace(v, kind="u8", copies=1)
-            self.step(f"T.predicate {args} {v.predicate} refl refl")
+            return self.step(f"T.predicate {args} {v.predicate} refl refl")
         elif op == "narrow":
             v = self.values[j]
             if v.cap > 256:
                 raise Unsupported(f"cannot prove u8 cast for all words: upper bound is {v.cap - 1}")
             self.values[i] = replace(v.loaded(), kind="u8", copies=1)
-            self.step(f"T.narrow {args} {v.name}.n (C.octet {v.name} omega) refl refl")
+            return self.step(f"T.narrow {args} {v.name}.n (C.octet {v.name} omega) refl refl")
         else:
             v = self.values[j]
+            if v.kind == "unit":
+                self.values[i] = v
+                return self.step(f"T.copy {args} RattleLanguage.Value.unit M.unit refl refl refl")
             if v.kind == "u8":
                 self.values[i] = replace(v, copies=v.copies + 1)
                 term = f"(A.byte {v.name}.n) (M.int M.u8) refl refl"
@@ -315,15 +456,17 @@ class Builder:
                 self.values[i] = v.loaded()
                 term = f"(word {v.name}.n) (M.int M.u32) refl refl"
                 proof = f"A.typed_word e.base {v.name}.n (C.small {v.name})"
-            self.step(f"T.copy {args} {term} ({proof})")
+            return self.step(f"T.copy {args} {term} ({proof})")
 
-    def finish(self, local, count, peak):
+    def finish(self, body):
+        if len(body) != 2 or body[0].op != "begin_block" or body[1].op != "finish":
+            raise Unsupported("expected a function ending in a return")
+        trace, depth = self.statement(body[0], "m.f.body")
+        local, = body[1].args
         v = self.values[local]
-        if (self.scopes or self.body or self.root is None or v.kind != "u8" or self.executed >= count
-                or next(self.instructions, None) is not None):
-            raise Unsupported("expected a straight-line word expression returning one byte")
-        # The outer block is part of Main.sound; pass that block's contents.
-        trace = self.root
+        if depth is not None or v.kind != "u8" or next(self.instructions, None) is not None:
+            raise Unsupported("expected a word program returning one byte")
+        count, peak = self.walk.count, self.walk.peak
         self.steps.extend([
             f"    P.sound m x {v.name}.n hx (C.octet {v.name} omega) {trace} {local}",
             "      (lower source tt) refl (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)",
@@ -338,15 +481,15 @@ class Builder:
         self.answer.append(f"    {v.name}")
         answer, math, source, target = ("\n".join(xs) for xs in
                                         [self.answer, self.math, self.steps, self.route])
+        requires = "".join(f" (h{g} : {g} x ≡ {str(b).lower()})" for g, b in self.decisions)
         return f"""abbrev pub answer : ℕ → ℕ
 answer x =
 {answer}
 
-found : is_some (P.lookup (lower source tt)) ≡ true
-unfolding parser
-found = refl
+abbrev pub profile : ℕ → Report
+profile x = Exit.report {count} {peak} (answer x)
 
-mod _ (x : ℕ) (hx : x < modulus) where
+mod _ (x : ℕ) (hx : x < modulus){requires} where
 {math}
 
   mir : permitted (lower source tt) x (answer x)
@@ -355,30 +498,65 @@ mod _ (x : ℕ) (hx : x < modulus) where
 {source}
 
   rv : (s : Initial) → run (supply s x) image (Exit.cost (answer x) + {count})
-      ≡ some (Exit.report {count} {peak} (answer x))
+      ≡ some (profile x)
   rv s =
 {target}
 
-pub valid : agrees source image binary elf answer {count} {peak}
-valid = validate source image binary elf answer {count} {peak}
-    emitted segment decoded mir (λ s x h. rv x h s)
-
-pub refinement : (s : Initial) (x : ℕ) → x < modulus
-    → (n : ℕ) → Boots elf (supply s x) n → permitted (lower source tt) x n
-refinement = refines source image binary elf answer {count} {peak} valid
+  pub certified : Certified source image x (profile x)
+  certified = (mir, rv)
 """
 
 
-def derivation(outline, words, count, peak):
-    program = Builder(words)
-    steps = list(hints(outline))
-    if not steps or steps[0][0] != "begin_block" or steps[-1][0] != "finish":
-        raise Unsupported("expected a word expression in the main block")
-    try:
-        for op, args in steps[:-1]:
-            if op == "finish":
-                raise Unsupported("early returns are unsupported in word proofs")
-            program.emit(op, args)
-        return program.finish(steps[-1][1][0], count, peak)
-    except (KeyError, StopIteration):
-        raise Unsupported("cannot construct a straight-line word proof for this MIR") from None
+def derivation(outline, words):
+    body = parse(outline)
+    parts = ["""found : is_some (P.lookup (lower source tt)) ≡ true
+unfolding parser
+found = refl
+"""]
+
+    def explore(decisions):
+        if len(parts) > 64:
+            raise Unsupported("too many symbolic word paths")
+        try:
+            leaf = Builder(words, decisions, body).finish(body)
+        except Split as branch:
+            condition = branch.args[0]
+        except (KeyError, StopIteration):
+            raise Unsupported("cannot construct a word proof for this MIR") from None
+        else:
+            if not decisions:
+                parts.append(leaf)
+                return "profile", "certified"
+            scope = f"Path{len(parts)}"
+            parts.append(f"pub mod {scope} where\n" + indent(leaf, "  "))
+            return f"{scope}.profile", f"{scope}.certified"
+
+        guard = f"g{len(parts)}"
+        parts.append(f"abbrev pub {guard} : ℕ → Bool\n{guard} x =\n{condition}\n")
+        left, left_proof = explore(decisions + [(guard, True)])
+        right, right_proof = explore(decisions + [(guard, False)])
+        suffix = guard if decisions else ""
+        profile, proof = "profile" + suffix, "certified" + suffix
+        requires = "".join(f"{g} x ≡ {str(b).lower()} → " for g, b in decisions)
+        args = "".join(f" h{g}" for g, b in decisions)
+        parts.append(f"""abbrev pub {profile} : ℕ → Report
+{profile} x = cond ({guard} x) ({left} x) ({right} x)
+
+{proof} : (x : ℕ) → x < modulus → {requires}Certified source image x ({profile} x)
+{proof} x hx{args} =
+    split {{P = Certified source image x}} ({guard} x) ({left} x) ({right} x)
+      ({left_proof} x hx{args}) ({right_proof} x hx{args})
+""")
+        if not decisions:
+            parts.append("abbrev pub answer : ℕ → ℕ\nanswer x = (profile x).0\n")
+        return profile, proof
+
+    explore([])
+    parts.append("""pub valid : agrees source image binary elf profile
+valid = validate source image binary elf profile emitted segment decoded certified
+
+pub refinement : (s : Initial) (x : ℕ) → x < modulus
+    → (n : ℕ) → Boots elf (supply s x) n → permitted (lower source tt) x n
+refinement = refines source image binary elf profile valid
+""")
+    return "\n".join(parts)

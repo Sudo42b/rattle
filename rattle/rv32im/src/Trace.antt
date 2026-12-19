@@ -1,8 +1,9 @@
 -- A trace carries the statement it justifies and the exact locals and
 -- world before and after. Composition requires the states to match.
-from Prim.Native.Nat use ℕ, ◌<◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
 from RattleDenotation.Context use Context, gives, has_type
-from RattleDenotation.Denotation use normally, run_rvalue, write
+from RattleDenotation.Denotation use
+    Flow, after_block, and_then, exiting, normally, run_body, run_rvalue, run_statement, write
 from RattleDenotation.Expressions use Locals, evaluate, update
 from RattleDenotation.Tables use late_method
 from RattleIntegers.Integer use pos
@@ -14,16 +15,17 @@ use RattleLanguage.Syntax as M
 from RattleLanguage.Value use Pointer, Value, bool, int, ptr, unit
 from RattleMachine.World use World
 from RattleRV32.Calc use is_bit
-from RattleRV32.Effects use Eval, ready
+from RattleRV32.Effects use Eval, bind, ready
 use RattleRV32.Storage as A
 from RattleRV32.Storage use OK, after, bytes, context, place, read_at
 use RattleRV32.Straight as S
 from RattleRV32.Target use rv32im
 from RattleRV32.Word use Valid, bit, modulus, word
+from RattleTrees.Tree use pure
 from native.List use get_elem?
-from std.Bool use Bool, false, true
+from std.Bool use Bool, cond, false, true
 from std.List use List
-from std.Option use some
+from std.Option use Option, none, some
 from std.Path use refl, ◌≡◌
 
 pub record Environment : Type 0 where
@@ -34,37 +36,115 @@ pub record Frame : Type 0 where
   pub locals : Locals
   pub world : World
 
+abbrev pub outcome : Option ℕ → Locals → Flow
+outcome none = normally
+outcome (some n) = exiting n
+
+abbrev pub pop : Option ℕ → Option ℕ
+pop (some (suc depth)) = some depth
+pop _ = none
+
+pub popped : (d : Option ℕ) (l : Locals) → outcome (pop d) l ≡ after_block (outcome d l)
+popped none _ = refl
+popped (some zero) _ = refl
+popped (some (suc _)) _ = refl
+
 mod _ (e : Environment) (s : Frame) where
-  pub record Step : Type 0 where
+  pub record Action (d : Option ℕ) : Type 0 where
     pub stmt : M.Statement
     pub post : Frame
     pub early : is_some (late_method stmt) ≡ false
-    pub proof : S.Does (context e.base) e.types stmt s.locals s.world post.locals post.world
+    pub proof :
+        Eval rv32im
+          (run_statement (context e.base) e.types stmt s.locals)
+          s.world
+          (outcome d post.locals)
+          post.world
 
-  pub record Trace : Type 0 where
+  abbrev pub Step : Type 0
+  Step = Action none
+
+  pub record Trace (d : Option ℕ) : Type 0 where
     pub body : M.Body
     pub end : Frame
     pub proof :
-        S.Runs (context e.base) e.types body s.locals s.world (normally end.locals) end.world
+        S.Runs (context e.base) e.types body s.locals s.world (outcome d end.locals) end.world
 
-  abbrev pub empty : Trace
+  abbrev pub empty : Trace none
   empty = record { body = M.skip; end = s; proof = ready }
 
-abbrev pub then_do :
-    {e : Environment} {s : Frame} (first : Step e s) → Trace e first.post → Trace e s
+abbrev pub then_do : {e : Environment} {s : Frame} {d : Option ℕ} (first : Step e s)
+    → Trace e first.post d
+    → Trace e s d
 then_do {e} head tail = record {
   body = M.seq head.stmt tail.body;
   end = tail.end;
   proof = S.sequence (context e.base) e.types head.stmt tail.body head.early head.proof tail.proof;
 }
 
+-- The skipped suffix is still part of the linked body. It cannot contribute
+-- any effects to this path, even if it contains unreachable statements.
+abbrev pub stop :
+    {e : Environment} {s : Frame} {n : ℕ} → Action e s (some n) → M.Body → Trace e s (some n)
+stop {e} head rest = record {
+  body = M.seq head.stmt rest;
+  end = head.post;
+  proof = rw head.early (bind (and_then (run_body (context e.base) e.types rest)) head.proof ready);
+}
+
+abbrev pub tail : M.Body → M.Body
+tail (M.seq _ rest) = rest
+tail _ = M.skip
+
+abbrev pub inside : M.Body → M.Body
+inside (M.seq (M.block body) _) = body
+inside (M.seq (M.loop body) _) = body
+inside (M.seq (M.with_storage _ _ body) _) = body
+inside _ = M.skip
+
+abbrev pub arm : Bool → M.Body → M.Body
+arm b (M.seq (M.cond _ on_true on_false) _) = cond b on_true on_false
+arm _ _ = M.skip
+
 mod _ (e : Environment) (s : Frame) where
-  abbrev pub block : Trace e s → Step e s
-  block t = record {
+  abbrev pub leave : (n : ℕ) → Action e s (some n)
+  leave n = record { stmt = M.exit n; post = s; early = refl; proof = ready }
+
+  abbrev pub branch :
+      (i : ℕ) (test : Bool) {d : Option ℕ} (t : Trace e s d) (on_true on_false : M.Body)
+      → s.locals i ≡ some (bool test)
+      → cond test on_true on_false ≡ t.body
+      → Action e s d
+  branch i test {d} t on_true on_false found same = record {
+    stmt = M.cond (M.copy i) on_true on_false;
+    post = t.end;
+    early = refl;
+    proof = rw found (
+        bind
+          (λ b.
+            cond b (run_body (context e.base) e.types on_true s.locals)
+              (run_body (context e.base) e.types on_false s.locals))
+          ready (choose test same));
+  }
+    where
+      choose : (b : Bool)
+          → cond b on_true on_false ≡ t.body
+          → Eval rv32im
+              (cond b
+                (run_body (context e.base) e.types on_true s.locals)
+                (run_body (context e.base) e.types on_false s.locals))
+              s.world
+              (outcome d t.end.locals)
+              t.end.world
+      choose true h = rw h t.proof
+      choose false h = rw h t.proof
+
+  abbrev pub block : {d : Option ℕ} → Trace e s d → Action e s (pop d)
+  block {d} t = record {
     stmt = M.block t.body;
     post = t.end;
     early = refl;
-    proof = S.scope (context e.base) e.types t.body t.proof;
+    proof = rw (popped d t.end.locals) (bind (λ flow. pure (after_block flow)) t.proof ready);
   }
 
   abbrev pub opened : A.Kind → ℕ → Pointer → Frame
@@ -73,11 +153,11 @@ mod _ (e : Environment) (s : Frame) where
     world = after s.world (A.request k) p.address;
   }
 
-  abbrev pub slot : (k : A.Kind) (i : ℕ) (p : Pointer) (t : Trace e (opened k i p))
+  abbrev pub slot : (k : A.Kind) (i : ℕ) (p : Pointer) {d : Option ℕ} (t : Trace e (opened k i p) d)
       → OK s.world (A.request k) p.address p
       → write (context e.base) e.types s.locals i (ptr p) ≡ some (opened k i p).locals
       → OK t.end.world (free_stack p (A.size k)) tt tt
-      → Step e s
+      → Action e s d
   slot k i p t alloc wrote free = record {
     stmt = M.with_storage i (A.ty k) t.body;
     post = record t.end { world = after t.end.world (free_stack p (A.size k)) tt };
@@ -202,11 +282,3 @@ mod _ (e : Environment) (s : Frame) where
     early = refl;
     proof = A.save_unit e.base e.types s.locals s.world i j p address value ok;
   }
-
-abbrev pub binding : {e : Environment} {s : Frame} (a : Step e s) → Step e a.post → Step e s
-binding {e} a b = record {
-  stmt = S.binding a.stmt b.stmt;
-  post = b.post;
-  early = refl;
-  proof = S.bind_pair (context e.base) e.types a.stmt b.stmt a.early b.early a.proof b.proof;
-}

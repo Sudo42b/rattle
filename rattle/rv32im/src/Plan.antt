@@ -1,6 +1,6 @@
 -- Untrusted suggestions for the driver. The proof checks the reconstructed
 -- body against the linked function, independently of this traversal.
-from Prim.Native.Nat use suc, zero, ℕ
+from Prim.Native.Nat use zero, ℕ
 use RattleLanguage.Syntax as M
 from RattleRV32.Frontend use App
 from RattleReference.Prelude use Outcome, accepted
@@ -8,9 +8,9 @@ from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use some
 
 pub data Hint : Type 0 where
-  unsupported begin_block close binding : Hint
-  storage unit_storage unit_literal finish : ℕ → Hint
-  save save_unit fetch literal signed copy narrow predicate : ℕ → ℕ → Hint
+  unsupported begin_block close repeat_loop : Hint
+  storage unit_storage unit_literal finish guard leave : ℕ → Hint
+  save save_unit fetch literal octet signed copy narrow predicate : ℕ → ℕ → Hint
   mask combine toggle plus minus times divide remainder shl shr eq ne lt gt le ge : ℕ → ℕ → ℕ → Hint
 
 abbrev operation : M.BinaryOp → ℕ → ℕ → ℕ → Hint
@@ -36,6 +36,7 @@ abbrev value : ℕ → M.Rvalue → Hint
 value i (M.operand (M.constant M.unit zero)) = unit_literal i
 value i (M.operand (M.copy j)) = copy i j
 value i (M.operand (M.constant (M.int M.u32) n)) = literal i n
+value i (M.operand (M.constant (M.int M.u8) n)) = octet i n
 value i (M.operand (M.constant (M.int M.i32) n)) = signed i n
 value i (M.load (M.deref (M.copy j) (M.int M.u32))) = fetch i j
 value i (M.cast (M.int M.u32) (M.int M.u8) (M.copy j)) = narrow i j
@@ -54,12 +55,10 @@ abbrev mutual
   statement (M.store (M.deref (M.copy i) M.unit) (M.copy j)) = [ save_unit i j ]
   statement (M.with_storage i M.unit inner) = unit_storage i ∷ (body inner ++ [ close ])
   statement (M.with_storage i (M.int M.u32) inner) = storage i ∷ (body inner ++ [ close ])
-  statement
-        (M.block (
-          M.seq
-            (M.block (M.seq a (M.seq b (M.seq (M.exit (suc zero)) M.skip))))
-            (M.seq M.unreachable M.skip))) =
-      statement a ++ statement b ++ [ binding ]
+  statement (M.cond (M.copy i) on_true on_false) =
+      guard i ∷ (body on_true ++ [ close ] ++ body on_false ++ [ close ])
+  statement (M.exit n) = [ leave n ]
+  statement (M.loop inner) = repeat_loop ∷ (body inner ++ [ close ])
   statement (M.block inner) = begin_block ∷ (body inner ++ [ close ])
   statement (M.return (M.copy i)) = [ finish i ]
   statement _ = [ unsupported ]

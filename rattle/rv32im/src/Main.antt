@@ -1,4 +1,4 @@
--- Connect a straight-line trace to the function entered by the linked MIR.
+-- Connect an execution trace to the function entered by the linked MIR.
 from Prim.Native.Nat use ℕ, ◌<◌
 from RattleDenotation.Context use Context
 from RattleDenotation.Denotation use
@@ -19,9 +19,9 @@ from RattleRV32.Frontend use App
 from RattleRV32.Inputs use permitted
 from RattleRV32.Source use invoke, result
 from RattleRV32.Storage use byte, context, typed_byte, typed_word
-from RattleRV32.Straight use function, scope, sequence
+from RattleRV32.Straight use function, sequence
 from RattleRV32.Target use rv32im
-from RattleRV32.Trace use Environment, Frame, Trace
+from RattleRV32.Trace use Environment, Frame, Step
 from RattleRV32.Word use modulus, word
 from RattleReference.Prelude use Outcome, accepted, refused
 from RattleTrees.Tree use pure, ◌>>=◌
@@ -67,7 +67,7 @@ resume m x ctx =
 abbrev pub entered : Main → ℕ → TreeOf Value
 entered m x = prologue m.f (pure (context m.base) >>= resume m x)
 
-mod _ (m : Main) (x n : ℕ) (input : x < modulus) (output : n < 256) (t : Trace (env m) (start x))
+mod _ (m : Main) (x n : ℕ) (input : x < modulus) (output : n < 256) (t : Step (env m) (start x))
     (r : ℕ) where
   abbrev pub Obligations : Type 0
   Obligations =
@@ -78,13 +78,13 @@ mod _ (m : Main) (x n : ℕ) (input : x < modulus) (output : n < 256) (t : Trace
           ≡ (pure tt >>= λ _. run_function (context m.base) m.f [ word x ]))
       × (m.f.parameters ≡ [ M.int M.u32 ])
       × (m.f.result ≡ M.int M.u8)
-      × (m.f.body ≡ M.seq (M.block t.body) (M.seq (M.return (M.copy r)) M.skip))
-      × (t.end.locals r ≡ some (byte n))
+      × (m.f.body ≡ M.seq t.stmt (M.seq (M.return (M.copy r)) M.skip))
+      × (t.post.locals r ≡ some (byte n))
       × (first_memory m.app.program (no_scripts m.app.program) ≡ done [])
-      × (is_asleep t.end.world 0 ≡ false)
-      × (t.end.world.trace ≡ [])
+      × (is_asleep t.post.world 0 ≡ false)
+      × (t.post.world.trace ≡ [])
 
-  run : Obligations → Eval rv32im (entered m x) initial (byte n) t.end.world
+  run : Obligations → Eval rv32im (entered m x) initial (byte n) t.post.world
   run (_, _, tables, go, args, result_ty, body, found, _, _, _) = rw tables (
       space refl (
         space refl (
@@ -94,11 +94,10 @@ mod _ (m : Main) (x n : ℕ) (input : x < modulus) (output : n < 256) (t : Trace
                 (function (context m.base) m.f [ word x ] (byte n)
                   (rw (args, typed_word m.base x input) refl)
                   (rw body (
-                    sequence (context m.base) (env m).types (M.block t.body)
-                      (M.seq (M.return (M.copy r)) M.skip) refl
-                      (scope (context m.base) (env m).types t.body t.proof)
+                    sequence (context m.base) (env m).types t.stmt
+                      (M.seq (M.return (M.copy r)) M.skip) t.early t.proof
                       (bind (and_then (run_body (context m.base) (env m).types M.skip))
-                        {mid = t.end.world} {x = returning (byte n)} (rw found ready) ready)))
+                        {mid = t.post.world} {x = returning (byte n)} (rw found ready) ready)))
                   (rw result_ty (typed_byte m.base n output))))))))
 
   pub sound : (loaded : Outcome (App × Unit))
@@ -108,9 +107,9 @@ mod _ (m : Main) (x n : ℕ) (input : x < modulus) (output : n < 256) (t : Trace
   sound loaded linked all =
       let (target, tree, _, _, _, _, _, _, empty, awake, silent) = all in
       let witness =
-        possible m.app.program (invoke m.app x) (byte n) t.end.world empty
+        possible m.app.program (invoke m.app x) (byte n) t.post.world empty
           (rw tree (
-            subst (λ arch. Eval arch (entered m x) initial (byte n) t.end.world) (sym target)
+            subst (λ arch. Eval arch (entered m x) initial (byte n) t.post.world) (sym target)
               (run all)))
           awake in
       rw linked (subst (MayEnd m.app.program (invoke m.app x) (result n)) silent witness)

@@ -133,7 +133,7 @@ def candidate(work, source, signature, sample):
     return words, reports
 
 
-def word_derivation(work, source, words, count, peak, status):
+def word_derivation(work, source, words):
     (work / MODULE).write_text(
         "from RattleRV32.Plan use Hint, plan\n"
         "from RattleRV32.Words use lower\n" + inputs(source) +
@@ -141,7 +141,7 @@ def word_derivation(work, source, words, count, peak, status):
         "outline = plan (lower source tt)\n", encoding="utf-8",
     )
     outline = antt(work, "nf", "--whole", MODULE, "outline")
-    return symbolic.derivation(outline, words, count - (6 if status == 0 else 8), peak)
+    return symbolic.derivation(outline, words)
 
 
 def certificate(source, words, raw, elf, status, count, peak, reports=None, word_proof=None):
@@ -289,7 +289,7 @@ def execute(args):
             raise Error(f"expected main to return {args.expect}, MIR returned {status}")
         raw = struct.pack(f"<{len(words)}I", *words)
         elf = elf32(raw)
-        word_proof = word_derivation(work, source, words, count, peak, status) if word_input else None
+        word_proof = word_derivation(work, source, words) if word_input else None
         proof = certificate(source, words, raw, elf, status, count, peak,
                             reports if byte_input else None, word_proof)
         (work / MODULE).write_text(proof, encoding="utf-8")
@@ -343,7 +343,7 @@ def main():
     entry.add_argument("--input", type=expected_status, metavar="U8",
                        help="certify every u8 input and select this byte for --expect and --run")
     entry.add_argument("--input32", type=input_word, metavar="U32",
-                       help="prove a straight-line word program for every u32; select this word to run")
+                       help="prove a word program for every u32; select this word to run")
     parser.add_argument("--expect", type=expected_status, metavar="U8",
                         help="required return value of main (decimal or 0x-prefixed)")
     parser.add_argument("--run", action="store_true", help="also execute the ELF in QEMU")

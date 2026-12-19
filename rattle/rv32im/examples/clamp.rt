@@ -1,0 +1,4 @@
+// Saturate a word to a byte. The guard proves that the cast fits.
+fn main(x: u32) -> u8 {
+    if x < 256 { x as u8 } else { 255 }
+}
