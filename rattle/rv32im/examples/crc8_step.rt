@@ -1,0 +1,12 @@
+// CRC-8/SMBUS update. Pack the prior CRC in bits 8..15 and the next
+// data byte in bits 0..7. The upper halfword is ignored.
+fn main(input: u32) -> u8 {
+    let mut crc = ((input ^ (input >> 8)) & 255) as u8;
+    let mut i = 0u32;
+    while i < 8 {
+        // Select the feedback polynomial with the outgoing high bit.
+        crc = (crc << 1) ^ ((crc >> 7) * 7);
+        i = i + 1;
+    }
+    crc
+}

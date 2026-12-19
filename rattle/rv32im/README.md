@@ -25,6 +25,7 @@ python3 rv32.py examples/clamp.rt -o ../build/rv32im/clamp --input32 0x100 --exp
 python3 rv32.py examples/byte_length.rt -o ../build/rv32im/byte_length --input32 0x10000 --expect 3 --run
 python3 rv32.py examples/recursive_length.rt -o ../build/rv32im/recursive_length --input32 0xffffffff --expect 4 --run
 python3 rv32.py examples/contrast.rt -o ../build/rv32im/contrast --input32 0x80000000 --expect 130 --run
+python3 rv32.py examples/crc8_step.rt -o ../build/rv32im/crc8_step --input32 0x0031 --expect 0x97 --run
 ```
 
 The driver finds `antt/target/release/antt` or `antt` on PATH. Set `ANTT`
@@ -41,6 +42,7 @@ to override it. Building the self-hosted compiler is unnecessary.
 | [Significant bytes](examples/byte_length.rt) | 0 to 4 | 496 B | 192 B | 63, 132, 199, 266 or 333 |
 | [Same count, recursive](examples/recursive_length.rt) | 0 to 4 | 460 B | 208–720 B | 71, 135, 197, 259 or 321 |
 | [Contrast stretch](examples/contrast.rt) | 0 to 255 | 864 B | 384 B | 113, 139 or 186 |
+| [CRC-8/SMBUS update](examples/crc8_step.rt) | next CRC byte | 796 B | 304 B | 917 or 919 |
 
 Counts start at the image's first instruction and include the exit store.
 They exclude the reset ROM and the parking loop. These are instruction
@@ -118,16 +120,18 @@ python3 rv32.py examples/clamp.rt -o ../build/rv32im/clamp --verify --input32 25
 
 The automatic proof covers a smaller fragment than byte input:
 
-- `u32` expressions, including named locals, reuse and
-  reassignment, returning a byte literal or an exact cast to `u8`.
-- `&`, `|`, `^`, left and right shifts by counts below 32, division
+- `u32` and `u8` expressions with named locals and reassignment, returning
+  a byte. Casts to `u8` must be exact. [Byte operations](src/Byte.antt)
+  have their own overflow checks; a left shift discards high bits.
+- `&`, `|`, `^`, left and right shifts by counts below the operand width, division
   and remainder by positive values, and addition, subtraction and
   multiplication when the bounds suffice. The [range rules](src/Calc.antt)
   are conservative. For example, `(x >> 23) as u8` fails even at sample
   zero, whereas `((x >> 23) & 255) as u8` works.
 - Unsigned comparisons `==`, `!=`, `<`, `<=`, `>`, `>=` in nested `if`/`else`
   expressions or followed by a cast to `u8`. For example, `(x >= 0x80000000) as u8` returns 1 for the upper
-  half of the word range and 0 otherwise.
+  half of the word range and 0 otherwise. Integer `match` patterns lowered
+  to these comparisons work too, including alternatives and wildcards.
 - A branch can establish a lower or upper bound for later uses, e.g.
   `if x == 0 { 0 } else { (255u32 / x) as u8 }`. Proof size grows with
   the number of paths. Unsupported or excessively complex cases fail the
@@ -150,6 +154,12 @@ Compare the [loop](examples/byte_length.rt) and
 [recursive](examples/recursive_length.rt) byte counters to see why the stack bound matters. The recursive image saves 36 bytes of
 code, but uses an additional 128 bytes of stack per significant byte.
 For `0xffffffff` it needs 720 bytes, versus 192 for the loop.
+
+The CRC update takes a prior CRC in bits 8–15 and a data byte in bits 0–7.
+The integration test feeds the same ELF all nine bytes of `123456789`,
+checking each update against an independent implementation. It reaches
+`0xf4`. This is a test of the algorithm; the theorem connects the MIR to
+the image for every input word.
 
 ## Check an existing image
 

@@ -256,6 +256,34 @@ class FirmwareTests(unittest.TestCase):
         self.build("fn main(x:u32) -> u8 { while x != 0 {} 0 }", "--input32", "0",
                    error="cannot establish loop exit")
 
+    def test_word_crc8_step(self):
+        source = (rv32.HERE / "examples/crc8_step.rt").read_text()
+        self.build(source, "--input32", "0", "--expect", "0", "--run")
+        self.check_raw_boot(0, 304, 917, 0)
+        crc = 0
+        for data in b"123456789":
+            packed = (crc << 8) | data
+            crc ^= data
+            for _ in range(8):
+                crc = ((crc << 1) ^ (0x07 if crc & 0x80 else 0)) & 255
+            rv32.emulate(self.out, crc, 0xffee0000 | packed, 4)
+        self.assertEqual(crc, 0xf4)
+        self.check_raw_boot(crc, 304, 919, packed)
+
+    def test_word_byte_match_and_strict_width(self):
+        self.build("""fn main(x:u32)->u8 {
+            match (x & 3) as u8 { 0 => 91, 1 => 55, 2 => 44, _ => 0 }
+        }""", "--input32", "0", "--expect", "91")
+        for key, value in enumerate([91, 55, 44, 0]):
+            rv32.emulate(self.out, value, 0xfffffffc | key, 4)
+        self.build("fn main(x:u32)->u8 { match x { 0 | 1 => x as u8, 3 => 99, _ => 255 } }",
+                   "--input32", "1", "--expect", "1", "--run")
+        for key, value in [(0, 0), (3, 99), (0xffffffff, 255)]:
+            rv32.emulate(self.out, value, key, 4)
+        for expr, error in [("v + 1", "without overflow"), ("1u8 << (v & 15)", "byte shift count")]:
+            self.build("fn main(x:u32)->u8 { let v = (x & 255) as u8; " + expr + " }",
+                       "--input32", "0", error=error)
+
     def test_firmware_budgets_cover_unselected_inputs(self):
         source = (rv32.HERE / "examples/recursive_length.rt").read_text()
         # Zero needs just 208 bytes and 71 instructions, but another word

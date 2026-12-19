@@ -21,7 +21,7 @@ use RattleRV32.Storage as A
 from RattleRV32.Storage use OK, after, context, place, read_at
 use RattleRV32.Straight as S
 from RattleRV32.Target use rv32im
-from RattleRV32.Word use Valid, bit, modulus, word
+from RattleRV32.Word use bit, word
 from RattleTrees.Tree use pure
 from native.List use get_elem?
 from std.Bool use Bool, cond, false, true
@@ -254,32 +254,18 @@ mod _ (e : Environment) (s : Frame) where
       assign i (M.operand (M.constant (M.int ty) n)) (int ty (pos n)) s.world (M.int ty) refl found
         typed (rw value ready)
 
-  abbrev pub binary : (i j k : ℕ) (op : M.BinaryOp) (right : M.IntTy) (a b n : ℕ)
-      → get_elem? e.types i ≡ some (M.int M.u32)
-      → s.locals j ≡ some (word a)
+  abbrev pub operation :
+      (i j k : ℕ) (op : M.BinaryOp) (left : A.Cell) (right : M.IntTy) (b : ℕ) (result : A.Cell)
+      → get_elem? e.types i ≡ some (A.ty result.kind)
+      → s.locals j ≡ some left.v
       → s.locals k ≡ some (int right (pos b))
-      → a < modulus
-      → n < modulus
       → binary_mode op ≡ M.strict
-      → binary_value op (word a) (int right (pos b)) ≡ binary_value op (word a) (word b)
-      → Valid op a b (word n)
+      → binary_value op left.v (int right (pos b)) ≡ some result.v
       → Step e s
-  binary i j k op right a b n found left rhs ha hn mode amount ok =
-      assign i (M.binary op (M.int M.u32) (M.copy j) (M.copy k)) (word n) s.world (M.int M.u32) refl
-        found (A.typed_word e.base n hn)
-        (rw (left, A.typed_word e.base a ha, rhs, amount, ok, mode) ready)
-
-  abbrev pub compare : (i j k : ℕ) (op : M.BinaryOp) (a b : ℕ) (test : Bool)
-      → get_elem? e.types i ≡ some M.bool
-      → s.locals j ≡ some (word a)
-      → s.locals k ≡ some (word b)
-      → a < modulus
-      → binary_mode op ≡ M.strict
-      → Valid op a b (bool test)
-      → Step e s
-  compare i j k op a b test found left rhs ha mode ok =
-      assign i (M.binary op (M.int M.u32) (M.copy j) (M.copy k)) (bool test) s.world M.bool refl
-        found refl (rw (left, A.typed_word e.base a ha, rhs, ok, mode) ready)
+  operation i j k op left right b result found first second mode ok =
+      assign i (M.binary op (A.ty left.kind) (M.copy j) (M.copy k)) result.v s.world
+        (A.ty result.kind) refl found (A.typed e.base result)
+        (rw (first, A.typed e.base left, second, ok, mode) ready)
 
   abbrev pub predicate : (i j : ℕ) (test : Bool)
       → get_elem? e.types i ≡ some (M.int M.u8)

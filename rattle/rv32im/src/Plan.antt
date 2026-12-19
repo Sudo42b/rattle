@@ -43,6 +43,7 @@ value i (M.load (M.deref (M.copy j) _)) = fetch i j
 value i (M.cast (M.int M.u8) (M.int M.u32) (M.copy j)) = widen i j
 value i (M.cast (M.int M.u32) (M.int M.u8) (M.copy j)) = narrow i j
 value i (M.cast M.bool (M.int M.u8) (M.copy j)) = predicate i j
+value i (M.binary op (M.int M.u8) (M.copy j) (M.copy k)) = operation op i j k
 value i (M.binary op (M.int M.u32) (M.copy j) (M.copy k)) = operation op i j k
 value _ _ = unsupported
 

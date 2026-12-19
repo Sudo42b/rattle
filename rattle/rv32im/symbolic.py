@@ -14,6 +14,7 @@ from RattleLanguage.Options use is_some
 use RattleLanguage.Syntax as M
 from RattleLanguage.Value use bool, unit
 from RattleMemory.Memory use pointer_into
+use RattleRV32.Byte as Byte
 use RattleRV32.Calc as C
 use RattleRV32.Calls as D
 use RattleRV32.Exit as Exit
@@ -413,6 +414,42 @@ class Builder:
         self.answer.append(f"    let {name} : ℕ = {expr} in")
         return name
 
+    def operation(self, i, j, k, calc, a, b, proof):
+        result = self.values[i]
+        return self.step(f"T.operation {self.env} {self.state} {i} {j} {k} {calc}.op ({a.scalar()}) "
+                         f"M.{b.kind} {b.name}.n ({result.scalar()}) refl refl refl refl {proof}")
+
+    def byte_result(self, op, a, b, raw):
+        x, y, n = a.name, b.name, raw.name
+        if op in {"shl", "shr"} and b.cap > 8:
+            raise Unsupported("cannot prove byte shift count in 0..7")
+        if op == "shl":
+            # R.apply produces the 32-bit shift. The immediately following
+            # ANDI keeps just the low byte, as required by the MIR shift.
+            base = f"({x}.n * 2 ^ {y}.n)"
+            name = self.number(f"{x} * 2 ^ {y} % 256", f"Byte.low {base}")
+            constant = None if raw.constant is None else raw.constant % 256
+            value = Value(name, 256, constant, kind="u8", encoded=f"(Byte.truncate {base})")
+        else:
+            if raw.cap > 256:
+                raise Unsupported(f"cannot establish u8 {op} without overflow")
+            term = f"(Byte.extend {n}.n (C.octet {n} omega))"
+            value = replace(raw, kind="u8", encoded=term)
+        bound = f"(C.octet {n} omega)"
+        if op in {"shl", "shr"}:
+            reason = f"(omega {y}.below)"
+        elif op in {"mask", "combine", "toggle"}:
+            reason = f"(C.octet {x} omega) (C.octet {y} omega) {bound}"
+        elif op == "minus":
+            reason = f"(grind_qf {y}.below) {bound}"
+        elif op == "divide":
+            reason = f"grind_qf {bound}"
+        elif op == "remainder":
+            reason = f"grind_qf (C.octet {x} omega)"
+        else:
+            reason = bound
+        return value, f"(Byte.{op} {x}.n {y}.n {reason})"
+
     def binary(self, op, i, j, k):
         a, b = self.values[j], self.values[k]
         cap, extra, expr = calculate(op, a, b)
@@ -430,10 +467,13 @@ class Builder:
         if constant is not None and cap != constant + 1:  # The kernel reduces the operation.
             name = self.number(name, f"C.literal {constant} omega")
             cap = constant + 1
-        self.values[i] = Value(name, cap, constant, minimum=constant or 0)
+        raw = Value(name, cap, constant, minimum=constant or 0)
+        if a.kind == "u8":
+            self.values[i], proof = self.byte_result(op, a, b, raw)
+        else:
+            self.values[i], proof = raw, f"{calc}.correct"
         args = f"{a.name}.n {b.name}.n {name}.n"
-        step = self.step(f"T.binary {self.env} {self.state} {i} {j} {k} {calc}.op M.{b.kind} {args} "
-                  f"refl refl refl (C.small {a.name}) (C.small {name}) refl refl {calc}.correct")
+        step = self.operation(i, j, k, calc, a, b, proof)
 
         count, pc = next(self.instructions)
         inst = self.words[pc]
@@ -517,8 +557,7 @@ class Builder:
         name = self.number(bit, f"C.flag {test}")
         self.values[i] = Value(name, 2, kind="bool", predicate=test, encoded=f"(Exit.predicate {test})")
         args = f"{a.name}.n {b.name}.n {test}"
-        step = self.step(f"T.compare {self.env} {self.state} {i} {j} {k} {calc}.op {args} "
-                         f"refl refl refl (C.small {a.name}) refl {proof}")
+        step = self.operation(i, j, k, calc, a, b, proof)
 
         count, pc = next(self.instructions)
         length = 1 if op in {"lt", "gt"} else 2
