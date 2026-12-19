@@ -281,6 +281,36 @@ class FirmwareTests(unittest.TestCase):
             with self.subTest(source=source):
                 self.build(source, "--input32", "0x89abcdef", "--expect", "137", "--run")
 
+    def test_word_aggregate_copies_with_shared_offsets(self):
+        # The first element and its container start at the same address.
+        # The populated variant has index one; its container only has zero.
+        cases = [
+            """enum E { Empty, Value(u8) }
+                fn pick(xs: [E; 2]) -> u8 {
+                    match &xs[0] { E::Empty => 0, E::Value(n) => *n }
+                }
+                fn main(input: u32) -> u8 {
+                    let xs = [E::Value((input & 255) as u8), E::Empty]; pick(xs)
+                }""",
+            """enum E { Empty, Value(u8) }
+                struct Wrap { item: E }
+                fn pick(w: Wrap) -> u8 {
+                    match &w.item { E::Empty => 0, E::Value(n) => *n }
+                }
+                fn main(input: u32) -> u8 {
+                    let w = Wrap { item: E::Value((input & 255) as u8) }; pick(w)
+                }""",
+            """fn main(input: u32) -> u8 {
+                let p = ((), (input & 255) as u8); let q = p; q.1
+            }""",
+            """fn main(input: u32) -> u8 {
+                let p = ((input & 255) as u8, ()); let q = p; let x = &q.1; let t = *x; q.0
+            }""",
+        ]
+        for source in cases:
+            with self.subTest(source=source):
+                self.build(source, "--input32", "0x89abcdef", "--expect", "239", "--run")
+
     def test_word_aggregate_examples_and_all_input_budgets(self):
         for name, expected in [("word_array_sum", 137), ("packet_bytes", 211), ("tagged_byte", 137)]:
             with self.subTest(name=name):

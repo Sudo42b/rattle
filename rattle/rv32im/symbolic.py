@@ -731,10 +731,13 @@ class Builder:
             if own.kind != v.kind:
                 raise Unsupported("stored value does not match its MIR layout")
             if v.kind == "aggregate":
-                self.tags[root, at] = v.variant
+                # An aggregate and its first field can start at the same
+                # address. A nested enum's tag belongs to its own layout.
+                if len(own.variants) != 1:
+                    self.tags[root, at, own] = v.variant
                 for (shift, child), field in zip(own.variants[v.variant], v.fields, strict=True):
                     put_at(at + shift, child, field)
-            else:
+            elif v.kind != "unit":  # A zero-sized field occupies no bytes.
                 self.memory[root, at] = v
 
         put_at(offset, shape, value)
@@ -744,11 +747,13 @@ class Builder:
 
         def get_at(at, own):
             if own.kind == "aggregate":
-                variant = self.tags.get((root, at), 0 if len(own.variants) == 1 else None)
+                variant = 0 if len(own.variants) == 1 else self.tags.get((root, at, own))
                 if variant is None:
                     raise Unsupported("read of uninitialized aggregate tag")
                 fields = tuple(get_at(at + shift, child) for shift, child in own.variants[variant])
                 return Value("", 1, kind="aggregate", shape=own, fields=fields, variant=variant)
+            if own.kind == "unit":
+                return Value("", 1, kind="unit")
             value = self.memory[root, at]
             if value.kind != own.kind:
                 raise Unsupported("read does not match its MIR storage type")
@@ -1173,10 +1178,11 @@ class Builder:
             stored = v.loaded()
             if self.addressed and v.kind in {"u8", "bool"}:
                 stored = replace(v, encoded=f"(Exit.byte_store {v.representation()} (C.octet {v.name} omega))")
-            self.memory[self.location(self.pointers[i])] = stored
+            if v.kind != "unit":
+                self.memory[self.location(self.pointers[i])] = stored
             return self.step(f"T.save {args} {self.pointers[i]} ({v.scalar()}) refl refl (refl, refl)")
         elif op == "fetch":
-            v = self.memory[self.location(self.pointers[j])]
+            v = self.load_memory(self.pointers[j], self.layout(i))
             self.values[i] = v.loaded()
             if v.kind == "pointer":
                 self.pointers[i] = v.pointer
