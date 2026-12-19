@@ -1,0 +1,13 @@
+// Updating one halfword must preserve the neighbouring halfword.
+fn invert_header(words: &mut [u16; 2]) -> u16 {
+    words[0] = !words[0];
+    words[0]
+}
+
+#[total]
+fn main(input: u32) -> u8
+    ensures { result ≡ bit_xor (255 - input / 2 ^ 24) (input / 256 % 256) }
+{
+    let mut words = [(input >> 16) as u16, (input & 65535) as u16];
+    ((invert_header(&mut words) >> 8) ^ (words[1] >> 8)) as u8
+}

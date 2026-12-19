@@ -58,7 +58,8 @@ def project(path, word=False):
               "std": RATTLE / "antt/lib"}
     if word:
         mounts.update({"RattleLanguage": RATTLE / "logic/semantics/language",
-                       "RattleMemory": RATTLE / "logic/semantics/memory"})
+                       "RattleMemory": RATTLE / "logic/semantics/memory",
+                       "native": RATTLE / "antt/lib/native"})
     return json.dumps({
         "name": "CheckedFirmware",
         "mounts": {name: os.path.relpath(location, path) for name, location in mounts.items()},

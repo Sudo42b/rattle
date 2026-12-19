@@ -30,6 +30,10 @@ python3 rv32.py examples/contrast.rt -o ../build/rv32im/contrast --input32 0x800
 python3 rv32.py examples/crc8_step.rt -o ../build/rv32im/crc8_step --input32 0x0031 --expect 0x97 --run
 python3 rv32.py examples/array_sum.rt -o ../build/rv32im/array_sum --expect 16 --run
 python3 rv32.py examples/borrowed_byte.rt -o ../build/rv32im/borrowed_byte --input32 0x89abcdef --expect 0xd3 --run
+python3 rv32.py examples/word_array_sum.rt -o ../build/rv32im/word_array_sum --input32 0x89abcdef --expect 0x89 --run
+python3 rv32.py examples/packet_bytes.rt -o ../build/rv32im/packet_bytes --input32 0x89abcdef --expect 0xd3 --run
+python3 rv32.py examples/tagged_byte.rt -o ../build/rv32im/tagged_byte --input32 0x89abcdef --expect 0x89 --run
+python3 rv32.py examples/halfword_packet.rt -o ../build/rv32im/halfword_packet --input32 0x89abcdef --expect 187 --run
 ```
 
 The driver finds `antt/target/release/antt` or `antt` on PATH. Set `ANTT`
@@ -49,6 +53,10 @@ to override it. Building the self-hosted compiler is unnecessary.
 | [CRC-8/SMBUS update](examples/crc8_step.rt) | next CRC byte | 796 B | 304 B | 917 or 919 |
 | [Array mutation and sum](examples/array_sum.rt) | 16 | 2,036 B | 480 B | 873 |
 | [Borrowed word update](examples/borrowed_byte.rt) | `(x >> 24) ^ 90` | 844 B | 240 B | at most 201 |
+| [Word array sum](examples/word_array_sum.rt) | high byte, 137 at `0x89abcdef` | 1,492 B | 352 B | at most 609 |
+| [Packet copy and borrowed field](examples/packet_bytes.rt) | high byte XOR 90, 211 at `0x89abcdef` | 2,448 B | 448 B | at most 595 |
+| [Tagged byte](examples/tagged_byte.rt) | high byte, 137 at `0x89abcdef` | 1,580 B | 256 B | at most 333 |
+| [Halfword packet](examples/halfword_packet.rt) | inverted high byte XOR second byte, 187 at `0x89abcdef` | 2,140 B | 464 B | at most 517 |
 
 Counts start at the image's first instruction and include the exit store.
 They exclude the reset ROM and the parking loop. These are instruction
@@ -97,10 +105,29 @@ the MIR witness still rejects reads of uninitialized or expired storage.
 Each frame is aligned to 16 bytes, smaller than 2,048 bytes, and checked
 against the stack's lower bound before its first store.
 
-Closed and byte-input programs can use aggregates. The automatic word
-proof also handles scalar references, including mutable references across
-calls and references returned by helpers. Word-input aggregate values
-remain unsupported by the symbolic proof generator.
+Closed, byte-input and word-input programs can use aggregates. The
+universal word proof handles nested arrays, tuples, structs and enums
+with `u8`, `u16`, `u32`, `bool`, unit and reference fields, including aggregate
+arguments and returns. Shared and mutable references retain the caller's
+memory across calls, including borrowed fields and array elements.
+[Aggregate certificates](src/Aggregates.antt) check each field's actual
+type, layout, offset and bytes against MIR, and use the language's layout
+soundness theorem to justify decoding.
+
+[Unsigned halfwords](src/Half.antt) have checked arithmetic, bit operations,
+comparisons, shifts and exact casts. The proof follows the target's
+two-instruction normalization and retains both stored byte expressions
+through aggregate copies and returns. The [halfword packet](examples/halfword_packet.rt)
+mutates one halfword through a borrowed array while preserving its neighbour,
+then proves its source postcondition for every input word.
+
+An array index must be constant on each symbolic path. Constant loop
+counters work; an arbitrary input-derived index is unsupported.
+The [word array sum](examples/word_array_sum.rt) demonstrates an indexed
+loop. The [packet example](examples/packet_bytes.rt) returns a struct
+containing an array and mutates it through a borrowed field.
+[Tagged bytes](examples/tagged_byte.rt) checks both an empty variant and
+a variant carrying a byte for every word input.
 
 ## Source contracts
 
@@ -187,9 +214,10 @@ python3 rv32.py examples/clamp.rt -o ../build/rv32im/clamp --verify --input32 25
 
 The automatic proof covers a smaller fragment than byte input:
 
-- `u32` and `u8` expressions with named locals and reassignment, returning
-  a byte. Casts to `u8` must be exact. [Byte operations](src/Byte.antt)
-  have their own overflow checks; a left shift discards high bits.
+- `u32`, `u16` and `u8` expressions with named locals and reassignment,
+  returning a byte. Casts to smaller types must be exact.
+  [Byte](src/Byte.antt) and [halfword](src/Half.antt) operations have their
+  own overflow checks; a left shift discards high bits.
 - `&`, `|`, `^`, [`!`](src/Invert.antt), shifts by counts below the operand
   width, division and remainder by positive values, and addition, subtraction and
   multiplication when the bounds suffice. The [range rules](src/Calc.antt)
@@ -215,14 +243,18 @@ The automatic proof covers a smaller fragment than byte input:
   firmware itself still contains the loop.
 - Direct [calls](src/Calls.antt), including bounded recursion and up to
   eight arguments. The generator follows at most 32 nested calls.
-  Helpers can take and return `u32`, `u8`, `bool` and `()`. Named bytes
-  can be widened to words for arithmetic. A condition returned by a
+  Helpers can take and return `u32`, `u16`, `u8`, `bool` and `()`. Named bytes
+  and halfwords can be widened for arithmetic. A condition returned by a
   helper can justify the caller's cast. For example, `if fits(x)` can
   refine `x` when `fits` tests `x <= 255`.
 - Shared and mutable references to scalars, including byte stores, calls
   and returned references. Callees use the caller's actual MIR memory, and
   a mutation remains visible after return. The pointer certificates keep
   MIR provenance; expired storage cannot satisfy a load's proof obligation.
+- Fixed-size nested aggregates with the same scalar/reference leaves,
+  aggregate calls and returns, enum tag checks and matches. Array indices
+  must be constant on each proved path. Full-word aggregate copies retain
+  their exact per-byte expressions, including across calls.
 
 Compare the [loop](examples/byte_length.rt) and
 [recursive](examples/recursive_length.rt) byte counters to see why the stack bound matters. The recursive image saves 36 bytes of
@@ -256,6 +288,12 @@ binaries directly and compare stack and instruction counts against QEMU
 traces. They cover signed and unsigned arithmetic, recursion, pattern matching,
 calls, invalid or altered builds, and [bad reset code](src/Tests.antt).
 They run the same Gray-code ELF in QEMU for all 256 bytes.
+
+The [RV32IM workflow](../../.github/workflows/rv32im.yml) builds AnTT,
+checks the proof libraries without the cache, runs the integration suite,
+and boots the aggregate and halfword examples in QEMU. It uploads their
+checked firmware and certificates. Local checks and a GitHub workflow run
+are separate results; the workflow needs to run on the pushed branch.
 
 ## What is proved
 

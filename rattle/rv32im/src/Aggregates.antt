@@ -1,0 +1,459 @@
+-- Layout witnesses for addressable MIR values. Every allocation, read and
+-- write still proves the actual memory request; a proposed layout is not
+-- evidence that the source value is initialized or that a borrow is live.
+from Prim.Native.Nat use suc, zero, ℕ, ◌/◌, ◌^◌
+from RattleDenotation.Context use Action, Context, as_bits, concrete, gives, has_type, performs, type_layout, with_layout
+from RattleDenotation.Denotation use
+    choose_nans, normally, run_action, run_arms, run_body, run_rvalue, write
+from RattleDenotation.Expressions use
+    Locals, begin_storage, end_storage, evaluate, needed_align, read, store_action, update, with_place
+pub from RattleDenotation.Expressions use offset_by
+from RattleDenotation.Operations use on_memory, plain
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Bytes use Bytes, number_bytes, overwrite, range
+from RattleLanguage.Layout use Layout, layout_of, shape_of
+from RattleLanguage.Layout.Scalars use pointer_layout, unit_layout
+from RattleLanguage.Layout.Shapes use Field, Shape, aggregate_layout, array_shape, encode_fields, with_tag
+from RattleLanguage.MemoryOp use MemoryOp, allocate_stack, free_stack, load, store
+from RattleLanguage.Options use find, is_some, repeat
+from RattleLanguage.Operators use binary_mode, binary_value, cast_value, unary_value
+from RattleLanguage.Proofs.Bytes use Agree
+from RattleLanguage.Proofs.Layout use layout_sound
+use RattleLanguage.Syntax as M
+from RattleLanguage.Types use Concrete, array_of, instance_of, no_args, same_type, scalar, variants_of
+from RattleLanguage.Value use Pointer, Value, Values, aggregate, int, next_value, no_values, ptr, to_values, uninit, unit
+from RattleIntegers.Integer use pos
+from RattleRV32.Effects use bind, effect, ready
+use RattleRV32.Storage as A
+from RattleRV32.Storage use OK, after, context
+use RattleRV32.Straight as S
+from RattleRV32.Target use rv32im
+from RattleRV32.Trace use Environment, Frame, Step, Trace, assign
+from RattleTrees.Tree use pure, ◌>>=◌
+from native.List use get_elem?
+from native.Bool use eqb, leb-eq-true_iff, ltb-eq-true_iff
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, get_or, none, some
+from std.Path use refl, ◌≡◌
+
+pub record Cell : Type 0 where
+  pub ty : M.Ty
+  pub own : Concrete
+  pub it : Layout
+  pub v : Value
+  pub data_bytes : Bytes
+  pub encodes : it.encode 0 v ≡ some data_bytes
+  pub every_encoding : (nans : ℕ) → it.encode nans v ≡ some data_bytes
+  pub no_nans : choose_nans (some v) ≡ pure 0
+
+pub scalar_encoding : (c : A.Cell) (nans : ℕ)
+    → (A.layout c.kind).encode nans c.v ≡ some c.data_bytes
+scalar_encoding c nans = rw (same c.kind nans c.v) c.encodes
+  where
+    same : (k : A.Kind) (n : ℕ) (v : Value) → (A.layout k).encode n v ≡ (A.layout k).encode 0 v
+    same A.u32_slot _ _ = refl
+    same A.u8_slot _ _ = refl
+    same A.bool_slot _ _ = refl
+    same A.unit_slot _ _ = refl
+    same A.pointer_slot _ _ = refl
+
+abbrev pub of_scalar : A.Cell → Cell
+of_scalar c = record {
+  ty = A.ty c.kind;
+  own = scalar (A.ty c.kind);
+  it = A.layout c.kind;
+  v = c.v;
+  data_bytes = c.data_bytes;
+  encodes = c.encodes;
+  every_encoding = scalar_encoding c;
+  no_nans = c.no_nans;
+}
+
+abbrev pub raw_pointer : (p : Pointer) → p.address Prim.Native.Nat.< 4294967296 → Cell
+raw_pointer p small = record {
+  ty = M.raw_pointer;
+  own = scalar M.raw_pointer;
+  it = pointer_layout rv32im 0;
+  v = ptr p;
+  data_bytes = number_bytes rv32im.endianness 4 p.address p.provenance;
+  encodes = rw ((leb-eq-true_iff 0 p.address).1 omega, (ltb-eq-true_iff p.address 4294967296).1 small) refl;
+  every_encoding = λ _. rw ((leb-eq-true_iff 0 p.address).1 omega, (ltb-eq-true_iff p.address 4294967296).1 small) refl;
+  no_nans = refl;
+}
+
+abbrev pub type_at : Environment → ℕ → M.Ty
+type_at e i = get_or (get_elem? e.types i) M.unit
+
+abbrev pub rhs : M.Body → M.Rvalue
+rhs (M.seq (M.assign _ value) _) = value
+rhs _ = M.operand (M.constant M.unit 0)
+
+abbrev pub load_place : M.Rvalue → M.Place
+load_place (M.load at) = at
+load_place _ = M.deref (M.constant M.unit 0) M.unit
+
+abbrev pub input_type : M.Rvalue → M.Ty
+input_type (M.binary _ ty _ _) = ty
+input_type (M.unary _ ty _) = ty
+input_type (M.cast ty _ _) = ty
+input_type _ = M.unit
+
+abbrev pub repeat_type : M.Rvalue → M.Ty
+repeat_type (M.intrinsic (M.repeat ty) _) = ty
+repeat_type _ = M.unit
+
+abbrev pub place_at : M.Body → M.Place
+place_at (M.seq (M.store at _) _) = at
+place_at _ = M.deref (M.constant M.unit 0) M.unit
+
+abbrev pub storage_type : M.Body → M.Ty
+storage_type (M.seq (M.with_storage _ ty _) _) = ty
+storage_type _ = M.unit
+
+abbrev pub layout : Context → M.Ty → Layout
+layout base ty = get_or (type_layout (context base) ty) unit_layout
+
+abbrev pub own : Context → M.Ty → Concrete
+own base ty = get_or (concrete (context base) ty) (scalar M.unit)
+
+-- A nested field can have no local of its own. Recover its normalized type
+-- from the actual enclosing declaration, not from the driver's layout hint.
+abbrev pub as_type : Concrete → M.Ty
+as_type (scalar ty) = ty
+as_type (array_of element count) = M.array (as_type element) count
+as_type (instance_of id no_args) = M.named id
+as_type _ = M.unit
+
+abbrev pub field_type : Context → M.Ty → ℕ → ℕ → M.Ty
+field_type base ty variant index =
+    let variants = get_or (variants_of (context base).declarations (own base ty)) [] in
+    as_type (get_or (get_elem? (get_or (get_elem? variants variant) []) index) (scalar M.unit))
+
+pub found : {T : Type 0} (value : Option T) (fallback : T)
+    → is_some value ≡ true → value ≡ some (get_or value fallback)
+found (some _) _ _ = refl
+found none _ bad = absurd (false≢true bad)
+
+abbrev pub retype : (base : Context) (ty : M.Ty) (c : Cell)
+    → layout base ty ≡ c.it → Cell
+retype base ty c _ = record c { ty = ty; own = own base ty }
+
+pub record Member : Type 0 where
+  pub offset : ℕ
+  pub cell : Cell
+
+abbrev pub fields : List Member → List Field
+fields [] = []
+fields (m ∷ rest) = record { offset = m.offset; layout = m.cell.it } ∷ fields rest
+
+abbrev pub values : List Member → Values
+values [] = no_values
+values (m ∷ rest) = next_value m.cell.v (values rest)
+
+abbrev pub joined : List Member → Bytes
+joined [] = λ _. uninit
+joined (m ∷ rest) = overwrite (range m.offset m.cell.it.size) m.cell.data_bytes (joined rest)
+
+pub encode_members : (nans : ℕ) (members : List Member)
+    → encode_fields nans (fields members) (values members) ≡ some (joined members)
+encode_members nans [] = refl
+encode_members nans (m ∷ rest) =
+    rw (m.cell.every_encoding (nans / 256 ^ m.offset), encode_members nans rest) refl
+
+abbrev pub shape : Context → M.Ty → Shape
+shape base ty = get_or (shape_of (context base).declarations (own base ty)) (array_shape unit_layout 0)
+
+abbrev pub tag_bytes : Context → M.Ty → ℕ → List Member → Option Bytes
+tag_bytes base ty variant members =
+    with_tag rv32im (own base ty) (shape base ty) variant (joined members)
+      (RattleLanguage.Layout.Shapes.tag_of_variant (shape base ty) variant)
+
+pub assemble_encoding : (base : Context) (ty : M.Ty) (variant : ℕ) (members : List Member)
+    → same_type (own base ty) (own base ty) ≡ true
+    → layout base ty ≡ aggregate_layout rv32im (own base ty) (shape base ty)
+    → get_elem? (shape base ty).variants variant ≡ some (fields members)
+    → is_some (tag_bytes base ty variant members) ≡ true
+    → (nans : ℕ)
+    → (layout base ty).encode nans (aggregate (own base ty) variant (values members))
+      ≡ some (get_or (tag_bytes base ty variant members) (λ _. uninit))
+assemble_encoding base ty variant members same laid_out members_fit tags nans =
+    rw (laid_out, same, members_fit, encode_members nans members)
+      (found (tag_bytes base ty variant members) (λ _. uninit) tags)
+
+abbrev pub assemble : (base : Context) (ty : M.Ty) (variant : ℕ) (members : List Member)
+    → same_type (own base ty) (own base ty) ≡ true
+    → layout base ty ≡ aggregate_layout rv32im (own base ty) (shape base ty)
+    → get_elem? (shape base ty).variants variant ≡ some (fields members)
+    → is_some (tag_bytes base ty variant members) ≡ true
+    → choose_nans (some (aggregate (own base ty) variant (values members))) ≡ pure 0
+    → Cell
+assemble base ty variant members same laid_out members_fit tags nans = record {
+  ty = ty;
+  own = own base ty;
+  it = layout base ty;
+  v = aggregate (own base ty) variant (values members);
+  data_bytes = get_or (tag_bytes base ty variant members) (λ _. uninit);
+  encodes = assemble_encoding base ty variant members same laid_out members_fit tags 0;
+  every_encoding = assemble_encoding base ty variant members same laid_out members_fit tags;
+  no_nans = nans;
+}
+
+-- Repetition checks that the original element can be encoded. A nested
+-- element's encoding needs its certificate, rather than reduction alone.
+pub repeated_value : (base : Context) (locals : Locals) (j : ℕ) (ty : M.Ty) (count : ℕ) (c : Cell)
+    → read (context base) locals (M.copy j) ≡ some c.v
+    → concrete (context base) ty ≡ some (array_of c.own count)
+    → layout_of (context base).declarations c.own ≡ some c.it
+    → evaluate (context base) locals (M.intrinsic (M.repeat ty) [ M.copy j ])
+      ≡ gives (aggregate (array_of c.own count) 0 (to_values (repeat count c.v)))
+repeated_value base locals j ty count c source target laid_out =
+    rw (source, target, laid_out, c.encodes) refl
+
+pub cast_octet : (from : M.IntTy) (n : ℕ) → n Prim.Native.Nat.< 256
+    → cast_value (M.int M.u8) (int from (pos n)) ≡ some (A.byte n)
+cast_octet from n h = rw (A.fits_byte n h) refl
+
+pub cast_wide : (from : M.IntTy) (n : ℕ) → n Prim.Native.Nat.< 4294967296
+    → cast_value (M.int M.u32) (int from (pos n)) ≡ some (RattleRV32.Word.word n)
+cast_wide from n h = rw (A.fits_word n h) refl
+
+pub typed : (base : Context) (c : Cell)
+    → type_layout (context base) c.ty ≡ some c.it
+    → has_type (context base) c.v c.ty ≡ true
+typed base c laid_out = rw (laid_out, c.encodes) refl
+
+pub decode : (base : Context) (c : Cell)
+    → layout_of (context base).declarations c.own ≡ some c.it
+    → (loaded : Bytes) → Agree c.it.size loaded c.data_bytes
+    → c.it.decode loaded ≡ some c.v
+decode base c laid_out loaded same =
+    ((layout_sound (context base).declarations c.own c.it laid_out).round_trip
+      c.v 0 c.data_bytes loaded c.encodes same).0
+
+-- A finite tuple of equalities is only a compact certificate format. Its
+-- length is the real layout size, including any padding that is read.
+abbrev pub EqualBytes : ℕ → Bytes → Bytes → Type 0
+EqualBytes zero _ _ = Unit
+EqualBytes (suc count) a b = (a 0 ≡ b 0) × EqualBytes count (λ i. a (suc i)) (λ i. b (suc i))
+
+pub agree : (size : ℕ) (a b : Bytes) → EqualBytes size a b → Agree size a b
+agree zero _ _ _ _ bad = absurd omega
+agree (suc count) _ _ (first, _) zero _ = first
+agree (suc count) a b (_, rest) (suc i) bound =
+    agree count (λ j. a (suc j)) (λ j. b (suc j)) rest i omega
+
+abbrev pub get : Pointer → Cell → MemoryOp
+get p c = load p c.it.size c.it.align
+
+abbrev pub put : Pointer → Cell → MemoryOp
+put p c = store p c.it.size c.it.align c.data_bytes
+
+abbrev pub Located : Context → Locals → M.Place → Pointer → Concrete → Type 0
+Located base locals at pointer own =
+    (next : Pointer → Concrete → Option Action)
+    → with_place (context base) locals at next ≡ next pointer own
+
+pub stores : (base : Context) (locals : Locals) (at : M.Place) (j : ℕ) (p : Pointer) (c : Cell)
+    → locals j ≡ some c.v
+    → Located base locals at p c.own
+    → layout_of (context base).declarations c.own ≡ some c.it
+    → needed_align at c.it.align ≡ c.it.align
+    → store_action (context base) locals at (M.copy j) 0
+      ≡ performs (on_memory (put p c)) (λ _. some unit)
+stores base locals at j p c source located laid_out aligned =
+    rw (located (λ pointer own.
+        with_layout (context base) own λ layout.
+          RattleLanguage.Options.bind
+            (RattleLanguage.Options.bind (read (context base) locals (M.copy j)) (layout.encode 0))
+            λ bytes. performs (on_memory (store pointer layout.size (needed_align at layout.align) bytes)) (λ _. some unit)),
+      laid_out, source, c.encodes, aligned)
+      refl
+
+abbrev pub read_at : RattleMachine.World.World → Pointer → Cell → Bytes
+read_at w p c = elim (RattleMachine.World.perform rv32im 0 (plain (get p c)) tt w) [
+  | RattleMemory.Result.done (bytes, _) ↦ bytes
+  | _ ↦ λ _. uninit
+]
+
+abbrev pub bytes_read : RattleMachine.World.World → Pointer → ℕ → ℕ → Bytes
+bytes_read w p size align = elim (RattleMachine.World.perform rv32im 0 (plain (load p size align)) tt w) [
+  | RattleMemory.Result.done (bytes, _) ↦ bytes
+  | _ ↦ λ _. uninit
+]
+
+abbrev pub tag_align : ℕ → ℕ
+tag_align size = Prim.Native.Nat.max 1
+    (Prim.Native.Nat.min (RattleLanguage.Target.int_align rv32im size) rv32im.pointer_align)
+
+abbrev pub arms_at : M.Body → M.Arms
+arms_at (M.seq (M.switch _ arms) _) = arms
+arms_at _ = M.otherwise M.skip
+
+abbrev pub selected : M.Arms → ℕ → M.Body
+selected (M.otherwise body) _ = body
+selected (M.arm keys body rest) n = cond (is_some (find (eqb n) keys)) body (selected rest n)
+
+pub run_selected : (base : Context) (types : List M.Ty) (arms : M.Arms) (n : ℕ) (locals : Locals)
+    → run_arms (context base) types arms n locals
+      ≡ run_body (context base) types (selected arms n) locals
+run_selected base types (M.otherwise _) _ _ = refl
+run_selected base types (M.arm keys body rest) n locals =
+    rw (run_selected base types rest n locals)
+      (std.Path.sym (branch (is_some (find (eqb n) keys)) body (selected rest n)))
+  where
+    branch : (b : Bool) (left right : M.Body)
+        → run_body (context base) types (cond b left right) locals
+          ≡ cond b (run_body (context base) types left locals) (run_body (context base) types right locals)
+    branch true _ _ = refl
+    branch false _ _ = refl
+
+mod _ (e : Environment) (s : Frame) where
+  abbrev pub set : (i : ℕ) (r : M.Rvalue) (c : Cell)
+      → is_some (late_method (M.assign i r)) ≡ false
+      → get_elem? e.types i ≡ some c.ty
+      → type_layout (context e.base) c.ty ≡ some c.it
+      → evaluate (context e.base) s.locals r ≡ gives c.v
+      → run_rvalue rv32im r (gives c.v) ≡ pure c.v
+      → Step e s
+  set i r c early target laid_out value normal =
+      assign e s i r c.v s.world c.ty early target (typed e.base c laid_out)
+        (rw (value, normal) ready)
+
+  abbrev pub operation : (i j k : ℕ) (op : M.BinaryOp) (ty : M.Ty)
+      (left : Cell) (right : M.IntTy) (b : ℕ) (result : Cell)
+      → get_elem? e.types i ≡ some result.ty
+      → type_layout (context e.base) result.ty ≡ some result.it
+      → s.locals j ≡ some left.v
+      → has_type (context e.base) left.v ty ≡ true
+      → s.locals k ≡ some (int right (pos b))
+      → binary_mode op ≡ M.strict
+      → binary_value op left.v (int right (pos b)) ≡ some result.v
+      → Step e s
+  operation i j k op ty left right b result target laid_out first left_type second mode ok =
+      assign e s i (M.binary op ty (M.copy j) (M.copy k)) result.v s.world result.ty
+        refl target (typed e.base result laid_out)
+        (rw (first, left_type, second, ok, mode) ready)
+
+  abbrev pub invert : (i j : ℕ) (ty : M.Ty) (input : Cell) (result : Cell)
+      → get_elem? e.types i ≡ some result.ty
+      → type_layout (context e.base) result.ty ≡ some result.it
+      → s.locals j ≡ some input.v
+      → has_type (context e.base) input.v ty ≡ true
+      → unary_value M.not input.v ≡ some result.v
+      → Step e s
+  invert i j ty input result target laid_out source input_type ok =
+      assign e s i (M.unary M.not ty (M.copy j)) result.v s.world result.ty
+        refl target (typed e.base result laid_out) (rw (source, input_type, ok) ready)
+
+  abbrev pub cast : (i j : ℕ) (from to normalized : M.Ty) (input : Cell) (result : Cell)
+      → get_elem? e.types i ≡ some result.ty
+      → type_layout (context e.base) result.ty ≡ some result.it
+      → to ≡ result.ty
+      → concrete (context e.base) to ≡ some (scalar normalized)
+      → s.locals j ≡ some input.v
+      → has_type (context e.base) input.v from ≡ true
+      → cast_value normalized input.v ≡ some result.v
+      → Step e s
+  cast i j from to normalized input result target laid_out same concrete_to source input_typed ok =
+      assign e s i (M.cast from to (M.copy j)) result.v s.world result.ty
+        refl target (typed e.base result laid_out) (rw (source, input_typed, concrete_to, ok) ready)
+
+  abbrev pub read_value : (i : ℕ) (r : M.Rvalue) (c : Cell) (p : Pointer) (size align : ℕ)
+      (parse : Bytes → Option Value)
+      → get_elem? e.types i ≡ some c.ty
+      → type_layout (context e.base) c.ty ≡ some c.it
+      → is_some (late_method (M.assign i r)) ≡ false
+      → evaluate (context e.base) s.locals r ≡ performs (on_memory (load p size align)) parse
+      → run_rvalue rv32im r (evaluate (context e.base) s.locals r)
+        ≡ run_action (evaluate (context e.base) s.locals r)
+      → OK s.world (load p size align) tt (bytes_read s.world p size align)
+      → parse (bytes_read s.world p size align) ≡ some c.v
+      → Step e s
+  read_value i r c p size align parse target laid_out early value normal (awake, ok) decoded =
+      assign e s i r c.v (after s.world (load p size align) tt) c.ty early target (typed e.base c laid_out)
+        (rw (normal, value) (
+          effect (plain (load p size align)) tt (bytes_read s.world p size align) awake ok (rw decoded ready)))
+
+  abbrev pub switch : (i n : ℕ) (c : Cell) (arms : M.Arms) {d : Option ℕ} (t : Trace e s d)
+      → s.locals i ≡ some c.v
+      → as_bits c.v ≡ some n
+      → selected arms n ≡ t.body
+      → RattleRV32.Trace.Action e s d
+  switch i n c arms t source bits same = record {
+    stmt = M.switch (M.copy i) arms;
+    post = t.end;
+    early = refl;
+    proof = rw (source, bits) (
+        bind (λ value. run_arms (context e.base) e.types arms value s.locals) ready
+          (rw (run_selected e.base e.types arms n s.locals, same) t.proof));
+  }
+
+  abbrev pub fetch : (i : ℕ) (at : M.Place) (p : Pointer) (c : Cell)
+      → get_elem? e.types i ≡ some c.ty
+      → type_layout (context e.base) c.ty ≡ some c.it
+      → layout_of (context e.base).declarations c.own ≡ some c.it
+      → evaluate (context e.base) s.locals (M.load at)
+        ≡ performs (on_memory (get p c)) c.it.decode
+      → OK s.world (get p c) tt (read_at s.world p c)
+      → Agree c.it.size (read_at s.world p c) c.data_bytes
+      → Step e s
+  fetch i at p c target laid_out sound value (awake, ok) same =
+      assign e s i (M.load at) c.v (after s.world (get p c) tt) c.ty refl target (typed e.base c laid_out)
+        (rw value (
+          effect (plain (get p c)) tt (read_at s.world p c) awake ok
+            (rw (decode e.base c sound (read_at s.world p c) same) ready)))
+
+  abbrev pub save : (at : M.Place) (j : ℕ) (p : Pointer) (c : Cell)
+      → s.locals j ≡ some c.v
+      → Located e.base s.locals at p c.own
+      → layout_of (context e.base).declarations c.own ≡ some c.it
+      → needed_align at c.it.align ≡ c.it.align
+      → OK s.world (put p c) tt tt
+      → Step e s
+  save at j p c source located laid_out aligned (awake, ok) = record {
+    stmt = M.store at (M.copy j);
+    post = record s { world = after s.world (put p c) tt };
+    early = refl;
+    proof =
+        bind
+          (λ nans. run_action (store_action (context e.base) s.locals at (M.copy j) nans)
+            >>= λ _. pure (normally s.locals))
+          {mid = s.world} {x = 0} (rw (source, c.no_nans) ready)
+          (bind (λ _. pure (normally s.locals))
+            {mid = after s.world (put p c) tt} {x = unit}
+            (rw (stores e.base s.locals at j p c source located laid_out aligned)
+              (effect (plain (put p c)) tt tt awake ok ready)) ready);
+  }
+
+  abbrev pub request : M.Ty → MemoryOp
+  request ty = allocate_stack (layout e.base ty).size (layout e.base ty).align
+
+  abbrev pub opened : M.Ty → ℕ → Pointer → Frame
+  opened ty i p = record {
+    locals = update s.locals i (ptr p);
+    world = after s.world (request ty) p.address;
+  }
+
+  abbrev pub slot :
+      (ty : M.Ty) (i : ℕ) (p : Pointer) {d : Option ℕ} (t : Trace e (opened ty i p) d)
+      → begin_storage (context e.base) ty
+        ≡ performs (on_memory (request ty)) (λ pointer. some (ptr pointer))
+      → end_storage (context e.base) ty (ptr p)
+        ≡ performs (on_memory (free_stack p (layout e.base ty).size)) (λ _. some unit)
+      → OK s.world (request ty) p.address p
+      → write (context e.base) e.types s.locals i (ptr p) ≡ some (opened ty i p).locals
+      → OK t.end.world (free_stack p (layout e.base ty).size) tt tt
+      → RattleRV32.Trace.Action e s d
+  slot ty i p t begins ends (awake, alloc) wrote (back, free) =
+      let size = (layout e.base ty).size in
+      record {
+        stmt = M.with_storage i ty t.body;
+        post = record t.end { world = after t.end.world (free_stack p size) tt };
+        early = refl;
+        proof =
+            S.storage (context e.base) e.types i ty t.body (ptr p)
+              (rw begins (effect (plain (request ty)) p.address p awake alloc ready))
+              wrote t.proof
+              (rw ends (effect (plain (free_stack p size)) tt tt back free ready));
+      }

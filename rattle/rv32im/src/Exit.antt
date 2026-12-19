@@ -1,5 +1,5 @@
 -- After main returns, the board distinguishes zero from nonzero. Check its suffix once per possible result byte.
-from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌+◌, ◌<◌
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
 from RattleRV32.Inputs use target_ok, target_sound
 from RattleRV32.Machine use Initial, Report, register, run, write
 from RattleRV32.Route use Cursor, Path, clean, resume, wrap
@@ -7,7 +7,7 @@ from RattleRV32.Scalar use a0
 from RattleRV32.Word use bit, modulus
 from native.Bits use bit_and-two-pow-sub-one
 from native.Bool use all_below, eqb, of_all_below
-from native.Nat use mod-eq_of_lt
+from native.Nat use mod-eq_of_lt, mod-lt
 from std.Bool use Bool, cond, false, true
 from std.List use List
 from std.Option use get_or, some
@@ -76,6 +76,39 @@ predicate b = record { bits = bit_and (bit b) 1 % modulus; same = exact b; fits 
     below true = omega
     below false = omega
 
+abbrev pub digits_sum : (ℕ → ℕ) → ℕ
+digits_sum bytes = bytes 0 + 256 * (bytes 1 + 256 * (bytes 2 + 256 * (bytes 3 + 256 * 0)))
+
+pub record Packed (n : ℕ) : Type 0 where
+  pub digits : ℕ → ℕ
+  pub small : (k : ℕ) → digits k < 256
+  pub same : digits_sum digits ≡ n
+  pub fits : n < modulus
+
+abbrev pub pack : {n : ℕ} → Encoded n → Packed n
+pack a = record {
+  digits = λ k. a.bits / 256 ^ k % 256 % modulus % 256;
+  small = λ k. mod-lt (a.bits / 256 ^ k % 256 % modulus) omega;
+  same = rw a.same omega;
+  fits = a.fits;
+}
+
+abbrev pub copy_pack : {n : ℕ} → Packed n → Packed n
+copy_pack a = record {
+  digits = λ k. a.digits k % modulus % 256;
+  small = λ k. mod-lt (a.digits k % modulus) omega;
+  same = ap digits_sum (λ j k. exact k j) std.Path.∙ a.same;
+  fits = a.fits;
+}
+  where
+    exact : (k : ℕ) → a.digits k % modulus % 256 ≡ a.digits k
+    exact k =
+        rw (mod-eq_of_lt {n = a.digits k} {m = modulus} (omega (a.small k)))
+          (mod-eq_of_lt (a.small k))
+
+abbrev pub unpack : {n : ℕ} → Packed n → Encoded n
+unpack a = record { bits = digits_sum a.digits; same = a.same; fits = a.fits }
+
 mod _ {n : ℕ} (a : Encoded n) where
   abbrev pub read : Encoded n
   read = record { bits = a.bits % modulus; same = rw a.same (mod-eq_of_lt a.fits); fits = a.fits }
@@ -91,6 +124,17 @@ mod _ {n : ℕ} (a : Encoded n) where
     same = rw read.same (mod-eq_of_lt h);
     fits = a.fits;
   }
+
+  -- The addressed ABI copies an aggregate byte by byte. Keep that exact
+  -- expression, and prove that loading its four bytes recovers the word.
+  abbrev pub byte_copy : Encoded n
+  byte_copy =
+      let digit : ℕ → ℕ = λ k. (a.bits / 256 ^ k % 256 % modulus) % 256 in
+      record {
+        bits = digit 0 + 256 * (digit 1 + 256 * (digit 2 + 256 * (digit 3 + 256 * 0)));
+        same = rw a.same omega;
+        fits = a.fits;
+      }
 
   abbrev pub narrow : n < 256 → Encoded n
   narrow h = record {

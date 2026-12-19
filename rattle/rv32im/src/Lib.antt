@@ -17,12 +17,15 @@ pub mod Source
 pub mod Effects
 pub mod Straight
 pub mod Storage
+pub mod Aggregates
 pub mod Trace
 pub mod Loop
 pub mod Main
 pub mod Calls
+pub mod AggregateCalls
 pub mod Calc
 pub mod Byte
+pub mod Half
 pub mod Invert
 pub mod Plan
 pub mod Words

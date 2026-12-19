@@ -1,0 +1,25 @@
+struct Packet { bytes: [u8; 4] }
+
+fn packet(input: u32) -> Packet {
+    Packet {
+        bytes: [
+            (input >> 24) as u8,
+            ((input >> 16) & 255) as u8,
+            ((input >> 8) & 255) as u8,
+            (input & 255) as u8,
+        ],
+    }
+}
+
+fn toggle(bytes: &mut [u8; 4]) {
+    bytes[0] ^= 90;
+}
+
+#[total]
+fn main(input: u32) -> u8
+    ensures { result ≡ bit_xor (input / 2 ^ 24) 90 }
+{
+    let mut p = packet(input);
+    toggle(&mut p.bytes);
+    p.bytes[0]
+}

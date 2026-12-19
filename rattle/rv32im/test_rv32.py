@@ -248,6 +248,163 @@ class FirmwareTests(unittest.TestCase):
             }""", "--input32", "0", "--expect", "42", error="AnTT check failed")
         self.assertFalse(self.out.exists())
 
+    def test_word_aggregate_values_cover_every_input(self):
+        cases = [
+            "let bytes = [(input >> 24) as u8, 17u8]; bytes[0]",
+            "let words = [input, 17u32]; (words[0] >> 24) as u8",
+            "let pair = ((input >> 24) as u8, input); (pair.1 >> 24) as u8",
+            "let nested = [[(input >> 24) as u8, 0], [0u8, 0]]; nested[0][0]",
+            "let repeated = [[(input >> 24) as u8; 2]; 2]; repeated[1][1]",
+        ]
+        for body in cases:
+            with self.subTest(body=body):
+                source = "#[total] fn main(input: u32) -> u8 ensures { result ≡ input / 2 ^ 24 } { " + body + " }"
+                self.build(source, "--input32", "0x89abcdef", "--expect", "137", "--run")
+                self.build(source, "--input32", "0xffffffff", "--expect", "255", "--run", "--verify")
+
+    def test_word_aggregate_calls_and_borrowed_elements(self):
+        cases = [
+            """fn make(byte: u8) -> [u8; 2] { [byte, 17u8] }
+                fn pick(items: [u8; 2]) -> u8 { items[0] }
+                fn main(input: u32) -> u8 { pick(make((input >> 24) as u8)) }""",
+            """fn mutate(items: &mut [u8; 3], byte: u8) { items[1] = byte; }
+                fn main(input: u32) -> u8 {
+                    let mut items = [7u8; 3];
+                    mutate(&mut items, (input >> 24) as u8); items[1]
+                }""",
+            """struct Packet { high: u8, low: u32 }
+                fn make(input: u32) -> Packet { Packet { high: (input >> 24) as u8, low: input } }
+                fn high(packet: Packet) -> u8 { (packet.low >> 24) as u8 }
+                fn main(input: u32) -> u8 { high(make(input)) }""",
+        ]
+        for source in cases:
+            with self.subTest(source=source):
+                self.build(source, "--input32", "0x89abcdef", "--expect", "137", "--run")
+
+    def test_word_aggregate_examples_and_all_input_budgets(self):
+        for name, expected in [("word_array_sum", 137), ("packet_bytes", 211), ("tagged_byte", 137)]:
+            with self.subTest(name=name):
+                source = (rv32.HERE / f"examples/{name}.rt").read_text()
+                message = self.build(source, "--input32", "0x89abcdef", "--expect", str(expected), "--run")
+                bounds = re.search(r"bounds: (\d+) stack bytes / (\d+) instructions", message)
+                stack, instructions = map(int, bounds.groups())
+                self.build(source, "--input32", "0", "--verify", "--run", "--max-stack", str(stack),
+                           "--max-instructions", str(instructions))
+                before = (self.out / "firmware.elf").read_bytes()
+                self.build(source, "--input32", "0", "--max-stack", str(stack - 1), error="exceeds --max-stack")
+                self.assertEqual((self.out / "firmware.elf").read_bytes(), before)
+                self.build(source, "--input32", "0", "--max-instructions", str(instructions - 1), error="exceeds limit")
+                self.assertEqual((self.out / "firmware.elf").read_bytes(), before)
+
+    def test_word_aggregate_faults_cannot_hide_on_an_unselected_path(self):
+        cases = [
+            ("let a = [1u8, 2]; a[2]", "out of bounds"),
+            ("let a: [u8; 2]; a[0]", "cannot construct a word proof"),
+            ("let p = { let a = [3u8; 2]; &a }; p[0]", "AnTT check failed"),
+            ("let a = [input, 0u32]; (a[0] >> 23) as u8", "cannot prove u8 cast"),
+        ]
+        for body, error in cases:
+            with self.subTest(body=body):
+                source = "fn main(input: u32) -> u8 { if input == 0 { 0 } else { " + body + " } }"
+                self.build(source, "--input32", "0", error=error)
+                self.assertFalse(self.out.exists())
+
+    def test_word_aggregate_kernel_checks_field_offsets(self):
+        source = "fn main(input: u32) -> u8 { let a = [(input >> 24) as u8, 17u8]; a[0] }"
+        self.build(source, "--input32", "0x89abcdef", "--expect", "137")
+        proof = self.out / "proof/src/Lib.antt"
+        text = proof.read_text()
+        altered = text.replace("offset = 1; cell =", "offset = 0; cell =", 1)
+        self.assertNotEqual(text, altered)
+        proof.write_text(altered)
+        with self.assertRaises(rv32.Error):
+            rv32.antt(self.out / "proof", "check", rv32.MODULE, cold=True)
+
+    def test_word_halfword_operations(self):
+        cases = [
+            ("(h >> 8) as u8", 137),
+            ("(!h >> 8) as u8", 118),
+            ("((h << 1) >> 8) as u8", 19),
+            ("((h & 127) + 7) as u8", 50),
+            ("(((h >> 8) * 2) / 3) as u8", 91),
+            ("((h >> 8) % 17) as u8", 1),
+            ("((h ^ 65535) >> 8) as u8", 118),
+            ("((h | 255) >> 8) as u8", 137),
+            ("(h >= 32768) as u8", 1),
+            ("let bit = (h >= 32768) as u16; bit as u8", 1),
+        ]
+        for body, expected in cases:
+            with self.subTest(body=body):
+                source = "fn main(input: u32) -> u8 { let h = (input >> 16) as u16; " + body + " }"
+                self.build(source, "--input32", "0x89abcdef", "--expect", str(expected), "--run")
+        self.build("""fn main(input: u32) -> u8 {
+            let byte = (input >> 24) as u8;
+            let half = byte as u16;
+            (half as u32) as u8
+        }""", "--input32", "0x89abcdef", "--expect", "137", "--run")
+
+    def test_word_halfword_aggregate_copies_and_returns(self):
+        cases = [
+            ("""struct Pair { high: u16, low: u16 }
+                fn make(input: u32) -> Pair {
+                    Pair { high: (input >> 16) as u16, low: (input & 65535) as u16 }
+                }
+                fn join(pair: Pair) -> u16 { pair.high ^ pair.low }
+                fn main(input: u32) -> u8 {
+                    let original = make(input);
+                    let copied = original;
+                    (join(copied) >> 8) as u8
+                }""", 68),
+            ("""fn identity(words: [u16; 2]) -> [u16; 2] { words }
+                fn main(input: u32) -> u8 {
+                    let words = identity([(input >> 16) as u16; 2]);
+                    (words[1] >> 8) as u8
+                }""", 137),
+            ("""fn read(half: &u16) -> u16 { *half }
+                fn main(input: u32) -> u8 {
+                    let half = (input >> 16) as u16;
+                    (read(&half) >> 8) as u8
+                }""", 137),
+        ]
+        for source, expected in cases:
+            with self.subTest(source=source):
+                message = self.build(source, "--input32", "0x89abcdef", "--expect", str(expected), "--run")
+                stats = re.search(r"(\d+) bytes of stack, (\d+) instructions", message)
+                self.check_raw_boot(expected, *map(int, stats.groups()), 0x89abcdef)
+
+    def test_word_halfword_faults_cover_unselected_inputs(self):
+        cases = [
+            ("let h = input as u16; (h >> 8) as u8", "cannot prove u16 cast"),
+            ("let h = (input >> 16) as u16; ((h + 1) >> 8) as u8", "u16 plus without overflow"),
+            ("let h = (input >> 16) as u16; ((h - 1) >> 8) as u8", "without underflow"),
+            ("let h = (input >> 16) as u16; ((h << 16) >> 8) as u8", "halfword shift count"),
+            ("let h = (input >> 16) as u16; ((h / 0) >> 8) as u8", "positive divisor"),
+        ]
+        for body, error in cases:
+            with self.subTest(body=body):
+                source = "fn main(input: u32) -> u8 { if input == 0 { 0 } else { " + body + " } }"
+                self.build(source, "--input32", "0", error=error)
+                self.assertFalse(self.out.exists())
+
+    def test_word_halfword_packet_preserves_neighbours(self):
+        source = (rv32.HERE / "examples/halfword_packet.rt").read_text()
+        message = self.build(source, "--input32", "0x89abcdef", "--expect", "187", "--run")
+        stats = re.search(r"(\d+) bytes of stack, (\d+) instructions", message)
+        self.check_raw_boot(187, *map(int, stats.groups()), 0x89abcdef)
+        before = (self.out / "firmware.elf").read_bytes()
+        bounds = re.search(r"bounds: (\d+) stack bytes / (\d+) instructions", message)
+        stack, instructions = map(int, bounds.groups())
+        for word in [0, 0xffffffff, 0xff000000, 0x01000200, 0x80008000]:
+            expected = (255 - (word >> 24)) ^ ((word >> 8) & 255)
+            self.build(source, "--input32", str(word), "--expect", str(expected), "--verify", "--run")
+            self.assertEqual(before, (self.out / "firmware.elf").read_bytes())
+        self.build(source, "--input32", "0xff000000", "--max-instructions", str(instructions - 1),
+                   error="exceeds limit")
+        self.assertEqual(before, (self.out / "firmware.elf").read_bytes())
+        self.build(source, "--input32", "0xff000000", "--max-stack", str(stack - 1),
+                   error="exceeds --max-stack")
+        self.assertEqual(before, (self.out / "firmware.elf").read_bytes())
+
     def test_unsupported_contracts_are_rejected(self):
         for source in [
             "fn main() -> u8 ensures { specs.answer result } { 7 }",

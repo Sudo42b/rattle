@@ -1,0 +1,13 @@
+enum Packet { Empty, Byte(u8) }
+
+fn byte(packet: Packet) -> u8 {
+    match packet { Packet::Empty => 0, Packet::Byte(x) => x }
+}
+
+#[total]
+fn main(input: u32) -> u8
+    ensures { result ≡ input / 2 ^ 24 }
+{
+    let packet = if input == 0 { Packet::Empty } else { Packet::Byte((input >> 24) as u8) };
+    byte(packet)
+}
