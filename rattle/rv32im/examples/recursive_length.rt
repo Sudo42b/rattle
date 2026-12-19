@@ -1,0 +1,8 @@
+// Same result as byte_length.rt, trading a loop for up to five stack frames.
+fn length(x: u32) -> u32 {
+    if x == 0 { 0 } else { 1 + length(x >> 8) }
+}
+
+fn main(x: u32) -> u8 {
+    length(x) as u8
+}

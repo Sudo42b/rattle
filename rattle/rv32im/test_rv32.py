@@ -256,6 +256,41 @@ class FirmwareTests(unittest.TestCase):
         self.build("fn main(x:u32) -> u8 { while x != 0 {} 0 }", "--input32", "0",
                    error="cannot establish loop exit")
 
+    def test_word_recursive_stack_and_return(self):
+        source = (rv32.HERE / "examples/recursive_length.rt").read_text()
+        self.build(source, "--input32", "0", "--expect", "0", "--run")
+        self.build(source, "--input32", "0xffffffff", "--expect", "4", "--verify", "--run")
+        for n, (peak, count) in enumerate([(208, 71), (336, 135), (464, 197), (592, 259), (720, 321)]):
+            self.check_raw_boot(n, peak, count, (1 << (8 * n)) - 1)
+
+    def test_word_byte_argument_and_early_returns(self):
+        source = (rv32.HERE / "examples/contrast.rt").read_text()
+        self.build(source, "--input32", "0x80000000", "--expect", "130")
+        for pixel in range(256):
+            with self.subTest(pixel=pixel):
+                x = (pixel << 24) | 0xabcdef
+                expected = max(0, min(255, (pixel - 16) * 255 // 219))
+                rv32.emulate(self.out, expected, x, 4)
+        for pixel, expected, count in [(16, 0, 113), (17, 1, 186), (234, 253, 186), (235, 255, 139)]:
+            self.check_raw_boot(expected, 384, count, pixel << 24)
+
+    def test_word_argument_registers_and_callee_guards(self):
+        source = """fn fold(a:u32,b:u32,c:u32,d:u32,e:u32,f:u32,g:u32,h:u32) -> u32 {
+            (a ^ b ^ c ^ d ^ e ^ f ^ g ^ h) & 255
+        }
+        fn main(x:u32) -> u8 { fold(0,1,2,3,4,5,6,x) as u8 }"""
+        self.build(source, "--input32", "0xaa", "--run", "--expect", "0xad")
+        source = """fn fits(n:u32) -> bool { n <= 255 }
+        fn main(x:u32) -> u8 {
+            let ok = fits(x);
+            if ok { x as u8 } else { 255 }
+        }"""
+        self.build(source, "--input32", "11", "--run", "--expect", "11")
+        rv32.emulate(self.out, 255, 0xffffffff, 4)
+        self.build("""fn bad(x:u32)->u32 { x + 1 }
+            fn main(x:u32)->u8 { if x == 0 { 0 } else { (bad(x) & 255) as u8 } }""",
+            "--input32", "0", error="without overflow")
+
     def test_a_passing_word_sample_is_insufficient(self):
         # All three expressions are defined at zero. Elsewhere they can fault.
         for expr, reason in [("x >> 23", "cannot prove u8 cast"),

@@ -5,9 +5,10 @@ from RattleDenotation.Context use Context, gives, has_type
 from RattleDenotation.Denotation use
     Flow, after_block, and_then, exiting, normally, run_body, run_rvalue, run_statement, write
 from RattleDenotation.Expressions use Locals, begin_storage, end_storage, evaluate, update
+from RattleDenotation.Program use Program
 from RattleDenotation.Tables use late_method
 from RattleIntegers.Integer use pos
-from RattleLanguage.MemoryOp use free_stack, load, store
+from RattleLanguage.MemoryOp use free_stack
 from RattleLanguage.Operators use binary_mode, binary_value
 from RattleLanguage.Options use is_some
 from RattleLanguage.Proofs.Bytes use Agree
@@ -17,7 +18,7 @@ from RattleMachine.World use World
 from RattleRV32.Calc use is_bit
 from RattleRV32.Effects use Eval, bind, ready
 use RattleRV32.Storage as A
-from RattleRV32.Storage use OK, after, bytes, context, place, read_at
+from RattleRV32.Storage use OK, after, context, place, read_at
 use RattleRV32.Straight as S
 from RattleRV32.Target use rv32im
 from RattleRV32.Word use Valid, bit, modulus, word
@@ -29,6 +30,7 @@ from std.Option use Option, none, some
 from std.Path use refl, ◌≡◌
 
 pub record Environment : Type 0 where
+  pub program : Program
   pub base : Context
   pub types : List M.Ty
 
@@ -55,7 +57,7 @@ mod _ (e : Environment) (s : Frame) where
     pub post : Frame
     pub early : is_some (late_method stmt) ≡ false
     pub proof :
-        Eval rv32im
+        Eval e.program rv32im
           (run_statement (context e.base) e.types stmt s.locals)
           s.world
           (outcome d post.locals)
@@ -68,7 +70,11 @@ mod _ (e : Environment) (s : Frame) where
     pub body : M.Body
     pub end : Frame
     pub proof :
-        S.Runs (context e.base) e.types body s.locals s.world (outcome d end.locals) end.world
+        S.Runs {p = e.program}
+          (context e.base)
+          e.types body s.locals s.world
+          (outcome d end.locals)
+          end.world
 
   abbrev pub empty : Trace none
   empty = record { body = M.skip; end = s; proof = ready }
@@ -129,7 +135,7 @@ mod _ (e : Environment) (s : Frame) where
     where
       choose : (b : Bool)
           → cond b on_true on_false ≡ t.body
-          → Eval rv32im
+          → Eval e.program rv32im
               (cond b
                 (run_body (context e.base) e.types on_true s.locals)
                 (run_body (context e.base) e.types on_false s.locals))
@@ -173,24 +179,25 @@ mod _ (e : Environment) (s : Frame) where
           (rw end (A.free e.base t.end.world p k free));
   }
 
-  abbrev pub save : (i j : ℕ) (p : Pointer) (x : ℕ)
-      → x < modulus
+  abbrev pub save : (i j : ℕ) (p : Pointer) (c : A.Cell)
       → s.locals i ≡ some (ptr p)
-      → s.locals j ≡ some (word x)
-      → OK s.world (store p 4 4 (bytes x)) tt tt
+      → s.locals j ≡ some c.v
+      → OK s.world (A.put p c) tt tt
       → Step e s
-  save i j p x h address value ok = record {
-    stmt = M.store (place i) (M.copy j);
-    post = record s { world = after s.world (store p 4 4 (bytes x)) tt };
+  save i j p c address value ok = record {
+    stmt = M.store (place i c.kind) (M.copy j);
+    post = record s { world = after s.world (A.put p c) tt };
     early = refl;
-    proof = A.save e.base s.locals s.world i p x h address e.types j value ok;
+    proof = A.save e.base s.locals s.world i p c address e.types j value ok;
   }
 
   abbrev pub assign : (i : ℕ) (r : M.Rvalue) (v : Value) (w : World) (ty : M.Ty)
       → is_some (late_method (M.assign i r)) ≡ false
       → get_elem? e.types i ≡ some ty
       → has_type (context e.base) v ty ≡ true
-      → Eval rv32im (run_rvalue rv32im r (evaluate (context e.base) s.locals r)) s.world v w
+      → Eval e.program rv32im
+          (run_rvalue rv32im r (evaluate (context e.base) s.locals r))
+          s.world v w
       → Step e s
   assign i r v w ty early found typed rhs = record {
     stmt = M.assign i r;
@@ -199,16 +206,25 @@ mod _ (e : Environment) (s : Frame) where
     proof = S.set (context e.base) e.types i r v rhs (rw (found, typed) refl);
   }
 
-  abbrev pub fetch : (i j : ℕ) (p : Pointer) (x : ℕ)
-      → x < modulus
-      → get_elem? e.types i ≡ some (M.int M.u32)
+  abbrev pub fetch : (i j : ℕ) (p : Pointer) (c : A.Cell)
+      → get_elem? e.types i ≡ some (A.ty c.kind)
       → s.locals j ≡ some (ptr p)
-      → OK s.world (load p 4 4) tt (read_at s.world p)
-      → Agree 4 (read_at s.world p) (bytes x)
+      → OK s.world (A.get p c.kind) tt (read_at s.world p c.kind)
+      → Agree (A.size c.kind) (read_at s.world p c.kind) c.data_bytes
       → Step e s
-  fetch i j p x h found address ok same =
-      assign i (M.load (place j)) (word x) (after s.world (load p 4 4) tt) (M.int M.u32) refl found
-        (A.typed_word e.base x h) (A.fetch e.base s.locals s.world j p x h address ok same)
+  fetch i j p c found address ok same =
+      assign i (M.load (place j c.kind)) c.v (after s.world (A.get p c.kind) tt) (A.ty c.kind) refl
+        found (A.typed e.base c) (A.fetch e.base s.locals s.world j p c address ok same)
+
+  abbrev pub widen : (i j n : ℕ)
+      → n < 256
+      → get_elem? e.types i ≡ some (M.int M.u32)
+      → s.locals j ≡ some (A.byte n)
+      → Step e s
+  widen i j n h found source =
+      assign i (M.cast (M.int M.u8) (M.int M.u32) (M.copy j)) (word n) s.world (M.int M.u32) refl
+        found (A.typed_word e.base n omega)
+        (rw (source, A.typed_byte e.base n h, A.fits_word n omega) ready)
 
   abbrev pub copy : (i j : ℕ) (v : Value) (ty : M.Ty)
       → get_elem? e.types i ≡ some ty
@@ -276,15 +292,3 @@ mod _ (e : Environment) (s : Frame) where
   abbrev pub unit_literal : (i : ℕ) → get_elem? e.types i ≡ some M.unit → Step e s
   unit_literal i found =
       assign i (M.operand (M.constant M.unit 0)) unit s.world M.unit refl found refl ready
-
-  abbrev pub save_unit : (i j : ℕ) (p : Pointer)
-      → s.locals i ≡ some (ptr p)
-      → s.locals j ≡ some unit
-      → OK s.world (A.store_unit p) tt tt
-      → Step e s
-  save_unit i j p address value ok = record {
-    stmt = M.store (M.deref (M.copy i) M.unit) (M.copy j);
-    post = record s { world = after s.world (A.store_unit p) tt };
-    early = refl;
-    proof = A.save_unit e.base e.types s.locals s.world i j p address value ok;
-  }

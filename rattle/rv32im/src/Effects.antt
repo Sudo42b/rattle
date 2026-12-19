@@ -9,7 +9,7 @@ from RattleMachine.History use empty_history
 from RattleMachine.Machine use
     MayEnd, State, Steps, first_step, halted, halts, is_asleep, moves, no_steps, performs, returned,
     running, schedules
-from RattleMachine.Thread use at_node, calls, chooses, new_thread, reserves, returns
+from RattleMachine.Thread use Caller, at_node, calls, chooses, new_thread, reserves, returns
 from RattleMachine.World use RequestChoice, World, perform
 from RattleMachineTests.Run use first_memory, placement
 from RattleMachineTests.Script use no_scripts
@@ -18,74 +18,94 @@ from RattleTrees.Node use choose, fin, op, ◌⊕◌
 from RattleTrees.Proofs.Tree use node-bind, pure-bind, root-node, step-bind
 from RattleTrees.Tree use Tree, node, pure, root, step, ◌>>=◌
 from std.Bool use false
-from std.List use [], ◌∷◌
-from std.Logic use inl
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
 from std.Path use refl, ◌≡◌
 
 abbrev pub TreeOf : Type 0 → Type 0
 TreeOf = Tree (Op ⊕ Call)
 
-pub data Eval (target : Target) {A : Type 0} : TreeOf A → World → A → World → Type 0 where
-  ready : {x : A} {w : World} → Eval target (pure x) w x w
-  silent : {t : TreeOf A} {w z : World} {v : A}
-      → is_asleep w 0 ≡ false
-      → Eval target t w v z
-      → Eval target (step t) w v z
-  space : {room : Room} {next : Unit → TreeOf A} {w z : World} {v : A}
-      → is_asleep w 0 ≡ false
-      → Eval target (next tt) w v z
-      → Eval target (node (op (inl (reserve room)) next)) w v z
-  effect :
-      (r : Request) {next : RequestAnswer r → TreeOf A} {w mid z : World} {v : A}
-      (choice : RequestChoice r) (answer : RequestAnswer r)
-      → is_asleep w 0 ≡ false
-      → perform target 0 r choice w ≡ done (answer, mid)
-      → Eval target (next answer) mid v z
-      → Eval target (node (op (inl (on_world r)) next)) w v z
+abbrev pub active : List Caller → TreeOf Value → World → State
+active stack tree w = running [ at_node (root tree) stack ] w
 
-pub bind :
-    {target : Target} {A B : Type 0} {first : TreeOf A} (rest : A → TreeOf B) {w mid z : World}
-    {x : A} {y : B}
-    → Eval target first w x mid
-    → Eval target (rest x) mid y z
-    → Eval target (first >>= rest) w y z
-bind rest ready tail = rw pure-bind tail
-bind rest (silent awake head) tail = rw step-bind (silent awake (bind rest head tail))
-bind rest (space awake head) tail = rw node-bind (space awake (bind rest head tail))
-bind rest (effect r choice answer awake ok head) tail =
-    rw node-bind (effect r choice answer awake ok (bind rest head tail))
-
-abbrev active : TreeOf Value → World → State
-active tree w = running [ at_node (root tree) [ pure ] ] w
-
-mod _ (program : Program) where
-  steps : {w z : World} {tree : TreeOf Value} {v : Value}
-      → Eval program.declarations.target tree w v z
-      → Steps program (active tree w) (active (pure v) z)
-  steps ready = no_steps _
-  steps (silent {t} {w} awake head) = rw (root-node (choose (fin 0) λ _. t)) (
-      first_step
-        (schedules _ w 0 _ refl awake (moves (chooses (fin 0) (λ _. t) [ pure ] (0, omega))))
-        (steps head))
-  steps (space {room} {next} {w} awake head) =
-      rw (root-node (op (inl (reserve room)) next)) (
-        first_step (schedules _ w 0 _ refl awake (moves (reserves room next [ pure ])))
-          (steps head))
-  steps (effect r {next} {w} {mid} choice answer awake ok head) =
-      rw (root-node (op (inl (on_world r)) next)) (
-        first_step (schedules _ w 0 _ refl awake (performs r next [ pure ] choice answer mid ok))
-          (steps head))
-
-abbrev pub initial : World
-initial = record { memory = []; history = empty_history; sleepers = []; trace = [] }
+-- A callee must actually return in this program, preserving an arbitrary
+-- stack of suspended callers. The enclosing bind changes only its continuation.
+abbrev pub Returns : Program → Invocation → World → Value → World → Type 0
+Returns p invocation w v z =
+    (stack : List Caller) → Steps p (active stack (enter p invocation) w) (active stack (pure v) z)
 
 join : {p : Program} {a b c : State} → Steps p a b → Steps p b c → Steps p a c
 join (no_steps _) tail = tail
 join (first_step step rest) tail = first_step step (join rest tail)
 
+pub data Eval (p : Program) (target : Target) {A : Type 0}
+    : TreeOf A → World → A → World → Type 0 where
+  ready : {x : A} {w : World} → Eval p target (pure x) w x w
+  invoke : (i : Invocation) {next : Value → TreeOf A} {w mid z : World} {v : A} (answer : Value)
+      → is_asleep w 0 ≡ false
+      → Returns p i w answer mid
+      → is_asleep mid 0 ≡ false
+      → Eval p target (next answer) mid v z
+      → Eval p target (node (op (inr i) next)) w v z
+  silent : {t : TreeOf A} {w z : World} {v : A}
+      → is_asleep w 0 ≡ false
+      → Eval p target t w v z
+      → Eval p target (step t) w v z
+  space : {room : Room} {next : Unit → TreeOf A} {w z : World} {v : A}
+      → is_asleep w 0 ≡ false
+      → Eval p target (next tt) w v z
+      → Eval p target (node (op (inl (reserve room)) next)) w v z
+  effect :
+      (r : Request) {next : RequestAnswer r → TreeOf A} {w mid z : World} {v : A}
+      (choice : RequestChoice r) (answer : RequestAnswer r)
+      → is_asleep w 0 ≡ false
+      → perform target 0 r choice w ≡ done (answer, mid)
+      → Eval p target (next answer) mid v z
+      → Eval p target (node (op (inl (on_world r)) next)) w v z
+
+pub bind :
+    {p : Program} {target : Target} {A B : Type 0} {first : TreeOf A} (rest : A → TreeOf B)
+    {w mid z : World} {x : A} {y : B}
+    → Eval p target first w x mid
+    → Eval p target (rest x) mid y z
+    → Eval p target (first >>= rest) w y z
+bind rest ready tail = rw pure-bind tail
+bind rest (invoke i answer awake inside back head) tail =
+    rw node-bind (invoke i answer awake inside back (bind rest head tail))
+bind rest (silent awake head) tail = rw step-bind (silent awake (bind rest head tail))
+bind rest (space awake head) tail = rw node-bind (space awake (bind rest head tail))
+bind rest (effect r choice answer awake ok head) tail =
+    rw node-bind (effect r choice answer awake ok (bind rest head tail))
+
+mod _ (program : Program) (stack : List Caller) where
+  pub steps : {w z : World} {tree : TreeOf Value} {v : Value}
+      → Eval program program.declarations.target tree w v z
+      → Steps program (active stack tree w) (active stack (pure v) z)
+  steps ready = no_steps _
+  steps (invoke i {next} {w} {mid} answer awake inner back head) =
+      rw (root-node (op (inr i) next)) (
+        first_step (schedules _ w 0 _ refl awake (moves (calls i next stack))) (
+          join (inner (next ∷ stack)) (
+            rw root-node (
+              first_step (schedules _ mid 0 _ refl back (moves (returns answer next stack)))
+                (steps head)))))
+  steps (silent {t} {w} awake head) = rw (root-node (choose (fin 0) λ _. t)) (
+      first_step (schedules _ w 0 _ refl awake (moves (chooses (fin 0) (λ _. t) stack (0, omega))))
+        (steps head))
+  steps (space {room} {next} {w} awake head) =
+      rw (root-node (op (inl (reserve room)) next))
+        (first_step (schedules _ w 0 _ refl awake (moves (reserves room next stack))) (steps head))
+  steps (effect r {next} {w} {mid} choice answer awake ok head) =
+      rw (root-node (op (inl (on_world r)) next)) (
+        first_step (schedules _ w 0 _ refl awake (performs r next stack choice answer mid ok))
+          (steps head))
+
+abbrev pub initial : World
+initial = record { memory = []; history = empty_history; sleepers = []; trace = [] }
+
 exit : (p : Program) (v : Value) (z : World)
     → is_asleep z 0 ≡ false
-    → Steps p (active (pure v) z) (halted (returned v) z.trace)
+    → Steps p (active [ pure ] (pure v) z) (halted (returned v) z.trace)
 exit p v z awake = rw root-node (
     first_step {b = running [ at_node (root (pure v)) [] ] z}
       (schedules _ z 0 _ refl awake (moves (returns v pure [])))
@@ -94,10 +114,10 @@ exit p v z awake = rw root-node (
 
 pub possible : (p : Program) (invocation : Invocation) (v : Value) (z : World)
     → first_memory p (no_scripts p) ≡ done []
-    → Eval p.declarations.target (enter p invocation) initial v z
+    → Eval p p.declarations.target (enter p invocation) initial v z
     → is_asleep z 0 ≡ false
     → MayEnd p invocation (returned v) z.trace
 possible p invocation v z empty body awake = (running [ new_thread invocation ] initial,
     (placement p (no_scripts p), rw empty refl),
     first_step (schedules _ initial 0 _ refl refl (moves (calls invocation pure [])))
-      (join (steps p body) (exit p v z awake)))
+      (join (steps p [ pure ] body) (exit p v z awake)))

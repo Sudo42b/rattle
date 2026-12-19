@@ -18,6 +18,7 @@ pub mod Storage
 pub mod Trace
 pub mod Loop
 pub mod Main
+pub mod Calls
 pub mod Calc
 pub mod Plan
 pub mod Words

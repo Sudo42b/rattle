@@ -1,6 +1,5 @@
--- The only input-dependent branch in a straight-line image is the board's
--- zero/nonzero exit protocol. Check its suffix once per possible result byte.
-from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌
+-- After main returns, the board distinguishes zero from nonzero. Check its suffix once per possible result byte.
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌+◌, ◌<◌
 from RattleRV32.Inputs use target_ok, target_sound
 from RattleRV32.Machine use Initial, Report, register, run, write
 from RattleRV32.Route use Cursor, Path, clean, resume, wrap
@@ -12,7 +11,7 @@ from native.Nat use mod-eq_of_lt
 from std.Bool use Bool, cond, false, true
 from std.List use List
 from std.Option use get_or, some
-from std.Path use refl, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 
 abbrev pub cost : ℕ → ℕ
 cost n = cond (eqb n 0) 6 8
@@ -56,22 +55,51 @@ pub returns : {image : List ℕ} {i : Initial} (path : Path image i) (n : ℕ)
 returns {image} path n h written same ok =
     path.covered (cost n) ∙ finish image path.cursor n h written same ok
 
--- Each u8 copy uses ANDI and a store followed by a load. Normalize
--- the copies without reducing the arbitrary input.
-abbrev pub copied : ℕ → ℕ → ℕ → ℕ
-copied loads zero n = wrap loads n
-copied loads (suc copies) n = bit_and (copied loads copies n) 255 % modulus % modulus
+-- A byte may cross any number of local copies, calls and returns.
+-- Track the exact register expression, including each load and ANDI.
+pub record Encoded (n : ℕ) : Type 0 where
+  pub bits : ℕ
+  pub same : bits ≡ n
+  pub fits : n < 256
 
-pub narrow : (loads copies n : ℕ) → n < 256 → copied loads copies n ≡ n
-narrow loads zero n h = clean loads n omega
-narrow loads (suc copies) n h =
-    let h32 : n < modulus = omega in
-    rw (narrow loads copies n h, bit_and-two-pow-sub-one 8 n, mod-eq_of_lt h, mod-eq_of_lt h32,
-        mod-eq_of_lt h32)
-      refl
+abbrev pub from_word : (loads n : ℕ) → n < 256 → Encoded n
+from_word loads n h = record { bits = wrap loads n; same = clean loads n omega; fits = h }
 
--- The boolean result is normalized to a single bit before the byte cast.
-pub predicate :
-    (copies : ℕ) (b : Bool) → copied 0 copies (bit_and (bit b) 1 % modulus % modulus) ≡ bit b
-predicate copies true = narrow 0 copies 1 omega
-predicate copies false = narrow 0 copies 0 omega
+abbrev pub predicate : (b : Bool) → Encoded (bit b)
+predicate b = record { bits = bit_and (bit b) 1 % modulus; same = exact b; fits = below b }
+  where
+    exact : (v : Bool) → bit_and (bit v) 1 % modulus ≡ bit v
+    exact true = refl
+    exact false = refl
+
+    below : (v : Bool) → bit v < 256
+    below true = omega
+    below false = omega
+
+mod _ {n : ℕ} (a : Encoded n) where
+  abbrev pub read : Encoded n
+  read = record {
+    bits = a.bits % modulus;
+    same = rw a.same (mod-eq_of_lt (omega a.fits));
+    fits = a.fits;
+  }
+
+  pub loaded : some read.bits ≡ some n
+  loaded = ap some read.same
+
+  abbrev pub narrow : Encoded n
+  narrow = record {
+    bits = bit_and read.bits 255 % modulus;
+    same =
+        rw (read.same, bit_and-two-pow-sub-one 8 n, mod-eq_of_lt a.fits)
+          (mod-eq_of_lt (omega a.fits));
+    fits = a.fits;
+  }
+
+mod _ {n : ℕ} (a : Encoded n) where
+  abbrev pub mask_bit : n < 2 → Encoded n
+  mask_bit h = record {
+    bits = bit_and (read a).bits 1 % modulus;
+    same = rw ((read a).same, bit_and-two-pow-sub-one 1 n, mod-eq_of_lt h) (mod-eq_of_lt omega);
+    fits = a.fits;
+  }

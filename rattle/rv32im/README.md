@@ -23,6 +23,8 @@ python3 rv32.py examples/high_byte.rt -o ../build/rv32im/high_byte --input32 0x8
 python3 rv32.py examples/rgb332.rt -o ../build/rv32im/rgb332 --input32 0x00ffaa7f --expect 0xf5 --run
 python3 rv32.py examples/clamp.rt -o ../build/rv32im/clamp --input32 0x100 --expect 255 --run
 python3 rv32.py examples/byte_length.rt -o ../build/rv32im/byte_length --input32 0x10000 --expect 3 --run
+python3 rv32.py examples/recursive_length.rt -o ../build/rv32im/recursive_length --input32 0xffffffff --expect 4 --run
+python3 rv32.py examples/contrast.rt -o ../build/rv32im/contrast --input32 0x80000000 --expect 130 --run
 ```
 
 The driver finds `antt/target/release/antt` or `antt` on PATH. Set `ANTT`
@@ -37,6 +39,8 @@ to override it. Building the self-hosted compiler is unnecessary.
 | [RGB888 to RGB332](examples/rgb332.rt) | `0xXXRRGGBB` → `RRRGGGBB` | 592 B | 240 B | 136 or 138 |
 | [Saturating cast](examples/clamp.rt) | `min(x, 255)` | 268 B | 96 B | 49, 50 or 51 |
 | [Significant bytes](examples/byte_length.rt) | 0 to 4 | 496 B | 192 B | 63, 132, 199, 266 or 333 |
+| [Same count, recursive](examples/recursive_length.rt) | 0 to 4 | 460 B | 208–720 B | 71, 135, 197, 259 or 321 |
+| [Contrast stretch](examples/contrast.rt) | 0 to 255 | 864 B | 384 B | 113, 139 or 186 |
 
 Counts start at the image's first instruction and include the exit store.
 They exclude the reset ROM and the parking loop. These are instruction
@@ -117,7 +121,17 @@ The automatic proof covers a smaller fragment than byte input:
   each shift reduces the upper bound by a factor of 256. After four
   shifts only zero is possible, so there are five paths to check. The
   firmware itself still contains the loop.
-- Calls currently require a closed or byte-input program.
+- Direct [calls](src/Calls.antt), including bounded recursion and up to
+  eight arguments. The generator follows at most 32 nested calls.
+  Helpers can take and return `u32`, `u8`, `bool` and `()`. Named bytes
+  can be widened to words for arithmetic. A condition returned by a
+  helper can justify the caller's cast. For example, `if fits(x)` can
+  refine `x` when `fits` tests `x <= 255`.
+
+Compare the [loop](examples/byte_length.rt) and
+[recursive](examples/recursive_length.rt) byte counters to see why the stack bound matters. The recursive image saves 36 bytes of
+code, but uses an additional 128 bytes of stack per significant byte.
+For `0xffffffff` it needs 720 bytes, versus 192 for the loop.
 
 ## Check an existing image
 
@@ -161,8 +175,10 @@ the generated theorem `valid`:
    with an empty external event trace. For word input a [symbolic
    trace](src/Trace.antt) reconstructs the linked function's exact body.
    [Effects.antt](src/Effects.antt) derives the same machine-level claim
-   by composing actual frame reservations, loop steps and memory requests, including
-   stack allocation, byte encoding, load, store and free.
+   by composing frame reservations, loop steps, calls, returns and memory
+   requests. A call must enter the linked function and restore its caller's
+   continuation. MIR loads must decode the actual bytes stored, including
+   one-byte booleans and `u8`s even though target slots are four bytes.
 3. An [independent instruction decoder](src/Machine.antt) executes those
    words from the entry PC. Only x0 is fixed to zero. For **every initial
    value of the other registers and stack words**, including unspecified

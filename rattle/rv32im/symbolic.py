@@ -12,9 +12,10 @@ from textwrap import indent
 IMPORTS = """from Prim.Native.Nat use bit_and, bit_or, bit_xor, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
 from RattleLanguage.Options use is_some
 use RattleLanguage.Syntax as M
-from RattleLanguage.Value use unit
+from RattleLanguage.Value use bool, unit
 from RattleMemory.Memory use pointer_into
 use RattleRV32.Calc as C
+use RattleRV32.Calls as D
 use RattleRV32.Exit as Exit
 from RattleRV32.Inputs use permitted
 from RattleRV32.Machine use Initial, Report, run, supply
@@ -32,7 +33,9 @@ WORDS = 2**32
 COMPARISONS = {"eq", "ne", "lt", "gt", "le", "ge"}
 REVERSE = dict(eq="eq", ne="ne", lt="gt", gt="lt", le="ge", ge="le")
 COMPLEMENT = dict(eq="ne", ne="eq", lt="ge", ge="lt", le="gt", gt="le")
-SCOPES = {"never_storage", "storage", "unit_storage", "begin_block", "repeat_loop"}
+SLOTS = {"storage": "u32_slot", "byte_storage": "u8_slot", "bool_storage": "bool_slot",
+         "unit_storage": "unit_slot", "never_storage": "unit_slot"}
+SCOPES = {"routine", "direct", "begin_block", "repeat_loop"} | set(SLOTS)
 BINARY = {"mask", "combine", "toggle", "plus", "minus", "times", "divide", "remainder", "shl", "shr"}
 
 
@@ -48,13 +51,33 @@ class Value:
     minimum: int = 0
     loads: int = 0
     kind: str = "u32"
-    copies: int = 0
+    encoded: str | None = None
     predicate: str | None = None
 
+    def scalar(self):
+        if self.kind == "u32":
+            return f"A.wide {self.name}.n (C.small {self.name})"
+        if self.kind == "u8":
+            return f"A.octet {self.name}.n (C.octet {self.name} omega)"
+        if self.kind == "bool":
+            return f"A.flag {self.predicate}"
+        if self.kind == "unit":
+            return "A.empty"
+        raise Unsupported(f"unsupported scalar type {self.kind}")
+
+    def byte(self):
+        if self.encoded:
+            return self.encoded
+        return f"(Exit.from_word {self.loads} {self.name}.n (C.octet {self.name} omega))"
+
     def loaded(self):
+        if self.kind == "u8" or self.encoded:
+            return replace(self, encoded=f"(Exit.read {self.byte()})")
         return replace(self, loads=self.loads + 1)
 
     def register(self):
+        if self.encoded:
+            return f"(Exit.loaded {self.encoded})"
         return f"(R.normalize {self.loads + 1} {self.name}.n (C.small {self.name}))"
 
 
@@ -70,9 +93,9 @@ def hints(outline):
         args = tuple(map(int, args.split()))
         if op in BINARY | COMPARISONS:
             arity = 3
-        elif op in {"never_storage", "save", "save_unit", "fetch", "literal", "signed", "octet", "copy", "narrow", "predicate"}:
+        elif op in {"direct", "never_storage", "save", "widen", "fetch", "literal", "signed", "octet", "copy", "narrow", "predicate"}:
             arity = 2
-        elif op in {"storage", "unit_storage", "unit_literal", "finish", "guard", "leave"}:
+        elif op in {"entry", "routine", "argument", "storage", "unit_storage", "byte_storage", "bool_storage", "unit_literal", "finish", "guard", "leave"}:
             arity = 1
         elif op in {"begin_block", "close", "unsupported", "repeat_loop"}:
             arity = 0
@@ -148,15 +171,46 @@ def parse(outline):
             raise Unsupported("unterminated MIR scope")
         return result
 
-    return body(False)
+    program = body(False)
+    if not program or program[0].op != "entry" or any(s.op != "routine" for s in program[1:]):
+        raise Unsupported("expected a linked word program")
+    return program[0].args[0], {s.args[0]: s.parts[0] for s in program[1:]}
 
 
-def guards(body):
-    for stmt in body:
-        if stmt.op == "guard":
-            yield stmt.args[0]
-        for inner in stmt.parts:
-            yield from guards(inner)
+def guards(functions):
+    """Follow the uses of conditions back to comparisons, across direct calls.
+
+    Other comparisons can stay symbolic, e.g. a predicate cast to a byte.
+    This overapproximation only guides proof search; it is not trusted.
+    """
+    links, needed = {}, set()
+
+    def visit(fid, body):
+        for stmt in body:
+            if stmt.op == "guard":
+                needed.add((fid, stmt.args[0]))
+            if stmt.op in {"fetch", "save", "copy"}:
+                i, j = stmt.args
+                links.setdefault((fid, i), set()).add((fid, j))
+            if stmt.op == "direct":
+                dst, target = stmt.args
+                called = functions.get(target)
+                if called and called[-1].op == "finish":
+                    links.setdefault((fid, dst), set()).add((target, called[-1].args[0]))
+                for i, arg in enumerate(stmt.parts[0]):
+                    if arg.op == "argument":
+                        links.setdefault((target, i), set()).add((fid, arg.args[0]))
+            for inner in stmt.parts:
+                visit(fid, inner)
+
+    for fid, body in functions.items():
+        visit(fid, body)
+    pending = list(needed)
+    while pending:
+        for key in links.get(pending.pop(), set()) - needed:
+            needed.add(key)
+            pending.append(key)
+    return needed
 
 
 class Walk:
@@ -215,12 +269,15 @@ class Split(Exception):
 
 
 class Builder:
-    def __init__(self, words, decisions, body):
+    def __init__(self, words, decisions, functions):
+        self.functions = functions
+        self.guards = guards(functions)
+        self.callers = []
+        self.env = "e"
         self.values = {0: Value("v0", WORDS, loads=1)}
         self.pointers = {}
         self.memory = {}
         self.allocations = 0
-        self.guard_locals = set(guards(body))
         self.decisions = decisions
         self.chosen = 0
         self.words = words
@@ -236,10 +293,10 @@ class Builder:
         self.state = "initial"
         self.serial = 0
 
-    def bind(self, expr):
+    def bind(self, expr, annotation=""):
         self.serial += 1
         name = f"s{self.serial}"
-        self.steps.append(f"    let {name} = {expr} in")
+        self.steps.append(f"    let {name}{annotation} = {expr} in")
         return name
 
     def step(self, expr):
@@ -259,7 +316,7 @@ class Builder:
                 break
             previous.append(name)
         else:
-            trail = f"(T.empty e {self.state})"
+            trail = f"(T.empty {self.env} {self.state})"
             depth = None
         for first in reversed(previous):
             trail = f"(T.then_do {first} {trail})"
@@ -268,8 +325,10 @@ class Builder:
     def statement(self, stmt, source):
         op, args = stmt.op, stmt.args
         start = self.state
+        if op == "direct":
+            return self.call(stmt)
         if op == "leave":
-            name, _ = self.step(f"T.leave e {start} {args[0]}")
+            name, _ = self.step(f"T.leave {self.env} {start} {args[0]}")
             return name, args[0]
         if op == "guard":
             test = self.values[args[0]].predicate
@@ -281,24 +340,24 @@ class Builder:
             parts[index], depth = self.trace(stmt.parts[index], parts[index])
             result = self.bind(parts[index])
             parts[index] = result + ".body"
-            name, _ = self.step(f"T.branch e {start} {args[0]} {test} {result} "
+            name, _ = self.step(f"T.branch {self.env} {start} {args[0]} {test} {result} "
                                 f"{parts[0]} {parts[1]} refl refl")
             return name, depth
         if op == "begin_block":
             trail, depth = self.trace(stmt.parts[0], f"(T.inside {source})")
-            name, _ = self.step(f"T.block e {start} {trail}")
+            name, _ = self.step(f"T.block {self.env} {start} {trail}")
             return name, depth - 1 if depth else None
-        if op in {"storage", "unit_storage", "never_storage"}:
+        if op in SLOTS:
             slot = args[0]
-            kind = "u32_slot" if op == "storage" else "unit_slot"
+            kind = SLOTS[op]
             ty = f"(M.generic {args[1]})" if op == "never_storage" else f"(A.ty A.{kind})"
             index = self.allocations
             self.allocations += 1
             ptr = self.bind(f"pointer_into {index} {(index + 1) * 4096}")
             self.pointers[slot] = ptr
-            self.state = self.bind(f"T.opened e {start} A.{kind} {slot} {ptr}")
+            self.state = self.bind(f"T.opened {self.env} {start} A.{kind} {slot} {ptr}")
             trail, depth = self.trace(stmt.parts[0], f"(T.inside {source})")
-            name, _ = self.step(f"T.slot e {start} A.{kind} {ty} {slot} {ptr} {trail} "
+            name, _ = self.step(f"T.slot {self.env} {start} A.{kind} {ty} {slot} {ptr} {trail} "
                                 "refl refl (refl, refl) refl (refl, refl)")
             return name, depth
         if op == "repeat_loop":
@@ -307,9 +366,9 @@ class Builder:
                 before = self.state
                 trail, depth = self.trace(stmt.parts[0], f"(T.inside {source})")
                 if depth:
-                    last = self.bind(f"L.done e {before} {trail}")
+                    last = self.bind(f"L.done {self.env} {before} {trail}")
                     for frame, earlier in reversed(rounds):
-                        last = self.bind(f"L.more e {frame} {earlier} {last} refl refl refl")
+                        last = self.bind(f"L.more {self.env} {frame} {earlier} {last} refl refl refl")
                     self.state = last + ".post"
                     return last, depth - 1
                 rounds.append((before, self.bind(trail)))
@@ -317,6 +376,36 @@ class Builder:
         if op in {"unsupported", "finish"}:
             raise Unsupported(f"unsupported word MIR statement: {op}")
         return self.emit(op, args)
+
+    def call(self, stmt):
+        dst, fid = stmt.args
+        args = stmt.parts[0]
+        if any(arg.op != "argument" for arg in args):
+            raise Unsupported("expected direct arguments in locals")
+        if len(self.callers) >= 32:
+            raise Unsupported("word proof exceeded 32 nested calls")
+        indices = [a.args[0] for a in args]
+        operands = "[ " + ", ".join(f"M.copy {i}" for i in indices) + " ]" if indices else "[]"
+        actual = [self.values[i] for i in indices]
+        params = "[ " + ", ".join(v.scalar() for v in actual) + " ]" if actual else "[]"
+        params = self.bind(params, " : List A.Cell")
+        start = self.state
+        callee = self.bind(f"P.extract (P.lookup_id m.app {fid}) refl")
+        self.callers.append((self.env, self.values, self.pointers, self.memory, self.guard_locals))
+        self.env = self.bind(f"P.env {callee}")
+        self.state = self.bind(f"P.frame (D.values {params}) {start}.world")
+        self.values = {i: v.loaded() for i, v in enumerate(actual)}
+        self.pointers, self.memory = {}, {}
+        trace, local, result = self.function(fid, callee)
+        self.env, self.values, self.pointers, self.memory, self.guard_locals = self.callers.pop()
+        out = self.bind(result.scalar())
+        returned = self.bind(
+            f"D.returns {callee} {fid} {params} {start}.world {out} {trace} {local}\n"
+            f"      (refl, refl, refl, refl, D.accepted {callee}.base {params}, "
+            f"A.typed {callee}.base {out}, refl, refl, refl)")
+        self.values[dst] = result.loaded()
+        return self.step(f"D.direct {self.env} {start} {dst} {fid} {operands} {params} {out} "
+                         f"{trace}.post.world refl refl refl refl {returned} refl")
 
     def number(self, expr, proof):
         name = f"v{len(self.answer)}"
@@ -343,7 +432,7 @@ class Builder:
             cap = constant + 1
         self.values[i] = Value(name, cap, constant, minimum=constant or 0)
         args = f"{a.name}.n {b.name}.n {name}.n"
-        step = self.step(f"T.binary e {self.state} {i} {j} {k} {calc}.op M.{b.kind} {args} "
+        step = self.step(f"T.binary {self.env} {self.state} {i} {j} {k} {calc}.op M.{b.kind} {args} "
                   f"refl refl refl (C.small {a.name}) (C.small {name}) refl refl {calc}.correct")
 
         count, pc = next(self.instructions)
@@ -399,7 +488,12 @@ class Builder:
             name = x.name
             if limit < x.cap:
                 name = self.number(name, f"C.tighten {name} {limit} (grind_qf {name}.below) omega")
-            for table in [self.memory, self.values]:
+            # A callee can establish bounds for an argument still live in
+            # the caller (e.g. if fits(x) { x as u8 }).
+            tables = [self.memory, self.values]
+            for _, values, _, memory, _ in self.callers:
+                tables.extend((values, memory))
+            for table in tables:
                 for i, v in table.items():
                     if v.name == x.name:
                         table[i] = replace(v, name=name, cap=limit, minimum=minimum)
@@ -421,9 +515,9 @@ class Builder:
             proof = f"(C.decide {calc} {test} {reason})"
             bit = f"RattleRV32.Word.bit {test}"
         name = self.number(bit, f"C.flag {test}")
-        self.values[i] = Value(name, 2, kind="bool", predicate=test)
+        self.values[i] = Value(name, 2, kind="bool", predicate=test, encoded=f"(Exit.predicate {test})")
         args = f"{a.name}.n {b.name}.n {test}"
-        step = self.step(f"T.compare e {self.state} {i} {j} {k} {calc}.op {args} "
+        step = self.step(f"T.compare {self.env} {self.state} {i} {j} {k} {calc}.op {args} "
                          f"refl refl refl (C.small {a.name}) refl {proof}")
 
         count, pc = next(self.instructions)
@@ -450,12 +544,10 @@ class Builder:
             return self.binary(op, *args)
         if op == "unit_literal":
             self.values[args[0]] = Value("", 1, kind="unit")
-            return self.step(f"T.unit_literal e {self.state} {args[0]} refl")
-        if op == "save_unit":
-            i, j = args
-            return self.step(f"T.save_unit e {self.state} {i} {j} {self.pointers[i]} refl refl (refl, refl)")
+            return self.step(f"T.unit_literal {self.env} {self.state} {args[0]} refl")
+
         i, j = args
-        args = f"e {self.state} {i} {j}"
+        args = f"{self.env} {self.state} {i} {j}"
         if op in {"literal", "signed", "octet"}:
             kind = {"literal": "u32", "signed": "i32", "octet": "u8"}[op]
             name = self.number(str(j), f"C.literal {j} omega")
@@ -464,55 +556,69 @@ class Builder:
         elif op == "save":
             v = self.values[j]
             self.memory[i] = v.loaded()
-            return self.step(f"T.save {args} {self.pointers[i]} {v.name}.n (C.small {v.name}) "
-                      "refl refl (refl, refl)")
+            return self.step(f"T.save {args} {self.pointers[i]} ({v.scalar()}) refl refl (refl, refl)")
         elif op == "fetch":
             v = self.memory[j]
             self.values[i] = v.loaded()
-            return self.step(f"T.fetch {args} {self.pointers[j]} {v.name}.n (C.small {v.name}) "
-                      "refl refl (refl, refl) (A.agree _ _ refl refl refl refl)")
+            agree = {"u32": "(A.agree _ _ refl refl refl refl)", "unit": "(A.agree_empty _ _)"}
+            same = agree.get(v.kind, "(A.agree_one _ _ refl)")
+            return self.step(f"T.fetch {args} {self.pointers[j]} ({v.scalar()}) refl refl (refl, refl) {same}")
+        elif op == "widen":
+            v = self.values[j]
+            self.values[i] = replace(v.loaded(), kind="u32")
+            return self.step(f"T.widen {args} {v.name}.n (C.octet {v.name} omega) refl refl")
         elif op == "predicate":
             v = self.values[j]
             if v.predicate is None:
                 raise Unsupported("expected a comparison before the boolean cast")
-            self.values[i] = replace(v, kind="u8", copies=1)
+            self.values[i] = replace(v, kind="u8", encoded=f"(Exit.narrow {v.byte()})")
             return self.step(f"T.predicate {args} {v.predicate} refl refl")
         elif op == "narrow":
             v = self.values[j]
             if v.cap > 256:
                 raise Unsupported(f"cannot prove u8 cast for all words: upper bound is {v.cap - 1}")
-            self.values[i] = replace(v.loaded(), kind="u8", copies=1)
+            self.values[i] = replace(v, kind="u8", encoded=f"(Exit.narrow {v.byte()})")
             return self.step(f"T.narrow {args} {v.name}.n (C.octet {v.name} omega) refl refl")
         else:
             v = self.values[j]
+            if v.kind == "bool":
+                encoding = f"(Exit.mask_bit {v.byte()} (C.is_bit {v.predicate}))"
+                self.values[i] = replace(v, encoded=encoding)
+                return self.step(f"T.copy {args} (bool {v.predicate}) M.bool refl refl refl")
             if v.kind == "unit":
                 self.values[i] = v
                 return self.step(f"T.copy {args} unit M.unit refl refl refl")
             if v.kind == "u8":
-                self.values[i] = replace(v, copies=v.copies + 1)
+                self.values[i] = replace(v, encoded=f"(Exit.narrow {v.byte()})")
                 term = f"(A.byte {v.name}.n) (M.int M.u8) refl refl"
-                proof = f"A.typed_byte e.base {v.name}.n (C.octet {v.name} omega)"
+                proof = f"A.typed_byte {self.env}.base {v.name}.n (C.octet {v.name} omega)"
             else:
                 self.values[i] = v.loaded()
                 term = f"(word {v.name}.n) (M.int M.u32) refl refl"
-                proof = f"A.typed_word e.base {v.name}.n (C.small {v.name})"
+                proof = f"A.typed_word {self.env}.base {v.name}.n (C.small {v.name})"
             return self.step(f"T.copy {args} {term} ({proof})")
 
-    def finish(self, body):
+    def function(self, fid, frame):
+        body = self.functions[fid]
+        self.guard_locals = {i for f, i in self.guards if f == fid}
         if len(body) != 2 or body[0].op != "begin_block" or body[1].op != "finish":
             raise Unsupported("expected a function ending in a return")
-        trace, depth = self.statement(body[0], "m.f.body")
+        trace, depth = self.statement(body[0], f"{frame}.f.body")
         local, = body[1].args
-        v = self.values[local]
-        if depth is not None or v.kind != "u8" or next(self.instructions, None) is not None:
+        if depth is not None:
+            raise Unsupported("exit beyond the outer function block")
+        return trace, local, self.values[local]
+
+    def finish(self, entry):
+        trace, local, v = self.function(entry, "m")
+        if v.kind != "u8" or next(self.instructions, None) is not None:
             raise Unsupported("expected a word program returning one byte")
         count, peak = self.walk.count, self.walk.peak
         self.steps.extend([
             f"    P.sound m x {v.name}.n hx (C.octet {v.name} omega) {trace} {local}",
             "      (lower source tt) refl (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)",
         ])
-        returned = (f"Exit.predicate {v.copies} {v.predicate}" if v.predicate else
-                    f"Exit.narrow {v.loads} {v.copies} {v.name}.n h")
+        returned = f"(Exit.read {v.byte()}).same"
         self.route.extend([
             f"    let last = R.forward {self.path} {count - self.executed} refl in",
             f"    let h = C.octet {v.name} omega in",
@@ -548,7 +654,7 @@ mod _ (x : ℕ) (hx : x < modulus){requires} where
 
 
 def derivation(outline, words):
-    body = parse(outline)
+    entry, functions = parse(outline)
     parts = ["""found : is_some (P.lookup (lower source tt)) ≡ true
 unfolding parser
 found = refl
@@ -558,7 +664,7 @@ found = refl
         if len(parts) > 64:
             raise Unsupported("too many symbolic word paths")
         try:
-            leaf = Builder(words, decisions, body).finish(body)
+            leaf = Builder(words, decisions, functions).finish(entry)
         except Split as branch:
             condition = branch.args[0]
         except (KeyError, StopIteration):
