@@ -21,6 +21,7 @@ pub mod Main
 pub mod Calls
 pub mod Calc
 pub mod Byte
+pub mod Invert
 pub mod Plan
 pub mod Words
 pub mod Budget

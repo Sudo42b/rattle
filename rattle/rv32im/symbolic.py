@@ -20,6 +20,7 @@ use RattleRV32.Calls as D
 use RattleRV32.Exit as Exit
 from RattleRV32.Inputs use permitted
 from RattleRV32.Machine use Initial, Report, run, supply
+use RattleRV32.Invert as I
 use RattleRV32.Loop as L
 use RattleRV32.Main as P
 use RattleRV32.Route as R
@@ -27,10 +28,14 @@ use RattleRV32.Storage as A
 use RattleRV32.Trace as T
 from RattleRV32.Word use modulus, word
 from RattleRV32.Words use Certified, agrees, generated, lower, refines, split, validate
-from std.Bool use Bool, cond, false, true
+from std.Bool use Bool, cond, false, not, true
 """
 
 WORDS = 2**32
+MAX_PATHS = 32
+MAX_STATEMENTS = 2048
+MAX_ITERATIONS = 100
+MAX_CALLS = 32
 COMPARISONS = {"eq", "ne", "lt", "gt", "le", "ge"}
 REVERSE = dict(eq="eq", ne="ne", lt="gt", gt="lt", le="ge", ge="le")
 COMPLEMENT = dict(eq="ne", ne="eq", lt="ge", ge="lt", le="gt", gt="le")
@@ -54,6 +59,7 @@ class Value:
     kind: str = "u32"
     encoded: str | None = None
     predicate: str | None = None
+    condition: str | None = None  # Same boolean, expressed without proof parameters.
 
     def scalar(self):
         if self.kind == "u32":
@@ -66,14 +72,14 @@ class Value:
             return "A.empty"
         raise Unsupported(f"unsupported scalar type {self.kind}")
 
-    def byte(self):
+    def representation(self):
         if self.encoded:
             return self.encoded
-        return f"(Exit.from_word {self.loads} {self.name}.n (C.octet {self.name} omega))"
+        return f"(Exit.from_word {self.loads} {self.name}.n (C.small {self.name}))"
 
     def loaded(self):
         if self.kind == "u8" or self.encoded:
-            return replace(self, encoded=f"(Exit.read {self.byte()})")
+            return replace(self, encoded=f"(Exit.read {self.representation()})")
         return replace(self, loads=self.loads + 1)
 
     def register(self):
@@ -94,9 +100,11 @@ def hints(outline):
         args = tuple(map(int, args.split()))
         if op in BINARY | COMPARISONS:
             arity = 3
-        elif op in {"direct", "never_storage", "save", "widen", "fetch", "literal", "signed", "octet", "copy", "narrow", "predicate"}:
+        elif op in {"direct", "never_storage", "save", "widen", "fetch", "literal", "signed",
+                    "octet", "copy", "narrow", "predicate", "boolean", "invert"}:
             arity = 2
-        elif op in {"entry", "routine", "argument", "storage", "unit_storage", "byte_storage", "bool_storage", "unit_literal", "finish", "guard", "leave"}:
+        elif op in {"entry", "routine", "argument", "storage", "unit_storage", "byte_storage",
+                    "bool_storage", "unit_literal", "finish", "guard", "leave"}:
             arity = 1
         elif op in {"begin_block", "close", "unsupported", "repeat_loop"}:
             arity = 0
@@ -107,7 +115,7 @@ def hints(outline):
         yield op, args
 
 
-def calculate(op, a, b):
+def calculate(op, a, b, ordered):
     """Choose a range rule, its proof arguments and a readable result term."""
     x, y = a.name, b.name
     if op == "mask":
@@ -140,8 +148,8 @@ def calculate(op, a, b):
         cap = (a.cap - 1) * (b.cap - 1) + 1
         term = f"{x} * {y}"
     else:
-        if a.minimum < b.cap - 1 and a.name != b.name:
-            raise Unsupported("cannot establish u32 subtraction without underflow")
+        if a.minimum < b.cap - 1 and x != y and (y, x) not in ordered:
+            raise Unsupported(f"cannot establish {a.kind} subtraction without underflow")
         return a.cap - b.minimum, f" {b.minimum} grind_qf (grind_qf {b.name}.below)", f"{x} - {y}"
     if cap > WORDS:
         raise Unsupported(f"cannot establish u32 {op} without overflow")
@@ -190,7 +198,7 @@ def guards(functions):
         for stmt in body:
             if stmt.op == "guard":
                 needed.add((fid, stmt.args[0]))
-            if stmt.op in {"fetch", "save", "copy"}:
+            if stmt.op in {"fetch", "save", "copy", "invert"}:
                 i, j = stmt.args
                 links.setdefault((fid, i), set()).add((fid, j))
             if stmt.op == "direct":
@@ -270,9 +278,9 @@ class Split(Exception):
 
 
 class Builder:
-    def __init__(self, words, decisions, functions):
+    def __init__(self, words, decisions, functions, guard_locals):
         self.functions = functions
-        self.guards = guards(functions)
+        self.guards = guard_locals
         self.callers = []
         self.env = "e"
         self.values = {0: Value("v0", WORDS, loads=1)}
@@ -281,6 +289,8 @@ class Builder:
         self.allocations = 0
         self.decisions = decisions
         self.chosen = 0
+        self.ordered = set()
+        self.statements = 0
         self.words = words
         self.walk = Walk(words)
         self.instructions = self.walk.instructions
@@ -324,6 +334,9 @@ class Builder:
         return trail, depth
 
     def statement(self, stmt, source):
+        self.statements += 1
+        if self.statements > MAX_STATEMENTS:
+            raise Unsupported(f"word proof exceeds {MAX_STATEMENTS} MIR statements on one path")
         op, args = stmt.op, stmt.args
         start = self.state
         if op == "direct":
@@ -363,7 +376,7 @@ class Builder:
             return name, depth
         if op == "repeat_loop":
             rounds = []
-            for _ in range(100):
+            for _ in range(MAX_ITERATIONS):
                 before = self.state
                 trail, depth = self.trace(stmt.parts[0], f"(T.inside {source})")
                 if depth:
@@ -373,7 +386,7 @@ class Builder:
                     self.state = last + ".post"
                     return last, depth - 1
                 rounds.append((before, self.bind(trail)))
-            raise Unsupported("word proof cannot establish loop exit within 100 iterations")
+            raise Unsupported(f"word proof cannot establish loop exit within {MAX_ITERATIONS} iterations")
         if op in {"unsupported", "finish"}:
             raise Unsupported(f"unsupported word MIR statement: {op}")
         return self.emit(op, args)
@@ -383,8 +396,8 @@ class Builder:
         args = stmt.parts[0]
         if any(arg.op != "argument" for arg in args):
             raise Unsupported("expected direct arguments in locals")
-        if len(self.callers) >= 32:
-            raise Unsupported("word proof exceeded 32 nested calls")
+        if len(self.callers) >= MAX_CALLS:
+            raise Unsupported(f"word proof exceeded {MAX_CALLS} nested calls")
         indices = [a.args[0] for a in args]
         operands = "[ " + ", ".join(f"M.copy {i}" for i in indices) + " ]" if indices else "[]"
         actual = [self.values[i] for i in indices]
@@ -452,7 +465,7 @@ class Builder:
 
     def binary(self, op, i, j, k):
         a, b = self.values[j], self.values[k]
-        cap, extra, expr = calculate(op, a, b)
+        cap, extra, expr = calculate(op, a, b, self.ordered)
         calc = f"c{len(self.answer)}"
         self.math.extend(["", f"  abbrev {calc} : C.Calculation {a.name} {b.name}",
                           f"  {calc} = C.{op} {a.name} {b.name}{extra}"])
@@ -514,6 +527,8 @@ class Builder:
         for x, y, relation in [(a, b, op), (b, a, REVERSE[op])]:
             if not result:
                 relation = COMPLEMENT[relation]
+            if relation in {"lt", "le", "eq"}:
+                self.ordered.add((x.name, y.name))
             if y.constant is None:
                 continue
             limit, minimum = x.cap, x.minimum
@@ -545,7 +560,7 @@ class Builder:
         self.math.extend(["", f"  abbrev {calc} : C.Comparison {a.name} {b.name}",
                           f"  {calc} = C.compare_{op} {a.name} {b.name}"])
         test, proof = f"{calc}.test", f"{calc}.correct"
-        bit = f"RattleRV32.Word.bit (C.{op} {a.name} {b.name})"
+        condition = f"(C.{op} {a.name} {b.name})"
         if i in self.guard_locals:
             test, reason = self.condition(op, a, b)
             if reason.startswith("(grind_qf"):
@@ -553,9 +568,10 @@ class Builder:
                                   f"  fixed{calc} = {reason}"])
                 reason = f"fixed{calc}"
             proof = f"(C.decide {calc} {test} {reason})"
-            bit = f"RattleRV32.Word.bit {test}"
-        name = self.number(bit, f"C.flag {test}")
-        self.values[i] = Value(name, 2, kind="bool", predicate=test, encoded=f"(Exit.predicate {test})")
+            condition = test
+        name = self.number(f"RattleRV32.Word.bit {condition}", f"C.flag {test}")
+        self.values[i] = Value(name, 2, kind="bool", predicate=test, condition=condition,
+                               encoded=f"(Exit.predicate {test})")
         args = f"{a.name}.n {b.name}.n {test}"
         step = self.operation(i, j, k, calc, a, b, proof)
 
@@ -576,7 +592,33 @@ class Builder:
         self.path = end
         return step
 
+    def invert(self, i, j):
+        v = self.values[j]
+        if v.kind == "bool":
+            pred = {"true": "false", "false": "true"}.get(v.predicate, f"(not {v.predicate})")
+            condition = f"(not {v.condition})"
+            name = self.number(f"RattleRV32.Word.bit {condition}", f"C.flag {pred}")
+            value = Value(name, 2, kind="bool", predicate=pred, condition=condition,
+                          encoded=f"(I.flag {v.predicate} {v.representation()})")
+            proof = "refl"
+        else:
+            byte = v.kind == "u8"
+            limit = 256 if byte else WORDS
+            name = self.number(f"{limit - 1} - {v.name}", f"I.flipped {limit} {v.name}.n omega omega")
+            if byte:
+                encoding = f"(I.narrow {v.representation()} (C.octet {v.name} omega))"
+                proof = f"(I.octet {v.name}.n (C.octet {v.name} omega))"
+            else:
+                encoding = f"(I.invert {v.representation()})"
+                proof = f"(I.wide {v.name}.n (C.small {v.name}))"
+            value = Value(name, limit, kind=v.kind, encoded=encoding)
+        self.values[i] = value
+        return self.step(f"T.invert {self.env} {self.state} {i} {j} ({v.scalar()}) "
+                         f"({value.scalar()}) refl refl {proof}")
+
     def emit(self, op, args):
+        if op == "invert":
+            return self.invert(*args)
         if op in COMPARISONS:
             return self.compare(op, *args)
         if op in BINARY:
@@ -587,6 +629,12 @@ class Builder:
 
         i, j = args
         args = f"{self.env} {self.state} {i} {j}"
+        if op == "boolean":
+            test = "true" if j else "false"
+            name = self.number(str(j), f"C.flag {test}")
+            self.values[i] = Value(name, 2, j, kind="bool", predicate=test, condition=test,
+                                   encoded=f"(Exit.predicate {test})")
+            return self.step(f"T.boolean {args} {test} refl refl")
         if op in {"literal", "signed", "octet"}:
             kind = {"literal": "u32", "signed": "i32", "octet": "u8"}[op]
             name = self.number(str(j), f"C.literal {j} omega")
@@ -610,25 +658,25 @@ class Builder:
             v = self.values[j]
             if v.predicate is None:
                 raise Unsupported("expected a comparison before the boolean cast")
-            self.values[i] = replace(v, kind="u8", encoded=f"(Exit.narrow {v.byte()})")
+            self.values[i] = replace(v, kind="u8", encoded=f"(Exit.narrow {v.representation()} (C.octet {v.name} omega))")
             return self.step(f"T.predicate {args} {v.predicate} refl refl")
         elif op == "narrow":
             v = self.values[j]
             if v.cap > 256:
                 raise Unsupported(f"cannot prove u8 cast for all words: upper bound is {v.cap - 1}")
-            self.values[i] = replace(v, kind="u8", encoded=f"(Exit.narrow {v.byte()})")
+            self.values[i] = replace(v, kind="u8", encoded=f"(Exit.narrow {v.representation()} (C.octet {v.name} omega))")
             return self.step(f"T.narrow {args} {v.name}.n (C.octet {v.name} omega) refl refl")
         else:
             v = self.values[j]
             if v.kind == "bool":
-                encoding = f"(Exit.mask_bit {v.byte()} (C.is_bit {v.predicate}))"
+                encoding = f"(Exit.mask_bit {v.representation()} (C.is_bit {v.predicate}))"
                 self.values[i] = replace(v, encoded=encoding)
                 return self.step(f"T.copy {args} (bool {v.predicate}) M.bool refl refl refl")
             if v.kind == "unit":
                 self.values[i] = v
                 return self.step(f"T.copy {args} unit M.unit refl refl refl")
             if v.kind == "u8":
-                self.values[i] = replace(v, encoded=f"(Exit.narrow {v.byte()})")
+                self.values[i] = replace(v, encoded=f"(Exit.narrow {v.representation()} (C.octet {v.name} omega))")
                 term = f"(A.byte {v.name}.n) (M.int M.u8) refl refl"
                 proof = f"A.typed_byte {self.env}.base {v.name}.n (C.octet {v.name} omega)"
             else:
@@ -658,7 +706,7 @@ class Builder:
             f"    P.sound m x {v.name}.n hx (C.octet {v.name} omega) {trace} {local}",
             "      (lower source tt) refl (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)",
         ])
-        returned = f"(Exit.read {v.byte()}).same"
+        returned = f"(Exit.read {v.representation()}).same"
         self.route.extend([
             f"    let last = R.forward {self.path} {count - self.executed} refl in",
             f"    let h = C.octet {v.name} omega in",
@@ -702,19 +750,24 @@ class Proof:
 
 def derivation(outline, words):
     entry, functions = parse(outline)
+    guard_locals = guards(functions)
     limits = []
     parts = ["""found : is_some (P.lookup (lower source tt)) ≡ true
 unfolding parser
 found = refl
 """]
 
+    paths = 1
+
     def explore(decisions):
-        if len(parts) > 64:
-            raise Unsupported("too many symbolic word paths")
+        nonlocal paths
         try:
-            builder = Builder(words, decisions, functions)
+            builder = Builder(words, decisions, functions, guard_locals)
             leaf = builder.finish(entry)
         except Split as branch:
+            paths += 1
+            if paths > MAX_PATHS:
+                raise Unsupported(f"word proof exceeds {MAX_PATHS} symbolic paths") from None
             condition = branch.args[0]
         except (KeyError, StopIteration):
             raise Unsupported("cannot construct a word proof for this MIR") from None
@@ -756,6 +809,10 @@ found = refl
     _, _, bound = explore([])
     parts.append("""pub valid : agrees source image binary elf profile
 valid = validate source image binary elf profile emitted segment decoded certified
+
+pub correct_answer : (s : Initial) (x : ℕ) → x < modulus
+    → permitted (lower source tt) x (answer x) × Boots elf (supply s x) (answer x)
+correct_answer s x h = ((valid.3 s x h).0, (valid.3 s x h).2)
 
 pub refinement : (s : Initial) (x : ℕ) → x < modulus
     → (n : ℕ) → Boots elf (supply s x) n → permitted (lower source tt) x n

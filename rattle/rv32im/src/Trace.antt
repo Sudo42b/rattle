@@ -9,7 +9,7 @@ from RattleDenotation.Program use Program
 from RattleDenotation.Tables use late_method
 from RattleIntegers.Integer use pos
 from RattleLanguage.MemoryOp use free_stack
-from RattleLanguage.Operators use binary_mode, binary_value
+from RattleLanguage.Operators use binary_mode, binary_value, unary_value
 from RattleLanguage.Options use is_some
 from RattleLanguage.Proofs.Bytes use Agree
 use RattleLanguage.Syntax as M
@@ -253,6 +253,23 @@ mod _ (e : Environment) (s : Frame) where
   literal i n ty found typed value =
       assign i (M.operand (M.constant (M.int ty) n)) (int ty (pos n)) s.world (M.int ty) refl found
         typed (rw value ready)
+
+  abbrev pub boolean : (i n : ℕ) (b : Bool)
+      → get_elem? e.types i ≡ some M.bool
+      → evaluate (context e.base) s.locals (M.operand (M.constant M.bool n)) ≡ gives (bool b)
+      → Step e s
+  boolean i n b found value =
+      assign i (M.operand (M.constant M.bool n)) (bool b) s.world M.bool refl found refl
+        (rw value ready)
+
+  abbrev pub invert : (i j : ℕ) (input result : A.Cell)
+      → get_elem? e.types i ≡ some (A.ty result.kind)
+      → s.locals j ≡ some input.v
+      → unary_value M.not input.v ≡ some result.v
+      → Step e s
+  invert i j input result found source ok =
+      assign i (M.unary M.not (A.ty input.kind) (M.copy j)) result.v s.world (A.ty result.kind) refl
+        found (A.typed e.base result) (rw (source, A.typed e.base input, ok) ready)
 
   abbrev pub operation :
       (i j k : ℕ) (op : M.BinaryOp) (left : A.Cell) (right : M.IntTy) (b : ℕ) (result : A.Cell)

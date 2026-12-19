@@ -17,7 +17,7 @@ abbrev pub extend : (n : ℕ) → n < 256 → Encoded n
 extend n h = record {
   bits = bit_and n 255 % modulus;
   same = rw (bit_and-two-pow-sub-one 8 n, mod-eq_of_lt h) (mod-eq_of_lt omega);
-  fits = h;
+  fits = omega;
 }
 
 abbrev pub low : ℕ → Number
@@ -30,7 +30,7 @@ truncate n = record {
       rw
         (bit_and-two-pow-sub-one 8 (n % modulus), mod-mod_of_dvd 256 n (dvd-mul_right 256 16777216))
         (mod-eq_of_lt (omega (low n).below));
-  fits = mod-lt n omega;
+  fits = omega (low n).below;
 }
 
 mod _ (a b : ℕ) where

@@ -55,15 +55,15 @@ pub returns : {image : List ℕ} {i : Initial} (path : Path image i) (n : ℕ)
 returns {image} path n h written same ok =
     path.covered (cost n) ∙ finish image path.cursor n h written same ok
 
--- A byte may cross any number of local copies, calls and returns.
+-- A scalar may cross any number of local copies, calls and returns.
 -- Track the exact register expression, including each load and ANDI.
 pub record Encoded (n : ℕ) : Type 0 where
   pub bits : ℕ
   pub same : bits ≡ n
-  pub fits : n < 256
+  pub fits : n < modulus
 
-abbrev pub from_word : (loads n : ℕ) → n < 256 → Encoded n
-from_word loads n h = record { bits = wrap loads n; same = clean loads n omega; fits = h }
+abbrev pub from_word : (loads n : ℕ) → n < modulus → Encoded n
+from_word loads n h = record { bits = wrap loads n; same = clean loads n h; fits = h }
 
 abbrev pub predicate : (b : Bool) → Encoded (bit b)
 predicate b = record { bits = bit_and (bit b) 1 % modulus; same = exact b; fits = below b }
@@ -72,34 +72,27 @@ predicate b = record { bits = bit_and (bit b) 1 % modulus; same = exact b; fits 
     exact true = refl
     exact false = refl
 
-    below : (v : Bool) → bit v < 256
+    below : (v : Bool) → bit v < modulus
     below true = omega
     below false = omega
 
 mod _ {n : ℕ} (a : Encoded n) where
   abbrev pub read : Encoded n
-  read = record {
-    bits = a.bits % modulus;
-    same = rw a.same (mod-eq_of_lt (omega a.fits));
-    fits = a.fits;
-  }
+  read = record { bits = a.bits % modulus; same = rw a.same (mod-eq_of_lt a.fits); fits = a.fits }
 
   pub loaded : some read.bits ≡ some n
   loaded = ap some read.same
 
-  abbrev pub narrow : Encoded n
-  narrow = record {
+  abbrev pub narrow : n < 256 → Encoded n
+  narrow h = record {
     bits = bit_and read.bits 255 % modulus;
-    same =
-        rw (read.same, bit_and-two-pow-sub-one 8 n, mod-eq_of_lt a.fits)
-          (mod-eq_of_lt (omega a.fits));
+    same = rw (read.same, bit_and-two-pow-sub-one 8 n, mod-eq_of_lt h) (mod-eq_of_lt a.fits);
     fits = a.fits;
   }
 
-mod _ {n : ℕ} (a : Encoded n) where
   abbrev pub mask_bit : n < 2 → Encoded n
   mask_bit h = record {
-    bits = bit_and (read a).bits 1 % modulus;
-    same = rw ((read a).same, bit_and-two-pow-sub-one 1 n, mod-eq_of_lt h) (mod-eq_of_lt omega);
+    bits = bit_and read.bits 1 % modulus;
+    same = rw (read.same, bit_and-two-pow-sub-one 1 n, mod-eq_of_lt h) (mod-eq_of_lt omega);
     fits = a.fits;
   }

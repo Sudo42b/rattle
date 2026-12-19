@@ -256,6 +256,37 @@ class FirmwareTests(unittest.TestCase):
         self.build("fn main(x:u32) -> u8 { while x != 0 {} 0 }", "--input32", "0",
                    error="cannot establish loop exit")
 
+    def test_word_short_circuit_and_complements(self):
+        source = """fn main(x:u32)->u8 {
+            if x == 0 || !(x <= 255) { return 0; }
+            !((255u32 / x) as u8)
+        }"""
+        self.build(source,
+                   "--input32", "11", "--expect", "232", "--run")
+        for x in [0, 1, 254, 255, 256, 0xffffffff]:
+            expected = 255 - 255 // x if 0 < x <= 255 else 0
+            rv32.emulate(self.out, expected, x, 4)
+        self.build("fn main(x:u32)->u8 { (!(x < 11)) as u8 }", "--input32", "11", "--expect", "1")
+        rv32.emulate(self.out, 0, 10, 4)
+        self.build("fn main(x:u32)->u8 { ((!x) >> 24) as u8 }", "--input32", "0x12345678",
+                   "--expect", "0xed", "--run")
+
+    def test_word_ordered_difference(self):
+        source = """fn main(x:u32) -> u8 {
+            let a = (x & 255) as u8;
+            let b = ((x >> 8) & 255) as u8;
+            if a < b { b - a } else { a - b }
+        }"""
+        self.build(source, "--input32", "0x457e", "--expect", "57", "--run")
+        for x in [0, 0x7e45, 0xff00, 0xffff, 0x800000ff]:
+            rv32.emulate(self.out, abs((x & 255) - ((x >> 8) & 255)), x, 4)
+
+    def test_word_proof_path_limit(self):
+        choices = " ".join(f"if (x & {1 << i}) != 0 {{ n = n + 1; }}" for i in range(6))
+        self.build("fn main(x:u32)->u8 { let mut n = 0u32; " + choices + " n as u8 }",
+                   "--input32", "0", error="exceeds 32 symbolic paths")
+        self.assertFalse(self.out.exists())
+
     def test_word_crc8_step(self):
         source = (rv32.HERE / "examples/crc8_step.rt").read_text()
         self.build(source, "--input32", "0", "--expect", "0", "--run")

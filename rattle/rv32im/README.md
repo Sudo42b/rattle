@@ -104,7 +104,8 @@ The selected word supplies a sample run. AnTT
 then checks the generated [word theorem](src/Words.antt) with a symbolic
 variable `x < 4294967296`. The proof and image are independent of the sample.
 For the high-byte example the certificate's `answer x` is `x / 2^24`.
-The certificate's `profile x` gives the result, instruction count and
+The `correct_answer` theorem connects the public `answer x` to both the
+linked MIR and the booted ELF. The certificate's `profile x` gives the result, instruction count and
 peak stack for that word. Only the exit stub needs a case check over its
 256 possible **outputs**.
 
@@ -123,8 +124,8 @@ The automatic proof covers a smaller fragment than byte input:
 - `u32` and `u8` expressions with named locals and reassignment, returning
   a byte. Casts to `u8` must be exact. [Byte operations](src/Byte.antt)
   have their own overflow checks; a left shift discards high bits.
-- `&`, `|`, `^`, left and right shifts by counts below the operand width, division
-  and remainder by positive values, and addition, subtraction and
+- `&`, `|`, `^`, [`!`](src/Invert.antt), shifts by counts below the operand
+  width, division and remainder by positive values, and addition, subtraction and
   multiplication when the bounds suffice. The [range rules](src/Calc.antt)
   are conservative. For example, `(x >> 23) as u8` fails even at sample
   zero, whereas `((x >> 23) & 255) as u8` works.
@@ -132,10 +133,13 @@ The automatic proof covers a smaller fragment than byte input:
   expressions or followed by a cast to `u8`. For example, `(x >= 0x80000000) as u8` returns 1 for the upper
   half of the word range and 0 otherwise. Integer `match` patterns lowered
   to these comparisons work too, including alternatives and wildcards.
+  Guards can use short-circuit `&&`, `||` and boolean `!`.
 - A branch can establish a lower or upper bound for later uses, e.g.
   `if x == 0 { 0 } else { (255u32 / x) as u8 }`. Proof size grows with
-  the number of paths. Unsupported or excessively complex cases fail the
-  build. There is no fallback to certifying only the sample.
+  the number of paths. The generator allows at most 32 symbolic paths and
+  2,048 executed MIR statements per path. Exceeding a limit or encountering
+  an unsupported operation on a required path rejects the build. There is
+  no fallback to certifying only the sample.
 - Bounded `while` and `loop`, including `break` and early return. Each
   [iteration](src/Loop.antt) must check against the same body, starting
   with the previous iteration's locals and memory. The driver expands

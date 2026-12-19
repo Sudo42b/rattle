@@ -11,7 +11,8 @@ pub data Hint : Type 0 where
   entry routine argument storage byte_storage bool_storage unit_storage unit_literal finish guard
         leave :
       ℕ → Hint
-  direct never_storage save fetch widen literal octet signed copy narrow predicate : ℕ → ℕ → Hint
+  direct never_storage save fetch boolean invert widen literal octet signed copy narrow predicate :
+      ℕ → ℕ → Hint
   mask combine toggle plus minus times divide remainder shl shr eq ne lt gt le ge : ℕ → ℕ → ℕ → Hint
 
 abbrev operation : M.BinaryOp → ℕ → ℕ → ℕ → Hint
@@ -35,6 +36,8 @@ operation _ = λ _ _ _. unsupported
 
 abbrev value : ℕ → M.Rvalue → Hint
 value i (M.operand (M.constant M.unit zero)) = unit_literal i
+value i (M.operand (M.constant M.bool n)) = boolean i n
+value i (M.unary M.not _ (M.copy j)) = invert i j
 value i (M.operand (M.copy j)) = copy i j
 value i (M.operand (M.constant (M.int M.u32) n)) = literal i n
 value i (M.operand (M.constant (M.int M.u8) n)) = octet i n
