@@ -1,0 +1,119 @@
+-- Scalar storage with no first-class pointers: a with_storage slot
+-- holds the scalar itself. Use the layout-aware path for addressed apps.
+use RattleLanguage.Syntax as M
+from RattleEmbedded.Emitter use Ops
+from RattleEmbedded.Frontend use App
+from RattleReference.Encoding.Numbering use never_type
+from RattleReference.Prelude use
+    Action, List, [], done, expect, for_each, get_elem?, if◌then◌else◌, invalid, length, numbered,
+    require, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌∷◌
+
+mod Codegen (ops : Ops) where
+from RattleEmbedded.Scalar ops use compute, read, switch_bits, write
+use RattleEmbedded.Addressed ops as A
+
+abbrev Build : Type 0 → Type 0
+Build = Action ops.Image
+
+abbrev frame_size : List M.Ty → ℕ
+frame_size types = ops.frame (4 + 4 * length types)
+
+abbrev arguments : List M.Operand → Build Unit
+arguments args = do
+  ops.arity (length args)
+  for_each (numbered args) λ (i, arg). read (ops.a0 + i) arg
+
+mod _ (types : List M.Ty) (terms : List M.Term) (stop : ℕ) where
+  -- The reference reserves a temporary of type ! around an early exit.
+  -- Its scope runs, but the exit prevents a value from being stored in it.
+  abbrev storage : M.Ty → Build Unit
+  storage (M.generic i) = do
+    term ← expect "unknown storage type" (get_elem? terms i)
+    elim term [
+      | M.named_term id [] ↦ require (id == never_type) "unsupported storage type"
+      | _ ↦ invalid "unsupported storage type"
+    ]
+  storage ty = ops.scalar ty
+
+  abbrev save : M.Local → Build Unit
+  save dest = do ty ← expect "missing local" (get_elem? types dest); ops.extend ops.t0 ty; write ops.t0 dest
+
+  abbrev mutual
+    statement : List ℕ → M.Statement → Build Unit
+    statement _ (M.assign x (M.load (M.deref (M.copy y) ty))) = do
+      ops.scalar ty
+      read ops.t0 (M.copy y)
+      write ops.t0 x
+    statement _ (M.assign x value) = compute value >> save x
+    statement _ (M.store (M.deref (M.copy x) ty) value) = do ops.scalar ty; read ops.t0 value; write ops.t0 x
+    statement _ (M.call x (M.function id []) args) = do
+      arguments args
+      ops.invoke id
+      write ops.a0 x
+    statement exits (M.with_storage _ ty inner) = storage ty >> body exits inner
+    statement exits (M.cond condition on_true on_false) = do
+      other ← ops.label
+      end ← ops.label
+      read ops.t0 condition
+      ops.if_zero other
+      body exits on_true
+      ops.go end
+      ops.mark other
+      body exits on_false
+      ops.mark end
+    statement exits (M.switch value cases) = switch_bits types value >> arms exits cases
+    statement exits (M.block inner) = do after ← ops.label; body (after ∷ exits) inner; ops.mark after
+    statement exits (M.loop inner) = do
+      before ← ops.label
+      ops.mark before
+      body (before ∷ exits) inner
+      ops.go before
+    statement exits (M.exit depth) = do
+      target ← expect "invalid MIR exit" (get_elem? exits depth)
+      ops.go target
+    statement _ (M.return source) = do
+      read ops.a0 source
+      ops.leave (frame_size types)
+    statement _ M.unreachable = ops.go stop
+    statement _ (M.abort _) = ops.go stop
+    statement _ _ = invalid "unsupported statement or call"
+
+    body : List ℕ → M.Body → Build Unit
+    body _ M.skip = done
+    body exits (M.seq first rest) = statement exits first >> elim first [
+      | M.exit _ ↦ done
+      | M.return _ ↦ done
+      | M.abort _ ↦ done
+      | M.unreachable ↦ done
+      | _ ↦ body exits rest
+    ]
+
+    arms : List ℕ → M.Arms → Build Unit
+    arms exits (M.otherwise fallback) = body exits fallback
+    arms exits (M.arm keys selected rest) = do
+      here ← ops.label
+      end ← ops.label
+      for_each keys λ key. do
+        require (key < 4294967296) "switch key exceeds one word"
+        ops.constant ops.t1 key
+        ops.if_equal here
+      arms exits rest
+      ops.go end
+      ops.mark here
+      body exits selected
+      ops.mark end
+
+abbrev function : ℕ → ℕ × M.Function → Build Unit
+function stop (id, f) = do
+  let types = M.local_types f
+  let size = frame_size types
+  ops.arity (length f.parameters)
+  ops.scalar f.result
+  ops.mark (ops.function_label id)
+  ops.enter size stop
+  for_each (numbered f.parameters) λ (i, ty). ops.scalar ty >> write (ops.a0 + i) i
+  body types f.generics.terms stop [] f.body
+  ops.go stop
+
+abbrev pub functions : App → ℕ → Build Unit
+functions app stop = for_each app.code (if app.addressed then A.function app stop else function stop)

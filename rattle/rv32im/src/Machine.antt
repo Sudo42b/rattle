@@ -1,7 +1,10 @@
 -- An independent decoder and stepper for the emitted RV32IM subset.
 -- Entry is the first instruction in RAM. Only x0 has a fixed reset value.
 -- The certificate is parametric in every other register and stack word.
-from Prim.Native.Nat use bit_and, bit_or, bit_xor, max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+pub from RattleEmbedded.Platform use Initial, Report, halt, next, supply, unknown
+use RattleEmbedded.Platform as Platform
+use RattleEmbedded.Runner as Runner
 from RattleLanguage.Options use only_if, ◌>>=◌
 from RattleRV32.Assembler use base, stack_low, stack_top
 from RattleRV32.Target use mailbox
@@ -96,20 +99,6 @@ branch g a b =
     else if eqb g 7 then some (leb b a)
     else none
 
--- Indices are register numbers and word offsets from stack_low. Unspecified
--- words trap on read. 'unknown' catches reliance on pre-existing data while
--- finding a candidate; the kernel then checks it for *all* initial contents.
-pub record Initial : Type 0 where
-  pub registers : ℕ → Option ℕ
-  pub memory : ℕ → Option ℕ
-  pub input : Option ℕ
-
-abbrev pub unknown : Initial
-unknown = record { registers = λ _. none; memory = λ _. none; input = none }
-
-abbrev pub supply : Initial → ℕ → Initial
-supply s n = record s { input = some n }
-
 pub record State : Type 0 where
   pub pc : ℕ
   pub initial : Initial
@@ -120,9 +109,8 @@ pub record State : Type 0 where
   -- neighbours. Whole-word stores retain the fast path used by scalar code.
   pub partial : Trie ℕ
 
-pub data Step : Type 0 where
-  next : State → Step
-  halt : ℕ → Step
+abbrev pub Step : Type 0
+Step = Platform.Step State
 
 abbrev read : (ℕ → Option ℕ) → Trie ℕ → ℕ → Option ℕ
 read initial slots address = elim (at slots address) [
@@ -286,12 +274,6 @@ step s w =
 abbrev pub start : Initial → State
 start initial = record { pc = base; initial = initial; regs = empty; stack = empty; partial = empty }
 
--- Return (exit status, retired instructions, maximum allocated stack bytes).
--- Include the finisher store, but not instructions in QEMU's reset ROM or
--- the parking loop. Every successor must keep the stack aligned and in RAM.
-abbrev pub Report : Type 0
-Report = ℕ × ℕ × ℕ
-
 -- Fetch is shared by whole-machine execution and the proof for code blocks.
 abbrev pub fetch : List ℕ → ℕ → Option ℕ
 fetch image pc = do
@@ -309,17 +291,18 @@ sp_of s = get_or (register s 2) 0
 abbrev pub valid_sp : State → Bool
 valid_sp s = leb stack_low (sp_of s) && leb (sp_of s) stack_top && eqb (sp_of s % 16) 0
 
-abbrev pub resume :
-    (more : ℕ → ℕ → State → Option Report) (count peak : ℕ) → State → Option Step → Option Report
-resume _ _ _ _ none = none
-resume more count peak s (some (next later)) =
-    cond (valid_sp later) (more (suc count) (max peak (stack_top - sp_of later)) later) none
-resume _ count peak s (some (halt status)) =
-    only_if (eqb (sp_of s) stack_top) (status, suc count, peak)
+abbrev pub board : Platform.Board
+board = record {
+  State = State;
+  start = start;
+  advance = advance;
+  sp_of = sp_of;
+  valid_sp = valid_sp;
+  stack_top = stack_top;
+}
 
 abbrev pub execute : List ℕ → (fuel count peak : ℕ) → State → Option Report
-execute _ zero _ _ _ = none
-execute image (suc fuel) count peak s = resume (execute image fuel) count peak s (advance image s)
+execute = Runner.execute board
 
 abbrev pub run : Initial → List ℕ → ℕ → Option Report
-run initial image limit = execute image limit 0 0 (start initial)
+run = Runner.run board

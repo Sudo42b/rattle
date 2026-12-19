@@ -1,0 +1,46 @@
+-- ELF32 little-endian executable with one RX segment at the load address.
+-- Bytes outside the segment, including section names, are not executable.
+from RattleLanguage.Options use only_if
+from RattleReference.Prelude use
+    List, [], all, get_or, length, same_text, skip, take, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌<◌,
+    ◌==◌, ◌∷◌, ◌≤◌
+from std.Option use Option
+
+abbrev pub word : (a b c d : ℕ) → ℕ
+word a b c d = a + 256 * (b + 256 * (c + 256 * d))
+
+mod _ (machine base entry flags : ℕ) (elf : List ℕ) where
+  abbrev byte : ℕ → ℕ
+  byte i = get_or elf i 0
+
+  abbrev field : ℕ → ℕ
+  field i = word (byte i) (byte (i + 1)) (byte (i + 2)) (byte (i + 3))
+
+  abbrev half : ℕ → ℕ
+  half i = byte i + 256 * byte (i + 1)
+
+  abbrev pub payload : Option (List ℕ)
+  payload =
+      let size = field 68 in
+      only_if
+        (all (◌< 256) elf
+          && same_text (take 7 elf) [ 0x7f, 69, 76, 70, 1, 1, 1 ]
+          && half 16 == 2
+          && half 18 == machine
+          && field 20 == 1
+          && field 24 == entry
+          && field 28 == 52
+          && field 36 == flags
+          && half 40 == 52
+          && half 42 == 32
+          && half 44 == 1
+          && field 52 == 1
+          && field 56 == 96
+          && field 60 == base
+          && field 64 == base
+          && field 72 == size
+          && field 76 == 5
+          && field 80 == 16
+          && 0 < size
+          && 96 + size ≤ length elf)
+        (take size (skip 96 elf))

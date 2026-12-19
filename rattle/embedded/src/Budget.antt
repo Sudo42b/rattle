@@ -1,0 +1,34 @@
+-- Bound every input, not just the sample chosen for emulation.
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from RattleEmbedded.Backend use Backend
+from RattleEmbedded.Platform use Initial, Report
+from native.Bool use all_below, leb, leb-eq-true_iff, of_all_below
+from std.Bool use Bool, and-eq-true_iff, true, ◌&&◌
+from std.List use List
+from std.Option use some
+from std.Path use ◌≡◌
+
+mod Budget (backend : Backend) where
+from RattleEmbedded.Runner backend.board use run
+from RattleEmbedded.Inputs backend use row
+
+mod _ (instructions stack : ℕ) where
+  abbrev pub Within : Report → Type 0
+  Within r = (r.1 ≤ instructions) × (r.2 ≤ stack)
+
+  abbrev pub Ran : Initial → List ℕ → Report → Type 0
+  Ran s image r = (run s image r.1 ≡ some r) × Within r
+
+  abbrev pub fits : Report → Bool
+  fits r = leb r.1 instructions && leb r.2 stack
+
+  abbrev pub all_bytes : List Report → Bool
+  all_bytes table = all_below 256 λ x. fits (row table x)
+
+  pub byte :
+      (table : List Report) → all_bytes table ≡ true → (x : ℕ) → x < 256 → Within (row table x)
+  byte table ok x h =
+      let r = row table x in
+      let test = of_all_below 256 (λ i. fits (row table i)) ok x h in
+      let (time, room) = (and-eq-true_iff (leb r.1 instructions) (leb r.2 stack)).0 test in
+      ((leb-eq-true_iff r.1 instructions).0 time, (leb-eq-true_iff r.2 stack).0 room)

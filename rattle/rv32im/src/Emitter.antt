@@ -1,0 +1,78 @@
+-- RV32IM internal ABI and primitives for the shared MIR lowering.
+from RattleEmbedded.Emitter use Ops
+use RattleLanguage.Syntax as M
+from RattleRV32.Assembler use
+    Build, Image, emit, function_label, go, label, mark, stack_low, words
+from RattleRV32.Encode use addi, alu, imm, li, lw, over, store, sw
+from RattleRV32.Scalar use a0, arithmetic, extend, scalar, sp, t0, t1
+from RattleReference.Prelude use
+    invalid, require, ℕ, if◌then◌else◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌==◌, ◌>>◌
+
+abbrev address : (rd base offset : ℕ) → Build Unit
+address rd base offset = do
+  require (offset < 2048) "RV32 address exceeds immediate range"
+  emit (addi rd base offset)
+
+abbrev load_scalar : (rd base offset : ℕ) → M.Ty → Build Unit
+load_scalar rd base offset M.unit = words (li rd 0)
+load_scalar rd base offset M.bool = emit (imm 0x03 4 rd base offset)
+load_scalar rd base offset (M.int M.u8) = emit (imm 0x03 4 rd base offset)
+load_scalar rd base offset (M.int M.i8) = emit (imm 0x03 0 rd base offset)
+load_scalar rd base offset (M.int M.u16) = emit (imm 0x03 5 rd base offset)
+load_scalar rd base offset (M.int M.i16) = emit (imm 0x03 1 rd base offset)
+load_scalar rd base offset (M.int M.u32) = emit (lw rd base offset)
+load_scalar rd base offset (M.int M.i32) = emit (lw rd base offset)
+load_scalar rd base offset M.raw_pointer = emit (lw rd base offset)
+load_scalar rd base offset M.non_null = emit (lw rd base offset)
+load_scalar _ _ _ _ = invalid "unsupported RV32 scalar layout"
+
+abbrev enter : (size stop : ℕ) → Build Unit
+enter size stop = do
+  require (size < 2048) "RV32 frame exceeds ADDI range"
+  emit (addi sp sp (4096 - size))
+  words (li t0 stack_low)
+  emit (over 7 sp t0)
+  go 0 stop
+  emit (sw 1 sp 0)
+
+abbrev leave : ℕ → Build Unit
+leave size = do
+  emit (lw 1 sp 0)
+  emit (addi sp sp size)
+  emit (imm 0x67 0 0 1 0)
+
+abbrev pub ops : Ops
+ops = record {
+  Image = Image;
+  a0 = a0;
+  sp = sp;
+  t0 = t0;
+  t1 = t1;
+  t2 = 7;
+  label = label;
+  mark = mark;
+  go = go 0;
+  function_label = function_label;
+  invoke = λ id. go 1 (function_label id);
+  arity = λ n. require (n < 9) "RV32 accepts at most eight arguments including any result pointer";
+  frame = λ n. (n + 15) / 16 * 16;
+  enter = enter;
+  leave = leave;
+  clear = λ offset. emit (sw 0 sp offset);
+  constant = λ rd n. words (li rd n);
+  scalar = scalar;
+  extend = extend;
+  arithmetic = arithmetic;
+  negate = emit (alu 32 0 t0 0 t0);
+  invert = emit (imm 0x13 4 t0 t0 4095);
+  if_zero = λ id. emit (over 1 t0 0) >> go 0 id;
+  if_equal = λ id. emit (over 1 t0 t1) >> go 0 id;
+  check_index = λ stop. emit (over 6 t1 t0) >> go 0 stop;
+  index = emit (alu 1 0 t1 t1 t0) >> emit (alu 0 0 7 7 t1);
+  address = address;
+  load = load_scalar;
+  store = λ size src base off.
+      emit (store (if size == 1 then 0 else if size == 2 then 1 else 2) src base off);
+  insert_byte = λ n. emit (imm 0x13 1 t1 t1 n) >> emit (alu 0 6 t0 t0 t1);
+  next_byte = emit (imm 0x13 5 t0 t0 8);
+}

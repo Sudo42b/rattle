@@ -1324,6 +1324,7 @@ mod _ (x : ℕ) (hx : x < modulus){requires} where
 
 @dataclass(frozen=True)
 class Proof:
+    imports = IMPORTS
     source: str
     instructions: int
     stack: int

@@ -91,7 +91,7 @@ No output is published on a budget failure.
 
 ## Addressable values
 
-The [addressed backend](src/Addressed.antt) handles fixed-size arrays,
+The [addressed backend](../embedded/src/Addressed.antt) handles fixed-size arrays,
 tuples, ordinary structs and enums using MIR's RV32 layouts. Aggregate
 arguments are copied by value; an aggregate return writes into a hidden,
 caller-owned result buffer. Shared and mutable references have real stack
@@ -143,7 +143,7 @@ and dereference their borrowed fields in the selected arm.
 
 ## Source contracts
 
-The [contract interpreter](src/Contracts.antt) extracts main's clauses
+The [contract interpreter](../embedded/src/Contracts.antt) extracts main's clauses
 from the recorded source through Rattle's grammar. For example:
 
 ```rattle
@@ -191,7 +191,7 @@ python3 rv32.py examples/gray.rt -o ../build/rv32im/gray --verify --input 0xff -
 
 The selected input affects only the displayed report, `--expect` and the
 QEMU run. A fault or a timeout for **any** of the 256 inputs rejects the
-build. The [input proof](src/Inputs.antt) checks all 256 reports in AnTT,
+build. The [input proof](../embedded/src/Inputs.antt) checks all 256 reports in AnTT,
 then uses `of_all_below` to prove the claim for an arbitrary byte. The proof
 contains the table of results; the firmware computes its answer directly.
 
@@ -310,18 +310,18 @@ are separate results; the workflow needs to run on the pushed branch.
 
 ## What is proved
 
-[Verify.antt](src/Verify.antt), [Inputs.antt](src/Inputs.antt) and
+[Verify.antt](../embedded/src/Verify.antt), [Inputs.antt](../embedded/src/Inputs.antt) and
 [Words.antt](src/Words.antt) define the closed, byte and word claims.
 The initial `antt nf`
 evaluation proposes a result and image. A separate `antt check` checks
 the generated theorem `valid`:
 
-1. Running the reference front end and [code generator](src/Codegen.antt)
+1. Running the reference front end and [code generator](../embedded/src/Codegen.antt)
    on the recorded source produces exactly these words, including unreachable
-   instructions. The [loader model](src/Loader.antt) checks the ELF32 entry
+   instructions. The [loader model](src/Firmware.antt) checks the ELF32 entry
    point and load segment, extracts exactly the recorded binary and decodes
    its little-endian bytes to exactly those words.
-2. For closed and byte programs the [source witness](src/Source.antt) uses Rattle's
+2. For closed and byte programs the [source witness](../embedded/src/Source.antt) uses Rattle's
    [proof-producing runner](../logic/semantics/machine/tests/src/Run.antt)
    and its `by_running` theorem. The linked MIR program
    [may return](../logic/semantics/machine/src/Machine.antt) that `u8`
@@ -352,12 +352,12 @@ instructions](src/Route.antt) from reset through the return to the [finisher](sr
 source trace, operand, bound, instruction address or result invalidates
 the proof.
 
-[Execution.antt](src/Execution.antt) proves that success yields a finite
+[Execution.antt](../embedded/src/Execution.antt) proves that success yields a finite
 sequence of architectural steps and that its result is unique. The generated
 `refinement` theorem therefore quantifies over **every terminating execution
 of this ELF in that model**, without a fuel bound in its premise.
 
-[Refinement.antt](src/Refinement.antt) additionally proves that every
+[Refinement.antt](../embedded/src/Refinement.antt) additionally proves that every
 competing execution prefix has a halting suffix and cannot fault, and that
 no infinite sequence of architectural steps exists. The generated
 `execution`, `safety`, `termination`, `prefix_budget` and `stack_safe`

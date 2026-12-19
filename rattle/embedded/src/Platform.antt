@@ -1,0 +1,34 @@
+-- Board-specific semantics supply the reset state, the decoder and the
+-- stack policy. Initial registers and RAM words are arbitrary; none
+-- denotes an unavailable value, not a zero of the corresponding width.
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool
+from std.List use List
+from std.Option use Option, none, some
+
+pub record Initial : Type 0 where
+  pub registers : ℕ → Option ℕ
+  pub memory : ℕ → Option ℕ
+  pub input : Option ℕ
+
+abbrev pub unknown : Initial
+unknown = record { registers = λ _. none; memory = λ _. none; input = none }
+
+abbrev pub supply : Initial → ℕ → Initial
+supply s n = record s { input = some n }
+
+pub data Step (State : Type 0) : Type 0 where
+  next : State → Step State
+  halt : ℕ → Step State
+
+pub record Board : Type 1 where
+  pub State : Type 0
+  pub start : Initial → State
+  pub advance : List ℕ → State → Option (Step State)
+  pub sp_of : State → ℕ
+  pub valid_sp : State → Bool
+  pub stack_top : ℕ
+
+-- Status, retired instructions (including the exit), peak stack bytes.
+abbrev pub Report : Type 0
+Report = ℕ × ℕ × ℕ

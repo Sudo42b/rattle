@@ -1,0 +1,177 @@
+-- One application module, no library dependencies or implicit allocator.
+from Rattle.limits.specs.TheConstants use
+    DEFAULT_MACRO_DEPTH, DEFAULT_SEARCH_DEPTH, DEFAULT_TYPE_DEPTH
+from Rattle.syntax.specs.Ast use Ast, Modifiers, Sort
+use Rattle.syntax.specs.Grammar
+from RattleDenotation.Program use Program
+use RattleLanguage.Syntax as M
+from RattleLanguage.Syntax use Function
+from RattleLanguage.Target use Target
+from RattleEmbedded.Entry use Entry, byte_input, closed, word_input
+use RattleEmbedded.Contracts as Contracts
+from RattleReference.Encoding.BuiltIn use Definition, of_code
+from RattleReference.Names.Crates use main_of
+from RattleReference.Names.Declarations use Written, parse_items
+from RattleReference.Prelude use
+    Bool, List, Result, Text, [], expect, false, invalid, none, pure, require, some, spells, text,
+    true, try_flat_map, try_map, ℕ, ◌&&◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌∷◌, ◌||◌
+from RattleReference.Program.Crates use compile_crate, main_id
+from RattleReference.Program.Linking use link, no_crates_for
+
+pub record App : Type 0 where
+  pub program : Program
+  pub entry : ℕ
+  pub signature : Entry
+  pub addressed : Bool
+  pub code : List (ℕ × Function)
+
+abbrev code_of : Definition → Result (List (ℕ × Function))
+code_of (of_code id f) = do
+  require (f.generics.parameter_count == 0) "generic functions are unsupported in the embedded compiler"
+  pure [ (id, f) ]
+code_of (Definition.of_type _ _) = pure []
+code_of _ = invalid "the embedded compiler accepts functions and data types, without statics or impls"
+
+-- Traverse the actual grammar, including bodies and patterns. Unknown
+-- constructs, local items, proof macros and unsafe blocks are rejected.
+abbrev plain : {s : Sort} → Bool → Ast s → Bool
+plain addressed Ast.none = true
+plain addressed (Ast.some x) = plain addressed x
+plain addressed Ast.nil = true
+plain addressed (Ast.cons x rest) = plain addressed x && plain addressed rest
+plain addressed (Ast.plain_path segments) = plain addressed segments
+plain addressed (Ast.plain_segment _ Ast.nil) = true
+plain addressed (Ast.named_type path) = plain addressed path
+plain addressed Ast.inferred_type = true
+plain addressed (Ast.tuple_type Ast.nil) = true
+plain addressed Ast.wildcard = true
+plain addressed (Ast.path_pattern path) = plain addressed path
+plain addressed (Ast.binding false _ _) = true
+plain addressed (Ast.at_pattern a b) = plain addressed a && plain addressed b
+plain addressed (Ast.literal_pattern _ _) = true
+plain addressed (Ast.range_pattern a _ b) = plain addressed a && plain addressed b
+plain addressed (Ast.or_pattern pats) = plain addressed pats
+plain addressed (Ast.tuple_pattern Ast.nil) = true
+plain addressed (Ast.literal _) = true
+plain addressed (Ast.named path) = plain addressed path
+plain addressed (Ast.unary _ a) = plain addressed a
+plain addressed (Ast.binary a _ b) = plain addressed a && plain addressed b
+plain addressed (Ast.cast a ty) = plain addressed a && plain addressed ty
+plain addressed (Ast.call f args) = plain addressed f && plain addressed args
+plain addressed (Ast.tuple Ast.nil) = true
+plain addressed (Ast.let_test pat a) = plain addressed pat && plain addressed a
+plain addressed (Ast.return a) = plain addressed a
+plain addressed (Ast.break _ a) = plain addressed a
+plain addressed (Ast.continue _) = true
+plain addressed (Ast.block body) = plain addressed body
+plain addressed (Ast.labeled _ body) = plain addressed body
+plain addressed (Ast.if_else test a b) = plain addressed test && plain addressed a && plain addressed b
+plain addressed (Ast.match a arms) = plain addressed a && plain addressed arms
+plain addressed (Ast.loop _ body) = plain addressed body
+plain addressed (Ast.while _ test body) = plain addressed test && plain addressed body
+plain addressed (Ast.match_arm pat guard body) = plain addressed pat && plain addressed guard && plain addressed body
+plain addressed (Ast.pattern_parameter pat ty) = plain addressed pat && plain addressed ty
+plain addressed (Ast.evaluate a _) = plain addressed a
+plain addressed (Ast.let_statement pat ty a b) = plain addressed pat && plain addressed ty && plain addressed a && plain addressed b
+plain addressed (Ast.reference_type _ _ ty) = addressed && plain addressed ty
+plain addressed (Ast.array_type ty count) = addressed && plain addressed ty && plain addressed count
+plain addressed (Ast.type_argument ty) = addressed && plain addressed ty
+plain addressed (Ast.const_argument expr) = addressed && plain addressed expr
+plain addressed (Ast.literal_argument _) = addressed
+plain addressed (Ast.borrow _ expr) = addressed && plain addressed expr
+plain addressed (Ast.array values) = addressed && plain addressed values
+plain addressed (Ast.repeat value count) = addressed && plain addressed value && plain addressed count
+plain addressed (Ast.tuple values) = addressed && plain addressed values
+plain addressed (Ast.tuple_type types) = addressed && plain addressed types
+plain addressed (Ast.tuple_pattern patterns) = addressed && plain addressed patterns
+plain addressed (Ast.variant_pattern path patterns) = addressed && plain addressed path && plain addressed patterns
+plain addressed (Ast.struct_pattern path fields _) = addressed && plain addressed path && plain addressed fields
+plain addressed (Ast.field_pattern _ pattern) = addressed && plain addressed pattern
+plain addressed (Ast.reference_pattern _ pattern) = addressed && plain addressed pattern
+plain addressed (Ast.field expr _) = addressed && plain addressed expr
+plain addressed (Ast.index expr key) = addressed && plain addressed expr && plain addressed key
+plain addressed (Ast.struct path fields rest) =
+    addressed && plain addressed path && plain addressed fields && plain addressed rest
+plain addressed (Ast.field_value _ value) = addressed && plain addressed value
+plain addressed (Ast.named_fields fields) = addressed && plain addressed fields
+plain addressed (Ast.tuple_fields fields) = addressed && plain addressed fields
+plain addressed Ast.no_fields = addressed
+plain addressed (Ast.real_field Ast.nil _ false _ ty) = addressed && plain addressed ty
+plain addressed (Ast.variant_named Ast.nil _ fields discriminant) =
+    addressed && plain addressed fields && plain addressed discriminant
+plain addressed _ = false
+
+-- The reference does not discharge contracts. The firmware certificate checks
+-- supported main clauses itself; every other clause is rejected here.
+abbrev attributes : Text → Ast (Sort.many Sort.attribute) → Bool
+attributes _ Ast.nil = true
+attributes owner (Ast.cons (Ast.attribute_named false name Ast.none Ast.nil) rest) =
+    spells "main" owner &&
+      (spells "total" name || spells "never_panics" name || spells "partial" name) && attributes owner rest
+attributes _ _ = false
+
+abbrev ordinary : Modifiers → Bool
+ordinary record { is_async = false; is_unsafe = false; is_final = false; is_const = false; word = none } = true
+ordinary _ = false
+
+abbrev standalone : Written → Result Bool
+standalone
+      (Ast.declared attrs _
+          record {
+            is_async = false;
+            is_unsafe = false;
+            is_final = false;
+            is_const = false;
+            word = none;
+          }
+          (Ast.function_item none name Ast.nil params result Ast.nil clauses (some body)),
+        _) =
+    do
+      require (attributes name attrs) "unsupported function attributes: termination attributes are main-only"
+      require (Contracts.accepts name params clauses)
+          "unsupported contracts: expected main requires/ensures over natural numbers"
+      stmts ← expect "a syntax error" (Grammar.body body)
+      require (plain true params && plain true result && plain true stmts)
+          "expected functions without nested items, proofs or unsafe code"
+      pure (plain false params && plain false result && plain false stmts)
+standalone (Ast.declared Ast.nil _ modifiers (Ast.struct_item _ Ast.nil Ast.nil fields), _) = do
+  require (ordinary modifiers) "expected plain struct modifiers"
+  require (plain true fields) "expected plain struct fields"
+  pure false
+standalone (Ast.declared Ast.nil _ modifiers (Ast.enum_item _ Ast.nil Ast.nil variants), _) = do
+  require (ordinary modifiers) "expected plain enum modifiers"
+  require (plain true variants) "expected plain enum variants"
+  pure false
+standalone _ = invalid "expected plain functions or data types without unsupported attributes or generics"
+
+abbrev check_entry : Entry → Function → Result Unit
+check_entry byte_input record { parameters = [ M.int M.u8 ]; result = M.int M.u8; .. } = pure tt
+check_entry word_input record { parameters = [ M.int M.u32 ]; result = M.int M.u8; .. } = pure tt
+check_entry byte_input _ = invalid "expected fn main(input: u8) -> u8"
+check_entry _ _ = invalid "expected fn main(input: u32) -> u8"
+
+abbrev pub lower_for : Target → Entry → Text → Result App
+lower_for target signature source = do
+  simple ← try_map (← parse_items source) standalone
+  let empty =
+      no_crates_for target (record { max_type_depth = DEFAULT_TYPE_DEPTH })
+        (record { search_depth = DEFAULT_SEARCH_DEPTH; max_macro_depth = DEFAULT_MACRO_DEPTH })
+  -- Scalar and array reads through references require the language's Copy
+  -- marker. An empty core made the reference try to move out of &T instead.
+  core ← compile_crate empty (record {
+    name = text "core";
+    dependencies = [];
+    files = [ ([], text "#[lang = \"copy\"] pub trait Copy {}") ];
+  })
+  crates ←
+      compile_crate core (record { name = text "app"; dependencies = []; files = [ ([], source) ] })
+  let program = link (λ _. none) crates
+  entry ← elim signature [
+    | closed ↦ main_id crates
+    | kind ↦ do
+      entry ← main_of crates.items
+      check_entry kind (← expect "main isn't a function" (program.functions entry.id))
+      pure entry.id
+  ]
+  code ← try_flat_map crates.definitions code_of
+  pure (record { program = program; entry = entry; signature = signature; addressed = RattleReference.Prelude.not (RattleReference.Prelude.all (λ b. b) simple); code = code })

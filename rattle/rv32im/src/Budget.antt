@@ -1,14 +1,10 @@
--- An image-wide stack and instruction budget. In particular a quick sample
--- run cannot conceal a deeper call stack on another input.
-from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
 from RattleRV32.Exit use cost, report
-from RattleRV32.Inputs use row
-from RattleRV32.Machine use Initial, Report, run
-from native.Bool use all_below, eqb, leb, leb-eq-true_iff, of_all_below
-from std.Bool use Bool, and-eq-true_iff, cond, false, true, ◌&&◌
-from std.List use List
-from std.Option use some
-from std.Path use ◌≡◌
+from RattleRV32.Loader use backend
+from RattleRV32.Machine use Report
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+pub from RattleEmbedded.Budget backend use Ran, Within, all_bytes, byte, fits
 
 pub exit_bound : (n : ℕ) → cost n ≤ 8
 exit_bound n = either (eqb n 0)
@@ -18,31 +14,11 @@ exit_bound n = either (eqb n 0)
     either false = omega
 
 mod _ (instructions stack : ℕ) where
-  abbrev pub Within : Report → Type 0
-  Within r = (r.1 ≤ instructions) × (r.2 ≤ stack)
-
-  abbrev pub Ran : Initial → List ℕ → Report → Type 0
-  Ran s image r = (run s image r.1 ≡ some r) × Within r
-
   pub path :
-      (steps peak n : ℕ) → steps + 8 ≤ instructions → peak ≤ stack → Within (report steps peak n)
+      (steps peak n : ℕ) → steps + 8 ≤ instructions → peak ≤ stack → Within instructions stack (report steps peak n)
   path steps peak n enough room = (omega (exit_bound n), room)
 
   pub choose :
-      (b : Bool) (left right : Report) → Within left → Within right → Within (cond b left right)
+      (b : Bool) (left right : Report) → Within instructions stack left → Within instructions stack right → Within instructions stack (cond b left right)
   choose true _ _ l _ = l
   choose false _ _ _ r = r
-
-  abbrev pub fits : Report → Bool
-  fits r = leb r.1 instructions && leb r.2 stack
-
-  abbrev pub all_bytes : List Report → Bool
-  all_bytes table = all_below 256 λ x. fits (row table x)
-
-  pub byte :
-      (table : List Report) → all_bytes table ≡ true → (x : ℕ) → x < 256 → Within (row table x)
-  byte table ok x h =
-      let r = row table x in
-      let test = of_all_below 256 (λ i. fits (row table i)) ok x h in
-      let (time, room) = (and-eq-true_iff (leb r.1 instructions) (leb r.2 stack)).0 test in
-      ((leb-eq-true_iff r.1 instructions).0 time, (leb-eq-true_iff r.2 stack).0 room)

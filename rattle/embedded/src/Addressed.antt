@@ -1,0 +1,401 @@
+-- Addressable values use the target's MIR layouts. Each local has private
+-- storage, as does each with_storage. Aggregate arguments are copied by
+-- value; aggregate results use a hidden caller-owned result pointer.
+use RattleLanguage.Syntax as M
+from RattleDenotation.Context use Context, concrete, type_layout
+from RattleDenotation.Denotation use context_of
+from RattleLanguage.Layout use Layout, shape_of
+from RattleLanguage.Layout.Shapes use Shape
+from RattleLanguage.Types use Concrete, array_of, scalar, variants_of
+from RattleLanguage.Value use is_signed
+from RattleEmbedded.Emitter use Ops
+from RattleEmbedded.Frontend use App
+from RattleReference.Prelude use
+    Action, Bool, List, [], count_from, done, expect, false, find, for_each, get_elem?, invalid, length,
+    not, numbered, pure, require, true, ℕ, if◌then◌else◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌,
+    ◌==◌, ◌>>=◌, ◌>>◌, ◌∷◌, ◌||◌
+from std.Option use none, some
+
+mod Addressed (ops : Ops) where
+use RattleEmbedded.Scalar ops as S
+
+abbrev Build : Type 0 → Type 0
+Build = Action ops.Image
+
+abbrev pad : ℕ → ℕ
+pad n = (n + 3) / 4 * 4
+
+abbrev is_scalar : Concrete → Bool
+is_scalar (scalar _) = true
+is_scalar _ = false
+
+abbrev mutual
+  stored : M.Body → List (ℕ × M.Ty)
+  stored M.skip = []
+  stored (M.seq first rest) = storage first ++ stored rest
+
+  storage : M.Statement → List (ℕ × M.Ty)
+  storage (M.with_storage i ty body) = (i, ty) ∷ stored body
+  storage (M.block body) = stored body
+  storage (M.loop body) = stored body
+  storage (M.cond _ left right) = stored left ++ stored right
+  storage (M.switch _ arms) = in_arms arms
+  storage _ = []
+
+  in_arms : M.Arms → List (ℕ × M.Ty)
+  in_arms (M.otherwise body) = stored body
+  in_arms (M.arm _ body rest) = stored body ++ in_arms rest
+
+mod _ (ctx : Context) where
+  abbrev layout : M.Ty → Build Layout
+  layout ty = do
+    it ← expect "value has no concrete layout" (type_layout ctx ty)
+    require (it.size < 2041) "value exceeds frame capacity"
+    require (it.align < 5) "value requires alignment greater than four"
+    pure it
+
+  abbrev kind : M.Ty → Build Concrete
+  kind ty = expect "type is not concrete" (concrete ctx ty)
+
+  abbrev span : M.Ty → Build ℕ
+  span ty = do
+    k ← kind ty
+    it ← layout ty
+    pure (if is_scalar k then 4 else pad it.size)
+
+  abbrev offsets : (start : ℕ) → List M.Ty → Build (List ℕ × ℕ)
+  offsets start [] = pure ([], start)
+  offsets start (ty ∷ rest) = do
+    size ← span ty
+    (more, end) ← offsets (start + size) rest
+    pure (start ∷ more, end)
+
+  abbrev buffers : (start : ℕ) → List (ℕ × M.Ty) → Build (List (ℕ × ℕ) × ℕ)
+  buffers start [] = pure ([], start)
+  buffers start ((i, ty) ∷ rest) = do
+    it ← layout ty
+    (more, end) ← buffers (start + pad it.size) rest
+    pure ((i, start) ∷ more, end)
+
+-- The emitter checks the immediate range or materializes a full address.
+-- Padding has been initialized by the callee even for a short final field.
+abbrev copy_bytes : (src source dest destination size : ℕ) → Build Unit
+copy_bytes src source dest destination size =
+    for_each (count_from 0 size) λ i. do
+      ops.load ops.t0 src (source + i) (M.int M.u8)
+      ops.store 1 ops.t0 dest (destination + i)
+
+abbrev extend : (rd : ℕ) → Concrete → Build Unit
+extend _ (scalar M.raw_pointer) = done
+extend _ (scalar M.non_null) = done
+extend rd (scalar ty) = ops.extend rd ty
+extend _ _ = invalid "expected a scalar value"
+
+mod _ (app : App) (ctx : Context) (types : List M.Ty) (slots : List ℕ)
+    (allocations : List (ℕ × ℕ)) (size stop : ℕ) where
+  abbrev offset : ℕ → Build ℕ
+  offset i = expect "unknown local" (get_elem? slots i)
+
+  abbrev local_type : ℕ → Build M.Ty
+  local_type i = expect "unknown local type" (get_elem? types i)
+
+  abbrev read : (rd : ℕ) → M.Operand → Build Unit
+  read rd (M.copy i) = do
+    k ← kind ctx (← local_type i)
+    require (is_scalar k) "aggregate used as a scalar operand"
+    ops.load rd ops.sp (← offset i) (M.int M.u32)
+  read rd source = S.read rd source
+
+  abbrev source : ℕ → M.Operand → Build Unit
+  source rd (M.copy i) = do
+    k ← kind ctx (← local_type i)
+    if is_scalar k then read rd (M.copy i) else ops.address rd ops.sp (← offset i)
+  source rd other = read rd other
+
+  abbrev save : ℕ → Build Unit
+  save i = do
+    k ← kind ctx (← local_type i)
+    extend ops.t0 k
+    ops.store 4 ops.t0 ops.sp (← offset i)
+
+  abbrev field : Concrete → (variant index : ℕ) → Build (ℕ × Concrete)
+  field ty variant index = do
+    shape ← expect "field has no shape" (shape_of ctx.declarations ty)
+    fields ← expect "unknown variant" (get_elem? shape.variants variant)
+    item ← expect "field index out of bounds" (get_elem? fields index)
+    variants ← expect "type has no variants" (variants_of ctx.declarations ty)
+    members ← expect "unknown variant type" (get_elem? variants variant)
+    own ← expect "unknown field type" (get_elem? members index)
+    pure (item.offset, own)
+
+  abbrev place : M.Place → Build Concrete
+  place (M.deref pointer ty) = read ops.t2 pointer >> kind ctx ty
+  place (M.field_of base variant index) = do
+    ty ← place base
+    (offset, own) ← field ty variant index
+    ops.address ops.t2 ops.t2 offset
+    pure own
+  place (M.element_of base index) = do
+    ty ← place base
+    elim ty [
+      | array_of element count ↦ do
+        read ops.t1 index
+        ops.constant ops.t0 count
+        ops.check_index stop
+        it ← expect "array element has no layout"
+            (RattleLanguage.Layout.layout_of ctx.declarations element)
+        ops.constant ops.t0 it.size
+        ops.index
+        pure element
+      | _ ↦ invalid "indexing requires an array"
+    ]
+  place (M.further base count) = do
+    ty ← place base
+    it ← expect "pointer step has no layout" (RattleLanguage.Layout.layout_of ctx.declarations ty)
+    read ops.t1 count
+    ops.constant ops.t0 it.size
+    ops.index
+    pure ty
+  place (M.unaligned _) = invalid "unaligned places are unsupported"
+
+  abbrev load_value : (dest base start : ℕ) → Concrete → Build Unit
+  load_value dest base start (scalar ty) = do
+    ops.load ops.t0 base start ty
+    ops.store 4 ops.t0 ops.sp (← offset dest)
+  load_value dest base start ty = do
+    it ← expect "loaded value has no layout" (RattleLanguage.Layout.layout_of ctx.declarations ty)
+    copy_bytes base start ops.sp (← offset dest) it.size
+
+  abbrev store_value : (base start : ℕ) → Concrete → M.Operand → Build Unit
+  store_value base start (scalar M.unit) _ = done
+  store_value base start (scalar ty) value = do
+    read ops.t0 value
+    it ← expect "stored scalar has no layout" (RattleLanguage.Layout.layout_of ctx.declarations (scalar ty))
+    require (it.size == 1 || it.size == 2 || it.size == 4) "unsupported store width"
+    ops.store it.size ops.t0 base start
+  store_value base start ty (M.copy i) = do
+    it ← expect "stored value has no layout" (RattleLanguage.Layout.layout_of ctx.declarations ty)
+    copy_bytes ops.sp (← offset i) base start it.size
+  store_value _ _ _ _ = invalid "expected an aggregate in a local"
+
+  abbrev compute : M.Rvalue → Build Unit
+  compute (M.operand value) = read ops.t0 value
+  compute (M.binary op ty left right) = do
+    k ← kind ctx ty
+    elim k [
+      | scalar own ↦ read ops.t0 left >> read ops.t1 right >> ops.arithmetic op own
+      | _ ↦ invalid "aggregate arithmetic is unsupported"
+    ]
+  compute (M.cast from to value) = do
+    require (is_scalar (← kind ctx from)) "aggregate cast is unsupported"
+    require (is_scalar (← kind ctx to)) "aggregate cast is unsupported"
+    read ops.t0 value
+  compute (M.unary op ty value) = do
+    read ops.t0 value
+    elim op [
+      | M.neg ↦ ops.negate
+      | M.not ↦ ops.invert
+      | _ ↦ invalid "unsupported unary operator"
+    ]
+  compute (M.size_of ty) = do it ← layout ctx ty; ops.constant ops.t0 it.size
+  compute (M.align_of ty) = do it ← layout ctx ty; ops.constant ops.t0 it.align
+  compute _ = invalid "unsupported addressed value"
+
+  abbrev read_tag : (base start : ℕ) → Shape → Build Unit
+  read_tag base start shape = do
+    require (shape.tag.size < 5) "enum tag exceeds one word"
+    ops.constant ops.t0 0
+    for_each (count_from 0 shape.tag.size) λ i. do
+      ops.load ops.t1 base (start + shape.tag.start + i) (M.int M.u8)
+      ops.insert_byte (i * 8)
+
+  abbrev variant : Shape → Build Unit
+  variant shape = do
+    end ← ops.label
+    cases ← RattleReference.Prelude.try_map (numbered shape.tags) λ (i, tag). do
+      here ← ops.label
+      elim tag [
+        | some n ↦ do
+          ops.constant ops.t1 n
+          ops.if_equal here
+        | none ↦ done
+      ]
+      pure (i, here)
+    elim shape.untagged [
+      | some n ↦ ops.constant ops.t0 n >> ops.go end
+      | none ↦ ops.go stop
+    ]
+    for_each cases λ (i, here). do ops.mark here; ops.constant ops.t0 i; ops.go end
+    ops.mark end
+
+  abbrev assign : ℕ → M.Rvalue → Build Unit
+  assign dest (M.load at) = do ty ← place at; load_value dest ops.t2 0 ty
+  assign dest (M.address_of at) = place at >> ops.address ops.t0 ops.t2 0 >> save dest
+  assign dest (M.variant_at at) = do
+    own ← place at
+    shape ← expect "enum has no shape" (shape_of ctx.declarations own)
+    read_tag ops.t2 0 shape
+    variant shape
+    save dest
+  assign dest (M.variant_of (M.copy i)) = do
+    own ← kind ctx (← local_type i)
+    shape ← expect "enum has no shape" (shape_of ctx.declarations own)
+    read_tag ops.sp (← offset i) shape
+    variant shape
+    save dest
+  assign dest (M.intrinsic (M.repeat ty) [ value ]) = do
+    own ← kind ctx ty
+    start ← offset dest
+    elim own [
+      | array_of element count ↦ do
+        it ← expect "repeated element has no layout"
+            (RattleLanguage.Layout.layout_of ctx.declarations element)
+        for_each (count_from 0 count) λ i. store_value ops.sp (start + i * it.size) element value
+      | _ ↦ invalid "repetition requires an array"
+    ]
+  assign dest (M.extract (M.copy i) variant index) = do
+    ty ← kind ctx (← local_type i)
+    (start, own) ← field ty variant index
+    load_value dest ops.sp ((← offset i) + start) own
+  assign dest (M.operand (M.copy i)) = do
+    ty ← kind ctx (← local_type i)
+    if is_scalar ty then read ops.t0 (M.copy i) >> save dest
+        else load_value dest ops.sp (← offset i) ty
+  assign dest (M.construct ty variant values) = do
+    own ← kind ctx ty
+    shape ← expect "constructed value has no shape" (shape_of ctx.declarations own)
+    fields ← expect "constructed variant is missing" (get_elem? shape.variants variant)
+    require (length fields == length values) "constructor field count differs"
+    start ← offset dest
+    for_each (numbered values) λ (i, value). do
+      (field_offset, member) ← field own variant i
+      store_value ops.sp (start + field_offset) member value
+    elim (RattleLanguage.Layout.Shapes.tag_of_variant shape variant) [
+      | some n ↦ do
+        require (shape.tag.size < 5) "enum tag exceeds one word"
+        ops.constant ops.t0 n
+        for_each (count_from 0 shape.tag.size) λ i. do
+          ops.store 1 ops.t0 ops.sp (start + shape.tag.start + i)
+          ops.next_byte
+      | none ↦ require (RattleLanguage.Layout.Shapes.is_number variant shape.untagged)
+          "enum has no representation for this variant"
+    ]
+  assign dest value = compute value >> save dest
+
+  abbrev arguments : Bool → List M.Operand → Build Unit
+  arguments hidden args = do
+    let shift : ℕ = if hidden then 1 else 0
+    ops.arity (length args + shift)
+    for_each (numbered args) λ (i, arg). source (ops.a0 + shift + i) arg
+
+  abbrev mutual
+    statement : M.Ty → List ℕ → M.Statement → Build Unit
+    statement _ _ (M.assign dest value) = assign dest value
+    statement _ _ (M.store at value) = do ty ← place at; store_value ops.t2 0 ty value
+    statement result _ (M.call dest (M.function id []) args) = do
+      f ← expect "unknown callee" (app.program.functions id)
+      callee ← expect "callee has no context" (context_of app.program.declarations f [])
+      own ← kind callee f.result
+      let hidden = not (is_scalar own)
+      if hidden then ops.address ops.a0 ops.sp (← offset dest) else done
+      arguments hidden args
+      ops.invoke id
+      if hidden then done else ops.store 4 ops.a0 ops.sp (← offset dest)
+    statement result exits (M.with_storage i ty inner) = do
+      buffer ← expect "missing stack buffer" (find (λ pair. pair.0 == i) allocations)
+      ops.address ops.t0 ops.sp buffer.1
+      ops.store 4 ops.t0 ops.sp (← offset i)
+      body result exits inner
+    statement result exits (M.cond test on_true on_false) = do
+      other ← ops.label
+      end ← ops.label
+      read ops.t0 test
+      ops.if_zero other
+      body result exits on_true
+      ops.go end
+      ops.mark other
+      body result exits on_false
+      ops.mark end
+    statement result exits (M.switch value cases) = do
+      read ops.t0 value
+      ty ← elim value [
+        | M.copy i ↦ local_type i
+        | M.constant ty _ ↦ pure ty
+      ]
+      own ← kind ctx ty
+      elim own [
+        | scalar (M.int number) ↦ ops.extend ops.t0 (M.int (RattleLanguage.Value.unsigned_of number))
+        | scalar _ ↦ done
+        | _ ↦ invalid "switch requires a scalar"
+      ]
+      arms result exits cases
+    statement result exits (M.block inner) = do
+      after ← ops.label
+      body result (after ∷ exits) inner
+      ops.mark after
+    statement result exits (M.loop inner) = do
+      before ← ops.label
+      ops.mark before
+      body result (before ∷ exits) inner
+      ops.go before
+    statement _ exits (M.exit depth) = do
+      target ← expect "invalid MIR exit" (get_elem? exits depth)
+      ops.go target
+    statement result _ (M.return value) = do
+      own ← kind ctx result
+      if is_scalar own then read ops.a0 value
+          else do ops.load ops.t2 ops.sp 4 (M.int M.u32); store_value ops.t2 0 own value
+      ops.leave size
+    statement _ _ M.unreachable = ops.go stop
+    statement _ _ (M.abort _) = ops.go stop
+    statement _ _ _ = invalid "unsupported addressed statement"
+
+    body : M.Ty → List ℕ → M.Body → Build Unit
+    body _ _ M.skip = done
+    body result exits (M.seq first rest) = statement result exits first >> elim first [
+      | M.exit _ ↦ done
+      | M.return _ ↦ done
+      | M.abort _ ↦ done
+      | M.unreachable ↦ done
+      | _ ↦ body result exits rest
+    ]
+
+    arms : M.Ty → List ℕ → M.Arms → Build Unit
+    arms result exits (M.otherwise fallback) = body result exits fallback
+    arms result exits (M.arm keys selected rest) = do
+      here ← ops.label
+      end ← ops.label
+      for_each keys λ key. do
+        require (key < 4294967296) "switch key exceeds one word"
+        ops.constant ops.t1 key
+        ops.if_equal here
+      arms result exits rest
+      ops.go end
+      ops.mark here
+      body result exits selected
+      ops.mark end
+
+abbrev pub function : App → ℕ → (ℕ × M.Function) → Build Unit
+function app stop (id, f) = do
+  ctx ← expect "function has no concrete context" (context_of app.program.declarations f [])
+  let types = M.local_types f
+  (slots, end) ← offsets ctx 8 types
+  (allocations, last) ← buffers ctx end (stored f.body)
+  let size = ops.frame last
+  own ← kind ctx f.result
+  let hidden = not (is_scalar own)
+  let shift : ℕ = if hidden then 1 else 0
+  ops.arity (length f.parameters + shift)
+  ops.mark (ops.function_label id)
+  ops.enter size stop
+  for_each (count_from 1 (size / 4 - 1)) λ i. ops.clear (i * 4)
+  if hidden then ops.store 4 ops.a0 ops.sp 4 else done
+  for_each (numbered f.parameters) λ (i, ty). do
+    own ← kind ctx ty
+    offset ← expect "missing argument slot" (get_elem? slots i)
+    if is_scalar own then ops.store 4 (ops.a0 + shift + i) ops.sp offset
+        else do
+          it ← layout ctx ty
+          copy_bytes (ops.a0 + shift + i) 0 ops.sp offset it.size
+  body app ctx types slots allocations size stop f.result [] f.body
+  ops.go stop

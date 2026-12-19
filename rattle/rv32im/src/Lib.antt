@@ -2,7 +2,7 @@
 
 pub mod Target
 pub mod Frontend
-pub mod Contracts
+pub use RattleEmbedded.Contracts
 pub mod Encode
 pub mod Assembler
 pub mod Scalar
@@ -11,9 +11,9 @@ pub mod Block
 pub mod Route
 pub mod Exit
 pub mod Codegen
-pub mod Addressed
+pub mod Emitter
 pub mod Machine
-pub mod Source
+pub use RattleEmbedded.Source
 pub mod Effects
 pub mod Straight
 pub mod Storage
@@ -33,8 +33,9 @@ pub mod Words
 pub mod Budget
 pub mod Verify
 pub mod Inputs
-pub mod Parsing
+pub use RattleEmbedded.Parsing
 pub mod Execution
 pub mod Refinement
+pub mod Firmware
 pub mod Loader
 pub mod Tests

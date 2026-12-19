@@ -1,0 +1,23 @@
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌-◌
+from RattleEmbedded.Platform use Board, Initial, Report, Step, halt, next
+from RattleLanguage.Options use only_if
+from native.Bool use eqb
+from std.Bool use cond
+from std.List use List
+from std.Option use Option, none, some
+
+mod Runner (b : Board) where
+abbrev pub resume :
+    (more : ℕ → ℕ → b.State → Option Report) (count peak : ℕ) → b.State → Option (Step b.State) → Option Report
+resume _ _ _ _ none = none
+resume more count peak _ (some (next later)) =
+    cond (b.valid_sp later) (more (suc count) (max peak (b.stack_top - b.sp_of later)) later) none
+resume _ count peak s (some (halt status)) =
+    only_if (eqb (b.sp_of s) b.stack_top) (status, suc count, peak)
+
+abbrev pub execute : List ℕ → (fuel count peak : ℕ) → b.State → Option Report
+execute _ zero _ _ _ = none
+execute image (suc fuel) count peak s = resume (execute image fuel) count peak s (b.advance image s)
+
+abbrev pub run : Initial → List ℕ → ℕ → Option Report
+run initial image limit = execute image limit 0 0 (b.start initial)

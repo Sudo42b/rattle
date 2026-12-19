@@ -1,6 +1,7 @@
 {
   "name": "RattleRV32",
   "mounts": {
+    "RattleEmbedded": "../embedded",
     "RattleReference": "../reference",
     "Rattle.syntax.specs": "../reference/mounts/syntax",
     "Rattle.base.specs": "../reference/mounts/base",

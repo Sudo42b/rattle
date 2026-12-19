@@ -1,0 +1,100 @@
+-- Translation validation of one closed program. A certificate covers exact
+-- source bytes, emitted words, little-endian .bin contents and a return value.
+from RattleDenotation.Platform use Event
+use RattleMachine.Machine as MIR
+from RattleEmbedded.Frontend use App
+use RattleEmbedded.Frontend as Frontend
+use RattleEmbedded.Platform as Machine
+use RattleEmbedded.Source as Source
+from RattleEmbedded.Entry use Entry, byte_input, closed, word_input
+from RattleReference.Prelude use
+    List, Outcome, Result, Text, [], accepted, count_from, expect, map, pure, refused, require,
+    some, ℕ, ◌==◌, ◌>>=◌, ◌>>◌, ◌∷◌
+from std.Option use Option, none, none-ne-some
+from std.Path use subst, ◌≡◌
+
+from RattleEmbedded.Backend use Backend
+mod Verify (backend : Backend) where
+from RattleEmbedded.Runner backend.board use run
+from RattleEmbedded.Execution backend.board use halts
+from RattleEmbedded.Loader backend use Boots, boots, same_result
+
+abbrev pub lower : Text → Result App
+lower = Frontend.lower_for backend.target closed
+
+abbrev pub measure : App → List ℕ → ℕ → ℕ → Result Machine.Report
+measure app image limit input = do
+  n ← Source.status (Source.run app input)
+  let initial : Machine.Initial = elim app.signature [
+    | closed ↦ Machine.unknown
+    | _ ↦ Machine.supply Machine.unknown input
+  ]
+  (status, count, peak) ←
+      expect "target trap, invalid state or instruction limit exhausted"
+        (run initial image limit)
+  require (status == n) "target result differs from the MIR return value"
+  pure (n, count, peak)
+
+-- Generate the image exactly once. Each row has its own outcome so that
+-- a failure can be reported at the offending input.
+abbrev pub survey : Entry → Text → ℕ → ℕ → Result (List ℕ × List (Outcome (Machine.Report × Unit)))
+survey signature source limit sample = do
+  app ← Frontend.lower_for backend.target signature source
+  image ← backend.generate app
+  let samples : List ℕ = elim signature [
+    | closed ↦ [ 0 ]
+    | byte_input ↦ count_from 0 256
+    | word_input ↦ [ sample ]
+  ]
+  pure (image, map (λ i. measure app image limit i tt) samples)
+
+abbrev pub generated : Text → Outcome (List ℕ × Unit)
+generated source = (lower source >>= backend.generate) tt
+
+abbrev pub observed : Outcome (App × Unit) → Option (MIR.Outcome × List Event)
+observed (refused _) = none
+observed (accepted (app, _)) = Source.run app 0
+
+-- A failed parse cannot inhabit this type.
+abbrev pub permitted : Outcome (App × Unit) → ℕ → Type 0
+permitted (refused _) _ = ⊥
+permitted (accepted (app, _)) n = MIR.MayEnd app.program (Source.invoke app 0) (Source.result n) []
+
+confirm : (loaded : Outcome (App × Unit)) (n : ℕ)
+    → observed loaded ≡ some (Source.result n, [])
+    → permitted loaded n
+confirm (refused _) _ found = none-ne-some _ found
+confirm (accepted (app, _)) n found = Source.possible app 0 n found
+
+mod _ (source : Text) (image bytes elf : List ℕ) (status count peak : ℕ) where
+  abbrev pub agrees : Type 0
+  agrees =
+      (generated source ≡ accepted (image, tt))
+      × permitted (lower source tt) status
+      × (backend.payload elf ≡ some bytes)
+      × (backend.decode bytes ≡ some image)
+      × ((initial : Machine.Initial) → run initial image count ≡ some (status, count, peak))
+      × ((initial : Machine.Initial) → Boots elf initial status)
+
+  pub validate :
+      generated source ≡ accepted (image, tt)
+      → observed (lower source tt) ≡ some (Source.result status, [])
+      → backend.payload elf ≡ some bytes
+      → backend.decode bytes ≡ some image
+      → ((initial : Machine.Initial) → run initial image count ≡ some (status, count, peak))
+      → agrees
+  validate emitted ran packed decoded executed = (emitted, confirm (lower source tt) status ran,
+      packed, decoded, executed,
+      λ initial.
+        boots {elf = elf} {initial = initial} packed decoded
+          (halts initial image count status peak (executed initial)))
+
+  -- No budget in the premise on the target run. Every possible return
+  -- from this image is allowed by the linked MIR machine.
+  pub refines :
+      agrees
+      → (initial : Machine.Initial) (n : ℕ) → Boots elf initial n
+      → permitted (lower source tt) n
+  refines (_, allowed, _, _, _, actual) initial _ other =
+      subst (permitted (lower source tt))
+        (same_result {elf = elf} {initial = initial} (actual initial) other) allowed

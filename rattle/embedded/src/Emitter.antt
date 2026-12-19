@@ -1,0 +1,41 @@
+-- The two internal ABIs pass arguments in consecutive registers. A local
+-- scalar occupies one word; addressed values use their actual MIR layouts.
+-- The scratch registers t0/t1/t2 hold value, second operand, place address.
+use RattleLanguage.Syntax as M
+from RattleReference.Prelude use Action, ℕ, ◌*◌, ◌+◌
+
+pub record Ops : Type 1 where
+  pub Image : Type 0
+  pub a0 : ℕ
+  pub sp : ℕ
+  pub t0 : ℕ
+  pub t1 : ℕ
+  pub t2 : ℕ
+  pub label : Action Image ℕ
+  pub mark : ℕ → Action Image Unit
+  pub go : ℕ → Action Image Unit
+  pub function_label : ℕ → ℕ
+  pub invoke : ℕ → Action Image Unit
+  pub arity : ℕ → Action Image Unit
+  pub frame : ℕ → ℕ
+  pub enter : (size stop : ℕ) → Action Image Unit
+  pub leave : ℕ → Action Image Unit
+  pub clear : (offset : ℕ) → Action Image Unit
+  pub constant : (rd n : ℕ) → Action Image Unit
+  pub scalar : M.Ty → Action Image Unit
+  pub extend : ℕ → M.Ty → Action Image Unit
+  pub arithmetic : M.BinaryOp → M.Ty → Action Image Unit
+  pub negate : Action Image Unit
+  pub invert : Action Image Unit
+  pub if_zero : ℕ → Action Image Unit
+  pub if_equal : ℕ → Action Image Unit
+  pub check_index : ℕ → Action Image Unit
+  pub index : Action Image Unit
+  pub address : (rd base offset : ℕ) → Action Image Unit
+  pub load : (rd base offset : ℕ) → M.Ty → Action Image Unit
+  pub store : (size src base offset : ℕ) → Action Image Unit
+  pub insert_byte : (shift : ℕ) → Action Image Unit
+  pub next_byte : Action Image Unit
+
+abbrev pub slot : M.Local → ℕ
+slot x = 4 + 4 * x

@@ -2,13 +2,13 @@ name: RV32IM
 
 on:
   push:
-    branches: [rv32]
+    branches: [rv32, cortex-m0]
     paths:
       - .github/workflows/rv32im.yml
       - antt/**
       - rattle/**
   pull_request:
-    branches: [rv32]
+    branches: [rv32, cortex-m0]
     paths:
       - .github/workflows/rv32im.yml
       - antt/**

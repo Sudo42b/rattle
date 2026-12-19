@@ -1,5 +1,6 @@
 -- RV32IM, little-endian ILP32. No supervisor, MMU, threads or interrupts.
 from Prim.Native.Nat use ℕ
+pub from RattleEmbedded.Entry use Entry, byte_input, closed, word_input
 from RattleLanguage.Target use Target, bits32, little_endian
 from std.Bool use false
 from std.Path use refl
@@ -7,9 +8,6 @@ from std.Path use refl
 -- The bytes at this address come from the board, never from the ELF.
 abbrev pub mailbox : ℕ
 mailbox = 0x80020000
-
-pub data Entry : Type 0 where
-  closed byte_input word_input : Entry
 
 abbrev pub rv32im : Target
 rv32im = record {
