@@ -256,6 +256,30 @@ class FirmwareTests(unittest.TestCase):
         self.build("fn main(x:u32) -> u8 { while x != 0 {} 0 }", "--input32", "0",
                    error="cannot establish loop exit")
 
+    def test_firmware_budgets_cover_unselected_inputs(self):
+        source = (rv32.HERE / "examples/recursive_length.rt").read_text()
+        # Zero needs just 208 bytes and 71 instructions, but another word
+        # reaches the fifth frame. Check both sides of each boundary.
+        self.build(source, "--input32", "0", "--max-stack", "719", error="stack bound 720")
+        self.build(source, "--input32", "0", "--max-instructions", "320", error="instruction bound 321")
+        gray = (rv32.HERE / "examples/gray.rt").read_text()
+        self.build(gray, "--input", "0", "--max-instructions", "49", error="instruction bound 50")
+        self.assertFalse(self.out.exists())
+        message = self.build(source, "--input32", "0", "--max-stack", "720", "--max-instructions", "321")
+        self.assertIn("bounds: 720 stack bytes / 321 instructions", message)
+        self.assertIn("208 bytes of stack, 71 instructions", message)
+
+        # Lower just the bound in the theorem, leaving the program,
+        # proof of behavior and selected sample untouched.
+        proof = self.out / "proof"
+        module = proof / rv32.MODULE
+        original = module.read_text()
+        changed = original.replace("stack = 720", "stack = 719")
+        self.assertNotEqual(changed, original)
+        module.write_text(changed)
+        with self.assertRaisesRegex(rv32.Error, "in `resources`"):
+            rv32.antt(proof, "check", rv32.MODULE)
+
     def test_word_recursive_stack_and_return(self):
         source = (rv32.HERE / "examples/recursive_length.rt").read_text()
         self.build(source, "--input32", "0", "--expect", "0", "--run")

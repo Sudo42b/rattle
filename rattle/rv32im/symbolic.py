@@ -614,6 +614,7 @@ class Builder:
         if v.kind != "u8" or next(self.instructions, None) is not None:
             raise Unsupported("expected a word program returning one byte")
         count, peak = self.walk.count, self.walk.peak
+        self.zero = v.constant == 0
         self.steps.extend([
             f"    P.sound m x {v.name}.n hx (C.octet {v.name} omega) {trace} {local}",
             "      (lower source tt) refl (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)",
@@ -653,8 +654,16 @@ mod _ (x : ℕ) (hx : x < modulus){requires} where
 """
 
 
+@dataclass(frozen=True)
+class Proof:
+    source: str
+    instructions: int
+    stack: int
+
+
 def derivation(outline, words):
     entry, functions = parse(outline)
+    limits = []
     parts = ["""found : is_some (P.lookup (lower source tt)) ≡ true
 unfolding parser
 found = refl
@@ -664,23 +673,29 @@ found = refl
         if len(parts) > 64:
             raise Unsupported("too many symbolic word paths")
         try:
-            leaf = Builder(words, decisions, functions).finish(entry)
+            builder = Builder(words, decisions, functions)
+            leaf = builder.finish(entry)
         except Split as branch:
             condition = branch.args[0]
         except (KeyError, StopIteration):
             raise Unsupported("cannot construct a word proof for this MIR") from None
         else:
+            count, peak = builder.walk.count, builder.walk.peak
+            limits.append((count + (6 if builder.zero else 8), peak))
+            scope = f"Path{len(parts)}" if decisions else ""
+            answer = scope + ".answer" if scope else "answer"
+            bound = ("(omega, omega)" if builder.zero else
+                     f"(B.path instructions stack {count} {peak} ({answer} x) omega omega)")
             if not decisions:
                 parts.append(leaf)
-                return "profile", "certified"
-            scope = f"Path{len(parts)}"
+                return "profile", "certified", bound
             parts.append(f"pub mod {scope} where\n" + indent(leaf, "  "))
-            return f"{scope}.profile", f"{scope}.certified"
+            return f"{scope}.profile", f"{scope}.certified", bound
 
         guard = f"g{len(parts)}"
         parts.append(f"abbrev pub {guard} : ℕ → Bool\n{guard} x =\n{condition}\n")
-        left, left_proof = explore(decisions + [(guard, True)])
-        right, right_proof = explore(decisions + [(guard, False)])
+        left, left_proof, left_bound = explore(decisions + [(guard, True)])
+        right, right_proof, right_bound = explore(decisions + [(guard, False)])
         suffix = guard if decisions else ""
         profile, proof = "profile" + suffix, "certified" + suffix
         requires = "".join(f"{g} x ≡ {str(b).lower()} → " for g, b in decisions)
@@ -695,9 +710,11 @@ found = refl
 """)
         if not decisions:
             parts.append("abbrev pub answer : ℕ → ℕ\nanswer x = (profile x).0\n")
-        return profile, proof
+        bound = (f"(B.choose instructions stack ({guard} x) ({left} x) ({right} x)\n"
+                 f"      {left_bound} {right_bound})")
+        return profile, proof, bound
 
-    explore([])
+    _, _, bound = explore([])
     parts.append("""pub valid : agrees source image binary elf profile
 valid = validate source image binary elf profile emitted segment decoded certified
 
@@ -705,4 +722,9 @@ pub refinement : (s : Initial) (x : ℕ) → x < modulus
     → (n : ℕ) → Boots elf (supply s x) n → permitted (lower source tt) x n
 refinement = refines source image binary elf profile valid
 """)
-    return "\n".join(parts)
+    parts.append(f"""pub resources : (s : Initial) (x : ℕ) → x < modulus
+    → B.Ran instructions stack (supply s x) image (profile x)
+resources s x h = ((valid.3 s x h).1,
+    {bound})
+""")
+    return Proof("\n".join(parts), max(c for c, _ in limits), max(p for _, p in limits))

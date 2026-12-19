@@ -144,23 +144,37 @@ def word_derivation(work, source, words):
     return symbolic.derivation(outline, words)
 
 
+def bounds(reports, word_proof):
+    if word_proof is not None:
+        return word_proof.instructions, word_proof.stack
+    return max(t for _, t, _ in reports), max(p for _, _, p in reports)
+
+
 def certificate(source, words, raw, elf, status, count, peak, reports=None, word_proof=None):
+    instructions, stack = bounds(reports or [(status, count, peak)], word_proof)
     imports = """from RattleRV32.Frontend use lower
 from RattleRV32.Verify use agrees, generated, observed, permitted, refines, validate
 from RattleRV32.Source use result
 from RattleRV32.Machine use Initial, run
 """ if reports is None else """from Prim.Native.Nat use ◌<◌
-from RattleRV32.Inputs use agrees, checked, generated, lower, permitted, refines, validate
+from RattleRV32.Inputs use agrees, checked, generated, lower, permitted, refines, row, validate
 from RattleRV32.Machine use Initial, Report, supply
 from RattleReference.Prelude use length, true
 """
     if word_proof is not None:
         imports = symbolic.IMPORTS
     common = (
+        "use RattleRV32.Budget as B\n"
         "from RattleRV32.Parsing use parser\n"
         "from RattleRV32.Loader use Boots, decode, payload\n" + imports +
         "from RattleReference.Prelude use accepted, some\n"
         "from std.Path use refl, ◌≡◌\n" + inputs(source) + f"""
+abbrev pub instructions : ℕ
+instructions = {instructions}
+
+abbrev pub stack : ℕ
+stack = {stack}
+
 abbrev pub image : List ℕ
 image = {numbers(words)}
 
@@ -183,7 +197,7 @@ decoded = refl
 """
     )
     if word_proof is not None:
-        return common + word_proof
+        return common + word_proof.source
 
     if reports is not None:
         rows = numbers(reports)
@@ -203,6 +217,10 @@ valid = validate source image binary elf table emitted segment decoded complete 
 pub refinement : (s : Initial) (i : ℕ) → i < 256
     → (n : ℕ) → Boots elf (supply s i) n → permitted (lower source tt) i n
 refinement = refines source image binary elf table valid
+
+pub resources : (s : Initial) (i : ℕ) → i < 256
+    → B.Ran instructions stack (supply s i) image (row table i)
+resources s i h = ((valid.4 s i h).1, B.byte instructions stack table refl i h)
 """
 
     return common + f"""ran : observed (lower source tt) ≡ some (result {status}, [])
@@ -217,6 +235,9 @@ valid = validate source image binary elf {status} {count} {peak} emitted ran seg
 
 pub refinement : (initial : Initial) (n : ℕ) → Boots elf initial n → permitted (lower source tt) n
 refinement = refines source image binary elf {status} {count} {peak} valid
+
+pub resources : (s : Initial) → B.Ran instructions stack s image ({status}, {count}, {peak})
+resources s = (executed s, (omega, omega))
 """
 
 
@@ -290,10 +311,16 @@ def execute(args):
         raw = struct.pack(f"<{len(words)}I", *words)
         elf = elf32(raw)
         word_proof = word_derivation(work, source, words) if word_input else None
+        instructions, stack = bounds(reports, word_proof)
         proof = certificate(source, words, raw, elf, status, count, peak,
                             reports if byte_input else None, word_proof)
         (work / MODULE).write_text(proof, encoding="utf-8")
         antt(work, "check", MODULE, cold=args.no_cache)
+        if args.max_stack is not None and stack > args.max_stack:
+            raise Error(f"certified stack bound {stack} exceeds --max-stack {args.max_stack}")
+        budget = min(FUEL, args.max_instructions) if args.max_instructions is not None else FUEL
+        if instructions > budget:
+            raise Error(f"certified instruction bound {instructions} exceeds limit {budget}")
         (work / "firmware.elf").write_bytes(elf)
         subprocess.run([
             "riscv64-unknown-elf-objcopy", "-O", "binary", work / "firmware.elf", work / "extracted.bin",
@@ -316,9 +343,18 @@ def execute(args):
         mode = f"all 256 inputs certified, input {args.input}, " if byte_input else ""
         if word_input:
             mode = f"all 2^32 inputs certified, input {args.input32:#010x}, "
+        if word_input or byte_input:
+            mode += f"bounds: {stack} stack bytes / {instructions} instructions; selected run: "
         print(f"{args.source}: RV32IM, {mode}{len(raw)} bytes, {peak} bytes of stack, "
               f"{count} instructions, MIR = model"
               f"{' = QEMU' if args.run else ''} = {status}; checked {output}")
+
+
+def budget_limit(value):
+    n = int(value, 0)
+    if n < 0:
+        raise argparse.ArgumentTypeError("budget must be nonnegative")
+    return n
 
 
 def expected_status(value):
@@ -344,6 +380,10 @@ def main():
                        help="certify every u8 input and select this byte for --expect and --run")
     entry.add_argument("--input32", type=input_word, metavar="U32",
                        help="prove a word program for every u32; select this word to run")
+    parser.add_argument("--max-stack", type=budget_limit, metavar="BYTES",
+                        help="require a certified stack bound for all inputs at or below this size")
+    parser.add_argument("--max-instructions", type=budget_limit, metavar="COUNT",
+                        help="limit the certified instruction bound for all inputs, including exit")
     parser.add_argument("--expect", type=expected_status, metavar="U8",
                         help="required return value of main (decimal or 0x-prefixed)")
     parser.add_argument("--run", action="store_true", help="also execute the ELF in QEMU")

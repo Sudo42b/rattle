@@ -53,6 +53,24 @@ with the original source bytes, words, raw bytes, ELF file bytes and checked cla
 QEMU and compares its exit status before writing the files. The driver
 returns zero on agreement, even for a nonzero guest result.
 
+## Constraining stack use and execution time
+
+`--max-stack` (bytes) and `--max-instructions` (retired instructions through
+the exit store) apply to **every input**, including when using `--verify`.
+For example:
+
+```sh
+python3 rv32.py examples/recursive_length.rt -o ../build/rv32im/recursive_length --input32 0 --max-stack 720 --max-instructions 321 --run
+```
+
+Zero uses only 208 bytes and 71 instructions. A limit of 719 bytes would
+still reject the build, because a four-byte input needs 720. The generated
+`resources` theorem pairs the actual run with [both bounds](src/Budget.antt).
+For symbolic inputs the bounds can be conservative: the checker considers
+all proved paths and budgets up to eight exit instructions for an unknown
+byte. They are upper bounds, not a promise that some input attains them.
+No output is published on a budget failure.
+
 ## Supplying a byte at boot
 
 With `--input`, the entry point is `fn main(input: u8) -> u8`. The boot

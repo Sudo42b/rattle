@@ -22,6 +22,7 @@ pub mod Calls
 pub mod Calc
 pub mod Plan
 pub mod Words
+pub mod Budget
 pub mod Verify
 pub mod Inputs
 pub mod Parsing
