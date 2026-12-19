@@ -1,4 +1,7 @@
 // Convert the byte supplied by the boot loader to reflected Gray code.
-fn main(input: u8) -> u8 {
+#[total]
+fn main(input: u8) -> u8
+    ensures { result ≡ bit_xor input (input / 2) }
+{
     input ^ (input >> 1)
 }

@@ -9,7 +9,7 @@ from RattleReference.Prelude use if◌then◌else◌
 from RattleReference.Tries use Trie, at, change, empty
 from native.Bool use eqb, leb, ltb
 from native.List use get_elem?
-from std.Bool use Bool, beq, cond, not, ◌&&◌
+from std.Bool use Bool, beq, cond, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, get_or, map, none, some
 
@@ -66,6 +66,11 @@ operation f g a b =
       else none
     else if not (eqb f 1) then none
     else if eqb g 0 then some (reduce (a * b))
+    else if eqb g 1 then some
+      (reduce (a * b / modulus + 2 * modulus
+        - cond (negative a) b 0 - cond (negative b) a 0))
+    else if eqb g 2 then some (reduce (a * b / modulus + modulus - cond (negative a) b 0))
+    else if eqb g 3 then some (a * b / modulus)
     else if eqb g 4 then some (signed_div a b)
     else if eqb g 5 then some (cond (eqb b 0) (modulus - 1) (a / b))
     else if eqb g 6 then some (signed_rem a b)
@@ -110,6 +115,10 @@ pub record State : Type 0 where
   pub initial : Initial
   pub regs : Trie ℕ
   pub stack : Trie ℕ
+  -- Partial writes invalidate the corresponding whole-word entry. Keep
+  -- individual bytes separately so writing one byte never initializes its
+  -- neighbours. Whole-word stores retain the fast path used by scalar code.
+  pub partial : Trie ℕ
 
 pub data Step : Type 0 where
   next : State → Step
@@ -128,11 +137,66 @@ register s (suc i) = read s.initial.registers s.regs (suc i)
 abbrev pub write : Trie ℕ → ℕ → ℕ → Trie ℕ
 write slots address value = change (λ _. [ value ]) slots address
 
-abbrev stack_word : State → ℕ → Bool
-stack_word s a = elim (register s 2) [
-  | some sp ↦ leb stack_low sp && leb sp a && ltb a stack_top && eqb (a % 4) 0
+abbrev stack_access : State → (address size align : ℕ) → Bool
+stack_access s a size align = elim (register s 2) [
+  | some sp ↦ leb stack_low sp && leb sp a && leb (a + size) stack_top && eqb (a % align) 0
   | none ↦ std.Bool.false
 ]
+
+abbrev stack_word : State → ℕ → Bool
+stack_word s a = stack_access s a 4 4
+
+abbrev digit : (word offset : ℕ) → ℕ
+digit n k = n / 256 ^ k % 256
+
+abbrev byte_at : State → ℕ → Option ℕ
+byte_at s offset = elim (at s.stack (offset / 4)) [
+  | n ∷ _ ↦ some (digit n (offset % 4))
+  | [] ↦ elim (at s.partial offset) [
+    | n ∷ _ ↦ some n
+    | [] ↦ map (λ n. digit (reduce n) (offset % 4)) (s.initial.memory (offset / 4))
+  ]
+]
+
+abbrev read_bytes : State → (offset size : ℕ) → Option ℕ
+read_bytes _ _ zero = some 0
+read_bytes s offset (suc size) = do
+  low ← byte_at s offset
+  high ← read_bytes s (suc offset) size
+  some (low + 256 * high)
+
+abbrev has_partial : State → ℕ → Bool
+has_partial s offset =
+    not (eqb (native.List.length (at s.partial offset)) 0)
+    || not (eqb (native.List.length (at s.partial (offset + 1))) 0)
+    || not (eqb (native.List.length (at s.partial (offset + 2))) 0)
+    || not (eqb (native.List.length (at s.partial (offset + 3))) 0)
+
+abbrev load_word : State → ℕ → Option ℕ
+load_word s offset = elim (at s.stack (offset / 4)) [
+  | n ∷ _ ↦ some n
+  | [] ↦ cond (has_partial s offset) (read_bytes s offset 4)
+      (map reduce (s.initial.memory (offset / 4)))
+]
+
+abbrev preserve_word : State → ℕ → Trie ℕ
+preserve_word s offset = elim (at s.stack (offset / 4)) [
+  | [] ↦ s.partial
+  | n ∷ _ ↦
+      let first = offset / 4 * 4 in
+      write (write (write (write s.partial first (digit n 0))
+        (first + 1) (digit n 1)) (first + 2) (digit n 2)) (first + 3) (digit n 3)
+]
+
+abbrev put_byte : State → (offset value : ℕ) → State
+put_byte s offset n = record s {
+  stack = change (λ _. []) s.stack (offset / 4);
+  partial = write (preserve_word s offset) offset (n % 256);
+}
+
+abbrev put_bytes : State → (offset size value : ℕ) → State
+put_bytes s _ zero _ = s
+put_bytes s offset (suc size) n = put_bytes (put_byte s offset n) (suc offset) size (n / 256)
 
 abbrev store : State → ℕ → ℕ → Option Step
 store state addr value =
@@ -165,23 +229,47 @@ step s w =
     let n = w / 1048576 in
     let put = λ (v : ℕ). some (dest s after rd v) in
     if eqb opcode 0x37 then put (w / 4096 * 4096)
+    else if eqb opcode 0x17 then put (pc + w / 4096 * 4096)
+    -- One hart and a sequential memory model. A normal FENCE orders the
+    -- accesses already represented in this execution; it changes only PC.
+    else if eqb opcode 0x0f && eqb g 0 && eqb rd 0 && eqb (field w 15 5) 0 && eqb (w / 268435456) 0
+    then some (dest s after 0 0)
     else if eqb opcode 0x33 then (do operation f g (← a) (← b) >>= put)
     else if eqb opcode 0x13 then (do immediate f g (← a) n >>= put)
     else if eqb opcode 0x03 && eqb g 4
     then (do
       let addr = reduce ((← a) + sext 12 n)
-      if eqb addr mailbox then (do put ((← s.initial.input) % 256)) else none)
+      if eqb addr mailbox then (do put ((← s.initial.input) % 256))
+          else if stack_access s addr 1 1 then (do put (← byte_at s (addr - stack_low))) else none)
     else if eqb opcode 0x03 && eqb g 2
     then (do
       let addr = reduce ((← a) + sext 12 n)
       if eqb addr mailbox then (do put (← s.initial.input))
           else if stack_word s addr
-          then read s.initial.memory s.stack ((addr - stack_low) / 4) >>= put
+          then load_word s (addr - stack_low) >>= put
+          else none)
+    else if eqb opcode 0x03 && (eqb g 0 || eqb g 1 || eqb g 5)
+    then (do
+      let addr = reduce ((← a) + sext 12 n)
+      let size = cond (eqb g 0) 1 2
+      if stack_access s addr size size
+          then (do
+            value ← read_bytes s (addr - stack_low) size
+            put (cond (eqb g 5) value (sext (size * 8) value)))
           else none)
     else if eqb opcode 0x23 && eqb g 2
     then (do
       let addr = reduce ((← a) + sext 12 (f * 32 + rd))
       store (record s { pc = after }) addr (← b))
+    else if eqb opcode 0x23 && (eqb g 0 || eqb g 1)
+    then (do
+      let addr = reduce ((← a) + sext 12 (f * 32 + rd))
+      let size = cond (eqb g 0) 1 2
+      if stack_access s addr size size
+          then (do
+            value ← b
+            some (next (put_bytes (record s { pc = after }) (addr - stack_low) size value)))
+          else none)
     else if eqb opcode 0x63
     then (do
       let offset = field w 31 1 * 4096 + field w 7 1 * 2048 + field w 25 6 * 32 + field w 8 4 * 2
@@ -196,7 +284,7 @@ step s w =
     else none
 
 abbrev pub start : Initial → State
-start initial = record { pc = base; initial = initial; regs = empty; stack = empty }
+start initial = record { pc = base; initial = initial; regs = empty; stack = empty; partial = empty }
 
 -- Return (exit status, retired instructions, maximum allocated stack bytes).
 -- Include the finisher store, but not instructions in QEMU's reset ROM or

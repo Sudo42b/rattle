@@ -1,0 +1,18 @@
+fn sum(values: &[u8; 4]) -> u8 {
+    let mut total = 0u8;
+    let mut i = 0usize;
+    while i < 4 {
+        total += values[i];
+        i += 1;
+    }
+    total
+}
+
+#[total]
+fn main() -> u8
+    ensures { result ≡ 16 }
+{
+    let mut values = [1u8, 2, 3, 4];
+    values[2] = 9;
+    sum(&values)
+}

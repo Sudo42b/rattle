@@ -40,7 +40,8 @@ COMPARISONS = {"eq", "ne", "lt", "gt", "le", "ge"}
 REVERSE = dict(eq="eq", ne="ne", lt="gt", gt="lt", le="ge", ge="le")
 COMPLEMENT = dict(eq="ne", ne="eq", lt="ge", ge="lt", le="gt", gt="le")
 SLOTS = {"storage": "u32_slot", "byte_storage": "u8_slot", "bool_storage": "bool_slot",
-         "unit_storage": "unit_slot", "never_storage": "unit_slot"}
+         "unit_storage": "unit_slot", "never_storage": "unit_slot", "pointer_storage": "pointer_slot"}
+KINDS = ("u32_slot", "u8_slot", "bool_slot", "unit_slot", "pointer_slot")
 SCOPES = {"routine", "direct", "begin_block", "repeat_loop"} | set(SLOTS)
 BINARY = {"mask", "combine", "toggle", "plus", "minus", "times", "divide", "remainder", "shl", "shr"}
 
@@ -60,6 +61,7 @@ class Value:
     encoded: str | None = None
     predicate: str | None = None
     condition: str | None = None  # Same boolean, expressed without proof parameters.
+    pointer: str | None = None
 
     def scalar(self):
         if self.kind == "u32":
@@ -70,6 +72,8 @@ class Value:
             return f"A.flag {self.predicate}"
         if self.kind == "unit":
             return "A.empty"
+        if self.kind == "pointer":
+            return f"A.pointer {self.pointer} omega omega"
         raise Unsupported(f"unsupported scalar type {self.kind}")
 
     def representation(self):
@@ -78,6 +82,8 @@ class Value:
         return f"(Exit.from_word {self.loads} {self.name}.n (C.small {self.name}))"
 
     def loaded(self):
+        if self.kind == "pointer":
+            return self
         if self.kind == "u8" or self.encoded:
             return replace(self, encoded=f"(Exit.read {self.representation()})")
         return replace(self, loads=self.loads + 1)
@@ -98,15 +104,15 @@ def hints(outline):
             raise Unsupported("unexpected MIR hint")
         op, args = match.groups()
         args = tuple(map(int, args.split()))
-        if op in BINARY | COMPARISONS:
+        if op in BINARY | COMPARISONS | {"address"}:
             arity = 3
         elif op in {"direct", "never_storage", "save", "widen", "fetch", "literal", "signed",
                     "octet", "copy", "narrow", "predicate", "boolean", "invert"}:
             arity = 2
         elif op in {"entry", "routine", "argument", "storage", "unit_storage", "byte_storage",
-                    "bool_storage", "unit_literal", "finish", "guard", "leave"}:
+                    "bool_storage", "pointer_storage", "unit_literal", "finish", "guard", "leave"}:
             arity = 1
-        elif op in {"begin_block", "close", "unsupported", "repeat_loop"}:
+        elif op in {"begin_block", "close", "unsupported", "repeat_loop", "addressable"}:
             arity = 0
         else:
             raise Unsupported("unknown MIR hint")
@@ -181,9 +187,12 @@ def parse(outline):
         return result
 
     program = body(False)
+    addressed = bool(program and program[0].op == "addressable")
+    if addressed:
+        program = program[1:]
     if not program or program[0].op != "entry" or any(s.op != "routine" for s in program[1:]):
         raise Unsupported("expected a linked word program")
-    return program[0].args[0], {s.args[0]: s.parts[0] for s in program[1:]}
+    return program[0].args[0], {s.args[0]: s.parts[0] for s in program[1:]}, addressed
 
 
 def guards(functions):
@@ -278,8 +287,9 @@ class Split(Exception):
 
 
 class Builder:
-    def __init__(self, words, decisions, functions, guard_locals):
+    def __init__(self, words, decisions, functions, guard_locals, addressed=False):
         self.functions = functions
+        self.addressed = addressed
         self.guards = guard_locals
         self.callers = []
         self.env = "e"
@@ -409,7 +419,9 @@ class Builder:
         self.env = self.bind(f"P.env {callee}")
         self.state = self.bind(f"P.frame (D.values {params}) {start}.world")
         self.values = {i: v.loaded() for i, v in enumerate(actual)}
-        self.pointers, self.memory = {}, {}
+        self.pointers = {i: v.pointer for i, v in enumerate(actual) if v.kind == "pointer"}
+        # A callee sees the same MIR memory, including its caller's borrowed
+        # values. Stores through &mut must remain visible after it returns.
         trace, local, result = self.function(fid, callee)
         self.env, self.values, self.pointers, self.memory, self.guard_locals = self.callers.pop()
         out = self.bind(result.scalar())
@@ -418,6 +430,8 @@ class Builder:
             f"      (refl, refl, refl, refl, D.accepted {callee}.base {params}, "
             f"A.typed {callee}.base {out}, refl, refl, refl)")
         self.values[dst] = result.loaded()
+        if result.kind == "pointer":
+            self.pointers[dst] = result.pointer
         return self.step(f"D.direct {self.env} {start} {dst} {fid} {operands} {params} {out} "
                          f"{trace}.post.world refl refl refl refl {returned} refl")
 
@@ -561,7 +575,7 @@ class Builder:
                           f"  {calc} = C.compare_{op} {a.name} {b.name}"])
         test, proof = f"{calc}.test", f"{calc}.correct"
         condition = f"(C.{op} {a.name} {b.name})"
-        if i in self.guard_locals:
+        if i in self.guard_locals or self.addressed:
             test, reason = self.condition(op, a, b)
             if reason.startswith("(grind_qf"):
                 self.math.extend(["", f"  fixed{calc} : {calc}.test ≡ {test}",
@@ -617,6 +631,15 @@ class Builder:
                          f"({value.scalar()}) refl refl {proof}")
 
     def emit(self, op, args):
+        if op == "address":
+            i, j, k = args
+            if not 0 <= k < len(KINDS):
+                raise Unsupported("unknown borrowed scalar type")
+            p = self.pointers[j]
+            self.values[i] = Value(p, WORDS, kind="pointer", pointer=p)
+            self.pointers[i] = p
+            return self.step(f"T.address {self.env} {self.state} {i} {j} {p} A.{KINDS[k]} "
+                             f"refl refl (A.typed {self.env}.base ({self.values[i].scalar()}))")
         if op == "invert":
             return self.invert(*args)
         if op in COMPARISONS:
@@ -642,12 +665,18 @@ class Builder:
             return self.step(f"T.literal {args} M.{kind} refl refl refl")
         elif op == "save":
             v = self.values[j]
-            self.memory[i] = v.loaded()
+            stored = v.loaded()
+            if self.addressed and v.kind in {"u8", "bool"}:
+                stored = replace(v, encoded=f"(Exit.byte_store {v.representation()} (C.octet {v.name} omega))")
+            self.memory[self.pointers[i]] = stored
             return self.step(f"T.save {args} {self.pointers[i]} ({v.scalar()}) refl refl (refl, refl)")
         elif op == "fetch":
-            v = self.memory[j]
+            v = self.memory[self.pointers[j]]
             self.values[i] = v.loaded()
-            agree = {"u32": "(A.agree _ _ refl refl refl refl)", "unit": "(A.agree_empty _ _)"}
+            if v.kind == "pointer":
+                self.pointers[i] = v.pointer
+            agree = {"u32": "(A.agree _ _ refl refl refl refl)", "unit": "(A.agree_empty _ _)",
+                     "pointer": "(A.agree _ _ refl refl refl refl)"}
             same = agree.get(v.kind, "(A.agree_one _ _ refl)")
             return self.step(f"T.fetch {args} {self.pointers[j]} ({v.scalar()}) refl refl (refl, refl) {same}")
         elif op == "widen":
@@ -667,7 +696,17 @@ class Builder:
             self.values[i] = replace(v, kind="u8", encoded=f"(Exit.narrow {v.representation()} (C.octet {v.name} omega))")
             return self.step(f"T.narrow {args} {v.name}.n (C.octet {v.name} omega) refl refl")
         else:
-            v = self.values[j]
+            v = self.values.get(j)
+            if v is None and j in self.pointers:
+                p = self.pointers[j]
+                v = Value(p, WORDS, kind="pointer", pointer=p)
+            if v is None:
+                raise KeyError(j)
+            if v.kind == "pointer":
+                self.values[i] = v
+                self.pointers[i] = v.pointer
+                return self.step(f"T.copy {args} ({v.scalar()}).v M.non_null refl refl "
+                                 f"(A.typed {self.env}.base ({v.scalar()}))")
             if v.kind == "bool":
                 encoding = f"(Exit.mask_bit {v.representation()} (C.is_bit {v.predicate}))"
                 self.values[i] = replace(v, encoded=encoding)
@@ -716,6 +755,9 @@ class Builder:
         answer, math, source, target = ("\n".join(xs) for xs in
                                         [self.answer, self.math, self.steps, self.route])
         requires = "".join(f" (h{g} : {g} x ≡ {str(b).lower()})" for g, b in self.decisions)
+        contract_facts = ", ".join(
+            [f"C.octet {v.name} omega"] +
+            [name + ".below" for name in re.findall(r"abbrev (v\d+) : C.Number", math)])
         return f"""abbrev pub answer : ℕ → ℕ
 answer x =
 {answer}
@@ -738,6 +780,10 @@ mod _ (x : ℕ) (hx : x < modulus){requires} where
 
   pub certified : Certified source image x (profile x)
   certified = (mir, rv)
+
+  pub contract : K.Requires source x → K.Ensures source x (answer x)
+  unfolding parser
+  contract given = grind_qf ({contract_facts})
 """
 
 
@@ -749,7 +795,7 @@ class Proof:
 
 
 def derivation(outline, words):
-    entry, functions = parse(outline)
+    entry, functions, addressed = parse(outline)
     guard_locals = guards(functions)
     limits = []
     parts = ["""found : is_some (P.lookup (lower source tt)) ≡ true
@@ -762,7 +808,7 @@ found = refl
     def explore(decisions):
         nonlocal paths
         try:
-            builder = Builder(words, decisions, functions, guard_locals)
+            builder = Builder(words, decisions, functions, guard_locals, addressed)
             leaf = builder.finish(entry)
         except Split as branch:
             paths += 1
@@ -780,16 +826,17 @@ found = refl
                      f"(B.path instructions stack {count} {peak} ({answer} x) omega omega)")
             if not decisions:
                 parts.append(leaf)
-                return "profile", "certified", bound
+                return "profile", "certified", bound, "contract"
             parts.append(f"pub mod {scope} where\n" + indent(leaf, "  "))
-            return f"{scope}.profile", f"{scope}.certified", bound
+            return f"{scope}.profile", f"{scope}.certified", bound, f"{scope}.contract"
 
         guard = f"g{len(parts)}"
         parts.append(f"abbrev pub {guard} : ℕ → Bool\n{guard} x =\n{condition}\n")
-        left, left_proof, left_bound = explore(decisions + [(guard, True)])
-        right, right_proof, right_bound = explore(decisions + [(guard, False)])
+        left, left_proof, left_bound, left_contract = explore(decisions + [(guard, True)])
+        right, right_proof, right_bound, right_contract = explore(decisions + [(guard, False)])
         suffix = guard if decisions else ""
         profile, proof = "profile" + suffix, "certified" + suffix
+        contract = "contract" + suffix
         requires = "".join(f"{g} x ≡ {str(b).lower()} → " for g, b in decisions)
         args = "".join(f" h{g}" for g, b in decisions)
         parts.append(f"""abbrev pub {profile} : ℕ → Report
@@ -799,14 +846,21 @@ found = refl
 {proof} x hx{args} =
     split {{P = Certified source image x}} ({guard} x) ({left} x) ({right} x)
       ({left_proof} x hx{args}) ({right_proof} x hx{args})
+
+pub {contract} : (x : ℕ) → x < modulus → {requires}
+    K.Requires source x → K.Ensures source x ({profile} x).0
+{contract} x hx{args} given =
+    split {{P = λ r. K.Ensures source x r.0}} ({guard} x) ({left} x) ({right} x)
+      (λ choice. {left_contract} x hx{args} choice given)
+      (λ choice. {right_contract} x hx{args} choice given)
 """)
         if not decisions:
             parts.append("abbrev pub answer : ℕ → ℕ\nanswer x = (profile x).0\n")
         bound = (f"(B.choose instructions stack ({guard} x) ({left} x) ({right} x)\n"
                  f"      {left_bound} {right_bound})")
-        return profile, proof, bound
+        return profile, proof, bound, contract
 
-    _, _, bound = explore([])
+    _, _, bound, _ = explore([])
     parts.append("""pub valid : agrees source image binary elf profile
 valid = validate source image binary elf profile emitted segment decoded certified
 
@@ -817,6 +871,12 @@ correct_answer s x h = ((valid.3 s x h).0, (valid.3 s x h).2)
 pub refinement : (s : Initial) (x : ℕ) → x < modulus
     → (n : ℕ) → Boots elf (supply s x) n → permitted (lower source tt) x n
 refinement = refines source image binary elf profile valid
+
+pub satisfies : (s : Initial) (x : ℕ) → x < modulus
+    → (n : ℕ) → K.Requires source x → Boots elf (supply s x) n → K.Ensures source x n
+satisfies s x h n given other =
+    subst (K.Ensures source x)
+      (same_result {elf = elf} {initial = supply s x} (valid.3 s x h).2 other) (contract x h given)
 """)
     parts.append(f"""pub resources : (s : Initial) (x : ℕ) → x < modulus
     → B.Ran instructions stack (supply s x) image (profile x)

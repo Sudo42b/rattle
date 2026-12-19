@@ -1,0 +1,428 @@
+-- A deliberately bounded fragment of Rattle's AnTT contracts. The source
+-- grammar supplies the exact clause text and parameter binding. This parser
+-- and interpretation are checked code; the Python driver cannot substitute
+-- a different predicate. Unsupported clauses are refused, never erased.
+from Prim.Native.Nat use
+    bit_and, bit_or, bit_xor, max, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.syntax.specs.Ast use Ast, Sort
+from RattleLanguage.Options use bind, is_some, only_if, ◌>>=◌
+from RattleReference.Names.Declarations use Written, parse_items
+from RattleReference.Prelude use String, Text, accepted, refused, same_text, spells, text
+from native.Bool use all_below, eqb, eqb-eq-true_iff, leb, ltb, of_all_below
+from native.List use length
+from std.Bool use Bool, and-eq-true_iff, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], reverse, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- The reference keeps clause text as source bytes, whereas `text` and
+-- `spells` use Unicode scalar values. Encode operator names before matching.
+abbrev utf8 : ℕ → Text
+utf8 c = cond (ltb c 128) [ c ]
+    (cond (ltb c 2048) [ 192 + c / 64, 128 + c % 64 ]
+    (cond (ltb c 65536) [ 224 + c / 4096, 128 + c / 64 % 64, 128 + c % 64 ]
+      [ 240 + c / 262144, 128 + c / 4096 % 64, 128 + c / 64 % 64, 128 + c % 64 ]))
+
+abbrev bytes : Text → Text
+bytes [] = []
+bytes (c ∷ rest) = utf8 c ++ bytes rest
+
+abbrev symbol : String → Text → Bool
+symbol word = same_text (bytes (text word))
+
+pub data Term : Type 0 where
+  literal : ℕ → Term
+  input result : Term
+  add sub mul div rem pow and_bits or_bits xor_bits minimum maximum : Term → Term → Term
+
+pub data Formula : Type 0 where
+  truth falsity : Formula
+  equal unequal less at_most : Term → Term → Formula
+  both either implies : Formula → Formula → Formula
+
+abbrev pub value : Term → (x n : ℕ) → ℕ
+value (literal k) _ _ = k
+value input x _ = x
+value result _ n = n
+value (add a b) x n = value a x n + value b x n
+value (sub a b) x n = value a x n - value b x n
+value (mul a b) x n = value a x n * value b x n
+value (div a b) x n = value a x n / value b x n
+value (rem a b) x n = value a x n % value b x n
+value (pow a b) x n = value a x n ^ value b x n
+value (and_bits a b) x n = bit_and (value a x n) (value b x n)
+value (or_bits a b) x n = bit_or (value a x n) (value b x n)
+value (xor_bits a b) x n = bit_xor (value a x n) (value b x n)
+value (minimum a b) x n = min (value a x n) (value b x n)
+value (maximum a b) x n = max (value a x n) (value b x n)
+
+abbrev pub Holds : Formula → (x n : ℕ) → Type 0
+Holds truth _ _ = Unit
+Holds falsity _ _ = ⊥
+Holds (equal a b) x n = value a x n ≡ value b x n
+Holds (unequal a b) x n = value a x n ≢ value b x n
+Holds (less a b) x n = value a x n < value b x n
+Holds (at_most a b) x n = value a x n ≤ value b x n
+Holds (both a b) x n = Holds a x n × Holds b x n
+Holds (either a b) x n = Holds a x n ⊎ Holds b x n
+Holds (implies a b) x n = Holds a x n → Holds b x n
+
+abbrev pub test : Formula → (x n : ℕ) → Bool
+test truth _ _ = true
+test falsity _ _ = false
+test (equal a b) x n = eqb (value a x n) (value b x n)
+test (unequal a b) x n = not (eqb (value a x n) (value b x n))
+test (less a b) x n = ltb (value a x n) (value b x n)
+test (at_most a b) x n = leb (value a x n) (value b x n)
+test (both a b) x n = test a x n && test b x n
+test (either a b) x n = test a x n || test b x n
+test (implies a b) x n = not (test a x n) || test b x n
+
+mutual
+  pub sound : (f : Formula) (x n : ℕ) → test f x n ≡ true → Holds f x n
+  sound truth _ _ _ = tt
+  sound falsity _ _ h = absurd (false≢true h)
+  sound (equal a b) x n h = (eqb-eq-true_iff _ _).0 h
+  sound (unequal a b) x n h = grind_qf
+  sound (less a b) x n h = grind_qf
+  sound (at_most a b) x n h = grind_qf
+  sound (both a b) x n h =
+      let (left, right) = (and-eq-true_iff _ _).0 h in
+      (sound a x n left, sound b x n right)
+  sound (either a b) x n h = select (sound a x n) (sound b x n) (test a x n) refl h
+    where
+      select : (test a x n ≡ true → Holds a x n)
+          → (test b x n ≡ true → Holds b x n)
+          → (t : Bool) → test a x n ≡ t → t || test b x n ≡ true → Holds a x n ⊎ Holds b x n
+      select left _ true p _ = inl (left p)
+      select _ right false _ p = inr (right p)
+  sound (implies a b) x n h = λ given. sound b x n (rw (complete a x n given) at h)
+
+  pub complete : (f : Formula) (x n : ℕ) → Holds f x n → test f x n ≡ true
+  complete truth _ _ _ = refl
+  complete falsity _ _ h = absurd h
+  complete (equal a b) x n h = (eqb-eq-true_iff _ _).1 h
+  complete (unequal a b) x n h = grind_qf
+  complete (less a b) x n h = grind_qf
+  complete (at_most a b) x n h = grind_qf
+  complete (both a b) x n (ha, hb) = rw (complete a x n ha, complete b x n hb) refl
+  complete (either a b) x n (inl h) = rw (complete a x n h) refl
+  complete (either a b) x n (inr h) = rw (complete b x n h) (right_or (test a x n))
+    where
+      right_or : (b : Bool) → b || true ≡ true
+      right_or true = refl
+      right_or false = refl
+  complete (implies a b) x n h =
+      select (λ p. complete b x n (h (sound a x n p))) (test a x n) refl
+    where
+      select : (test a x n ≡ true → test b x n ≡ true)
+          → (t : Bool) → test a x n ≡ t → not t || test b x n ≡ true
+      select right true p = rw (right p) refl
+      select _ false _ = refl
+
+abbrev space : ℕ → Bool
+space c = eqb c 32 || (leb 9 c && leb c 13)
+
+abbrev bracket : ℕ → Bool
+bracket c = eqb c 40 || eqb c 41 || eqb c 123 || eqb c 125
+
+abbrev flush : Text → List Text → List Text
+flush [] rest = rest
+flush token rest = reverse token ∷ rest
+
+abbrev lex : Text → Text → List Text → List Text
+lex [] token found = reverse (flush token found)
+lex (c ∷ rest) token found =
+    cond (space c) (lex rest [] (flush token found))
+      (cond (bracket c) (lex rest [] ([ c ] ∷ flush token found)) (lex rest (c ∷ token) found))
+
+abbrev digit : ℕ → Option ℕ
+digit c = cond (leb 48 c && leb c 57) (some (c - 48))
+    (cond (leb 65 c && leb c 70) (some (c - 55))
+    (cond (leb 97 c && leb c 102) (some (c - 87)) none))
+
+abbrev digits : (base : ℕ) → Text → ℕ → Option ℕ
+digits _ [] n = some n
+digits base (c ∷ []) n = do
+  d ← bind (digit c) (λ d. only_if (ltb d base) d)
+  some (n * base + d)
+digits base (c ∷ separator ∷ rest) n = do
+  d ← bind (digit c) (λ d. only_if (ltb d base) d)
+  let next = n * base + d
+  cond (eqb separator 95)
+      (bind (head_digit rest) (λ _. digits base rest next)) (digits base (separator ∷ rest) next)
+  where
+    head_digit : Text → Option ℕ
+    head_digit [] = none
+    head_digit (first ∷ _) = digit first
+
+abbrev numeral : Text → Option ℕ
+numeral [] = none
+numeral (first ∷ prefix ∷ rest) = cond (eqb first 48)
+    (cond (eqb prefix 120) (nonempty 16 rest)
+    (cond (eqb prefix 111) (nonempty 8 rest)
+    (cond (eqb prefix 98) (nonempty 2 rest) (digits 10 (first ∷ prefix ∷ rest) 0))))
+    (digits 10 (first ∷ prefix ∷ rest) 0)
+  where
+    nonempty : ℕ → Text → Option ℕ
+    nonempty _ [] = none
+    nonempty base token = digits base token 0
+numeral token = digits 10 token 0
+
+abbrev arithmetic_op : Text → Option (ℕ × ℕ × ℕ)
+arithmetic_op token =
+    cond (spells "+" token) (some (0, 60, 61))
+    (cond (spells "-" token) (some (1, 60, 61))
+    (cond (spells "*" token) (some (2, 70, 71))
+    (cond (spells "/" token) (some (3, 70, 71))
+    (cond (spells "%" token) (some (4, 70, 71))
+    (cond (spells "^" token) (some (5, 80, 80)) none)))))
+
+abbrev combine : ℕ → Term → Term → Term
+combine zero = add
+combine (suc zero) = sub
+combine (suc (suc zero)) = mul
+combine (suc (suc (suc zero))) = div
+combine (suc (suc (suc (suc zero)))) = rem
+combine _ = pow
+
+abbrev function_op : Text → Option (Term → Term → Term)
+function_op token =
+    cond (spells "bit_and" token) (some and_bits)
+    (cond (spells "bit_or" token) (some or_bits)
+    (cond (spells "bit_xor" token) (some xor_bits)
+    (cond (spells "min" token) (some minimum)
+    (cond (spells "max" token) (some maximum) none))))
+
+abbrev head : List Text → Option Text
+head [] = none
+head (x ∷ _) = some x
+
+abbrev tail : List Text → List Text
+tail [] = []
+tail (_ ∷ rest) = rest
+
+mod _ (parameter : Text) where
+  abbrev mutual
+    expression : (fuel lowest : ℕ) → List Text → Option (Term × List Text)
+    expression zero _ _ = none
+    expression (suc fuel) lowest tokens = do
+      (left, rest) ← primary fuel tokens
+      operators fuel lowest left rest
+
+    primary : ℕ → List Text → Option (Term × List Text)
+    primary zero _ = none
+    primary _ [] = none
+    primary (suc fuel) (token ∷ rest) =
+        cond (spells "(" token) (do
+          (e, remaining) ← expression fuel 0 rest
+          closing ← bind (head remaining) (λ t. only_if (spells ")" t) t)
+          some (e, tail remaining))
+        (cond (spells "result" token) (some (result, rest))
+        (cond (same_text parameter token && not (eqb (length parameter) 0)) (some (input, rest))
+        (elim (function_op token) [
+          | some f ↦ do
+            (a, remaining) ← expression fuel 90 rest
+            (b, final) ← expression fuel 90 remaining
+            some (f a b, final)
+          | none ↦ do n ← numeral token; some (literal n, rest)
+        ])))
+
+    operators : (fuel lowest : ℕ) → Term → List Text → Option (Term × List Text)
+    operators zero _ _ _ = none
+    operators _ _ left [] = some (left, [])
+    operators (suc fuel) lowest left (token ∷ rest) = elim (arithmetic_op token) [
+      | some (op, precedence, following) ↦
+          cond (leb lowest precedence) (do
+            (right, remaining) ← expression fuel following rest
+            operators fuel lowest (combine op left right) remaining)
+          (some (left, token ∷ rest))
+      | none ↦ some (left, token ∷ rest)
+    ]
+
+  abbrev comparison_op : Text → Option (Term → Term → Formula)
+  comparison_op token =
+      cond (symbol "≡" token) (some equal)
+      (cond (symbol "≢" token) (some unequal)
+      (cond (spells "<" token) (some less)
+      (cond (symbol "≤" token) (some at_most)
+      (cond (spells ">" token) (some (λ a b. less b a))
+      (cond (symbol "≥" token) (some (λ a b. at_most b a)) none)))))
+
+  abbrev logical_op : Text → Option ((Formula → Formula → Formula) × ℕ × ℕ)
+  logical_op token =
+      cond (symbol "×" token) (some (both, 30, 30))
+      (cond (symbol "⊎" token) (some (either, 20, 20))
+      (cond (symbol "→" token) (some (implies, 10, 10)) none))
+
+  abbrev comparing : ℕ → List Text → Option (Formula × List Text)
+  comparing fuel tokens = do
+    (left, remaining) ← expression fuel 0 tokens
+    op ← bind (head remaining) comparison_op
+    (right, final) ← expression fuel 0 (tail remaining)
+    some (op left right, final)
+
+  abbrev mutual
+    proposition : (fuel lowest : ℕ) → List Text → Option (Formula × List Text)
+    proposition zero _ _ = none
+    proposition (suc fuel) lowest tokens = do
+      (left, remaining) ← atomic fuel tokens
+      logical fuel lowest left remaining
+
+    atomic : ℕ → List Text → Option (Formula × List Text)
+    atomic zero _ = none
+    atomic _ [] = none
+    atomic (suc fuel) (token ∷ rest) =
+        cond (symbol "⊤" token) (some (truth, rest))
+        (cond (symbol "⊥" token) (some (falsity, rest))
+        (elim (comparing fuel (token ∷ rest)) [
+          | some pair ↦ some pair
+          | none ↦ cond (spells "(" token) (do
+            (f, remaining) ← proposition fuel 0 rest
+            closing ← bind (head remaining) (λ t. only_if (spells ")" t) t)
+            some (f, tail remaining)) none
+        ]))
+
+    logical : (fuel lowest : ℕ) → Formula → List Text → Option (Formula × List Text)
+    logical zero _ _ _ = none
+    logical _ _ left [] = some (left, [])
+    logical (suc fuel) lowest left (token ∷ rest) = elim (logical_op token) [
+      | some (op, precedence, following) ↦
+          cond (leb lowest precedence) (do
+            (right, remaining) ← proposition fuel following rest
+            logical fuel lowest (op left right) remaining)
+          (some (left, token ∷ rest))
+      | none ↦ some (left, token ∷ rest)
+    ]
+
+  abbrev pub parse : Text → Option Formula
+  parse clause = do
+    let tokens = lex clause [] []
+    opening ← bind (head tokens) (λ t. only_if (spells "{" t) t)
+    (f, remaining) ← proposition (length tokens * 8 + 16) 0 (tail tokens)
+    elim remaining [
+      | token ∷ [] ↦ only_if (spells "}" token) f
+      | _ ↦ none
+    ]
+
+pub record Spec : Type 0 where
+  pub before : List Formula
+  pub after : List Formula
+
+abbrev no_result : Term → Bool
+no_result result = false
+no_result (literal _) = true
+no_result input = true
+no_result (add a b) = no_result a && no_result b
+no_result (sub a b) = no_result a && no_result b
+no_result (mul a b) = no_result a && no_result b
+no_result (div a b) = no_result a && no_result b
+no_result (rem a b) = no_result a && no_result b
+no_result (pow a b) = no_result a && no_result b
+no_result (and_bits a b) = no_result a && no_result b
+no_result (or_bits a b) = no_result a && no_result b
+no_result (xor_bits a b) = no_result a && no_result b
+no_result (minimum a b) = no_result a && no_result b
+no_result (maximum a b) = no_result a && no_result b
+
+abbrev before : Formula → Bool
+before truth = true
+before falsity = true
+before (equal a b) = no_result a && no_result b
+before (unequal a b) = no_result a && no_result b
+before (less a b) = no_result a && no_result b
+before (at_most a b) = no_result a && no_result b
+before (both a b) = before a && before b
+before (either a b) = before a && before b
+before (implies a b) = before a && before b
+
+abbrev parameter_name : Ast (Sort.many Sort.parameter) → Option Text
+parameter_name Ast.nil = some []
+parameter_name (Ast.cons (Ast.pattern_parameter (Ast.binding false _ name) _) Ast.nil) = some name
+parameter_name
+      (Ast.cons
+          (Ast.pattern_parameter
+              (Ast.path_pattern (Ast.plain_path (Ast.cons (Ast.plain_segment name Ast.nil) Ast.nil))) _)
+          Ast.nil) = some name
+parameter_name _ = none
+
+abbrev clauses : Text → Ast (Sort.many Sort.clause) → Option Spec
+clauses _ Ast.nil = some (record { before = []; after = [] })
+clauses parameter (Ast.cons (Ast.contract_clause keyword false _ body) rest) = do
+  valid_parameter ← only_if (not (spells "result" parameter)) tt
+  formula ← parse parameter body
+  more ← clauses parameter rest
+  cond (spells "requires" keyword)
+      (only_if (before formula) (record more { before = formula ∷ more.before }))
+    (cond (spells "ensures" keyword) (some (record more { after = formula ∷ more.after })) none)
+clauses _ _ = none
+
+abbrev pub accepts : Text → Ast (Sort.many Sort.parameter) → Ast (Sort.many Sort.clause) → Bool
+accepts _ _ Ast.nil = true
+accepts name parameters body =
+    spells "main" name && is_some (bind (parameter_name parameters) (λ parameter. clauses parameter body))
+
+abbrev find_main : List Written → Option Spec
+find_main [] = none
+find_main ((Ast.declared _ _ _ (Ast.function_item _ name _ parameters _ _ body _), _) ∷ rest) =
+    cond (spells "main" name) (do
+      parameter ← parameter_name parameters
+      clauses parameter body) (find_main rest)
+find_main (_ ∷ rest) = find_main rest
+
+abbrev pub specification : Text → Option Spec
+specification source = elim (parse_items source tt) [
+  | accepted (written, _) ↦ find_main written
+  | refused _ ↦ none
+]
+
+abbrev pub All : List Formula → (x n : ℕ) → Type 0
+All [] _ _ = Unit
+All (f ∷ rest) x n = Holds f x n × All rest x n
+
+abbrev all_test : List Formula → (x n : ℕ) → Bool
+all_test [] _ _ = true
+all_test (f ∷ rest) x n = test f x n && all_test rest x n
+
+all_sound : (fs : List Formula) (x n : ℕ) → all_test fs x n ≡ true → All fs x n
+all_sound [] _ _ _ = tt
+all_sound (f ∷ rest) x n h =
+    let (left, right) = (and-eq-true_iff _ _).0 h in
+    (sound f x n left, all_sound rest x n right)
+
+all_complete : (fs : List Formula) (x n : ℕ) → All fs x n → all_test fs x n ≡ true
+all_complete [] _ _ _ = refl
+all_complete (f ∷ rest) x n (left, right) = rw (complete f x n left, all_complete rest x n right) refl
+
+abbrev pub Requires : Text → ℕ → Type 0
+Requires source x = elim (specification source) [ some spec ↦ All spec.before x 0 | none ↦ ⊥ ]
+
+abbrev pub Ensures : Text → (x n : ℕ) → Type 0
+Ensures source x n = elim (specification source) [ some spec ↦ All spec.after x n | none ↦ ⊥ ]
+
+abbrev pub satisfied : Option Spec → (x n : ℕ) → Bool
+satisfied none _ _ = false
+satisfied (some spec) x n = not (all_test spec.before x 0) || all_test spec.after x n
+
+pub fulfill : (source : Text) (x n : ℕ)
+    → satisfied (specification source) x n ≡ true
+    → Requires source x
+    → Ensures source x n
+fulfill source x n = go (specification source)
+  where
+    go : (it : Option Spec) → satisfied it x n ≡ true
+        → elim it [ some spec ↦ All spec.before x 0 | none ↦ ⊥ ]
+        → elim it [ some spec ↦ All spec.after x n | none ↦ ⊥ ]
+    go none _ impossible = absurd impossible
+    go (some spec) proof given =
+        all_sound spec.after x n (rw (all_complete spec.before x 0 given) at proof)
+
+abbrev pub checked : Text → (answer : ℕ → ℕ) → Bool
+checked source answer = all_below 256 (λ x. satisfied (specification source) x (answer x))
+
+pub all_bytes : (source : Text) (answer : ℕ → ℕ) → checked source answer ≡ true
+    → (x : ℕ) → x < 256 → Requires source x → Ensures source x (answer x)
+all_bytes source answer checked x small =
+    fulfill source x (answer x)
+      (of_all_below 256 (λ x. satisfied (specification source) x (answer x)) checked x small)

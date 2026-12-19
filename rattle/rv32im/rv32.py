@@ -150,6 +150,35 @@ def bounds(reports, word_proof):
     return max(t for _, t, _ in reports), max(p for _, _, p in reports)
 
 
+def execution_certificate(parameters, arguments, initial, report, witnessed, result=None, count=None):
+    result = result or f"({report}).0"
+    count = count or f"({report}).1"
+    return f"""pub execution : {parameters}
+    → (h : F.Checked image (start {initial}) {result})
+      × (F.remaining (F.halting h) ≤ {count})
+execution {arguments} = F.checked_run {initial} image {report} {witnessed}
+
+pub safety : {parameters}
+    → (t : State) (k : ℕ) → F.Prefix image (start {initial}) t k → advance image t ≢ none
+safety {arguments} t k path = F.no_fault (F.halting (execution {arguments}).0) path
+
+pub prefix_budget : {parameters}
+    → (t : State) (k : ℕ) → F.Prefix image (start {initial}) t k → k < {count}
+prefix_budget {arguments} t k path =
+    omega (F.prefix_bound (F.halting (execution {arguments}).0) path, (execution {arguments}).1)
+
+pub stack_safe : {parameters}
+    → (t u : State) (k : ℕ) → F.Prefix image (start {initial}) t k
+    → advance image t ≡ some (next u) → valid_sp u ≡ true
+stack_safe {arguments} t u k path took = F.aligned (F.after_prefix (execution {arguments}).0 path) took
+
+pub termination : {parameters}
+    → (states : ℕ → State) → states 0 ≡ start {initial}
+    → ((j : ℕ) → advance image (states j) ≡ some (next (states (suc j)))) → ⊥
+termination {arguments} = F.no_infinite (F.halting (execution {arguments}).0)
+"""
+
+
 def certificate(source, words, raw, elf, status, count, peak, reports=None, word_proof=None):
     instructions, stack = bounds(reports or [(status, count, peak)], word_proof)
     imports = """from RattleRV32.Frontend use lower
@@ -165,10 +194,15 @@ from RattleReference.Prelude use length, true
         imports = symbolic.IMPORTS
     common = (
         "use RattleRV32.Budget as B\n"
+        "use RattleRV32.Contracts as K\n"
+        "use RattleRV32.Refinement as F\n"
+        "from Prim.Native.Nat use suc, ◌<◌, ◌≤◌\n"
         "from RattleRV32.Parsing use parser\n"
-        "from RattleRV32.Loader use Boots, decode, payload\n" + imports +
-        "from RattleReference.Prelude use accepted, some\n"
-        "from std.Path use refl, ◌≡◌\n" + inputs(source) + f"""
+        "from RattleRV32.Loader use Boots, decode, payload, same_result\n"
+        "from RattleRV32.Machine use State, advance, next, start, valid_sp\n" + imports +
+        "from RattleReference.Prelude use accepted, none, some, true\n"
+        "from std.Logic use ◌≢◌\n"
+        "from std.Path use refl, subst, ◌≡◌\n" + inputs(source) + f"""
 abbrev pub instructions : ℕ
 instructions = {instructions}
 
@@ -197,7 +231,9 @@ decoded = refl
 """
     )
     if word_proof is not None:
-        return common + word_proof.source
+        return common + word_proof.source + execution_certificate(
+            "(s : Initial) (x : ℕ) → x < modulus", "s x hx", "(supply s x)",
+            "(profile x)", "((valid.3 s x hx).1)")
 
     if reports is not None:
         rows = numbers(reports)
@@ -221,7 +257,22 @@ refinement = refines source image binary elf table valid
 pub resources : (s : Initial) (i : ℕ) → i < 256
     → B.Ran instructions stack (supply s i) image (row table i)
 resources s i h = ((valid.4 s i h).1, B.byte instructions stack table refl i h)
-"""
+
+postconditions : K.checked source (λ i. (row table i).0) ≡ true
+unfolding parser
+postconditions = refl
+
+pub contract : (i : ℕ) → i < 256 → K.Requires source i → K.Ensures source i (row table i).0
+contract = K.all_bytes source (λ i. (row table i).0) postconditions
+
+pub satisfies : (s : Initial) (i : ℕ) → i < 256
+    → (n : ℕ) → K.Requires source i → Boots elf (supply s i) n → K.Ensures source i n
+satisfies s i h n given other =
+    subst (K.Ensures source i)
+      (same_result {{elf = elf}} {{initial = supply s i}} (valid.4 s i h).2 other) (contract i h given)
+""" + execution_certificate(
+            "(s : Initial) (i : ℕ) → i < 256", "s i h", "(supply s i)",
+            "(row table i)", "((valid.4 s i h).1)")
 
     return common + f"""ran : observed (lower source tt) ≡ some (result {status}, [])
 unfolding parser
@@ -238,7 +289,20 @@ refinement = refines source image binary elf {status} {count} {peak} valid
 
 pub resources : (s : Initial) → B.Ran instructions stack s image ({status}, {count}, {peak})
 resources s = (executed s, (omega, omega))
-"""
+
+postcondition : K.satisfied (K.specification source) 0 {status} ≡ true
+unfolding parser
+postcondition = refl
+
+pub contract : K.Requires source 0 → K.Ensures source 0 {status}
+contract = K.fulfill source 0 {status} postcondition
+
+pub satisfies : (s : Initial) (n : ℕ)
+    → K.Requires source 0 → Boots elf s n → K.Ensures source 0 n
+satisfies s n given other =
+    subst (K.Ensures source 0) (same_result {{elf = elf}} {{initial = s}} (valid.5 s) other) (contract given)
+""" + execution_certificate(
+        "(s : Initial)", "s", "s", f"({status}, {count}, {peak})", "(executed s)", str(status), str(count))
 
 
 def elf32(code):

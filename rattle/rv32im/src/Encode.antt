@@ -17,12 +17,42 @@ imm op g rd a n = n % 4096 * 2 ^ 20 + a * 2 ^ 15 + g * 4096 + reg rd + op
 abbrev pub addi : (rd a value : ℕ) → ℕ
 addi = imm 0x13 0
 
+abbrev pub store : (funct3 src base offset : ℕ) → ℕ
+store g src base offset =
+    offset / 32 * 2 ^ 25 + src * 2 ^ 20 + base * 2 ^ 15 + g * 4096 + reg (offset % 32) + 0x23
+
 abbrev pub sw : (src base offset : ℕ) → ℕ
-sw src base offset =
-    offset / 32 * 2 ^ 25 + src * 2 ^ 20 + base * 2 ^ 15 + 2 * 4096 + reg (offset % 32) + 0x23
+sw = store 2
+
+abbrev pub sb : (src base offset : ℕ) → ℕ
+sb = store 0
+
+abbrev pub sh : (src base offset : ℕ) → ℕ
+sh = store 1
+
+abbrev pub load : (funct3 rd base offset : ℕ) → ℕ
+load = imm 0x03
+
+abbrev pub lb : (rd base offset : ℕ) → ℕ
+lb = load 0
+
+abbrev pub lh : (rd base offset : ℕ) → ℕ
+lh = load 1
 
 abbrev pub lw : (rd base offset : ℕ) → ℕ
-lw = imm 0x03 2
+lw = load 2
+
+abbrev pub lbu : (rd base offset : ℕ) → ℕ
+lbu = load 4
+
+abbrev pub lhu : (rd base offset : ℕ) → ℕ
+lhu = load 5
+
+abbrev pub auipc : (rd immediate : ℕ) → ℕ
+auipc rd n = n % 2 ^ 20 * 4096 + reg rd + 0x17
+
+abbrev pub fence : (predecessor successor : ℕ) → ℕ
+fence before after = before * 2 ^ 24 + after * 2 ^ 20 + 0x0f
 
 -- Conditional jumps skip precisely the following JAL (+8 bytes), so even a
 -- long alternative can never overflow the 13-bit B immediate.

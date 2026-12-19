@@ -107,11 +107,10 @@ class FirmwareTests(unittest.TestCase):
             ("fn main() -> u8 { true + 1u8 }", "mismatched types"),
             ("fn main() -> usize { 0 }", "main isn't a fn"),
             ("fn main() -> u8 { 1u64 as u8 }", "wider than RV32"),
-            ("fn main() -> u8 ensures { result ≡ 2 } { 1 }", "contracts"),
+            ("fn main() -> u8 ensures { result ≡ 2 } { 1 }", "postcondition"),
             ("fn main() -> u8 { fn f() -> u8 ensures { result ≡ 2 } { 1 } f() }", "nested"),
-            ("#[total] fn main() -> u8 { 1 }", "attributes"),
+            ("#[unknown] fn main() -> u8 { 1 }", "attributes"),
             ("static X: u8 = 1; fn main() -> u8 { X }", "plain functions"),
-            ("fn main() -> u8 { let x = 7u8; let y = &x; *y }", "references"),
             ("fn main() -> u8 { unsafe { 1 } }", "unsafe"),
             ("fn main() -> u8 { prove! { impossible }; 1 }", "proofs"),
             ("""fn f(a:u8,b:u8,c:u8,d:u8,e:u8,f:u8,g:u8,h:u8,i:u8) -> u8 { a }
@@ -120,6 +119,175 @@ class FirmwareTests(unittest.TestCase):
             with self.subTest(source=source):
                 self.build(source, error=error)
                 self.assertFalse(self.out.exists())
+
+    def test_addressable_values_and_aggregate_calls(self):
+        cases = [
+            ("fn main() -> u8 { let x = 7u8; let y = &x; *y }", 7),
+            ("fn main() -> u8 { let a = [1u8, 2, 3, 4]; a[0] + a[3] }", 5),
+            ("fn main() -> u8 { let a = (1u8, 2u16); a.0 + a.1 as u8 }", 3),
+            ("""struct Pair { a: u8, b: u32 }
+                fn main() -> u8 { let p = Pair { a: 7, b: 42 }; p.a + p.b as u8 }""", 49),
+            ("""fn make() -> [u8; 3] { [10, 20, 30] }
+                fn sum(a: [u8; 3]) -> u8 { a[0] + a[1] + a[2] }
+                fn main() -> u8 { sum(make()) }""", 60),
+            ("""fn increment(x: &mut u8) { *x += 1; }
+                fn main() -> u8 { let mut a = 9u8; increment(&mut a); a }""", 10),
+            ("fn main() -> u8 { let a = [5u16; 3]; (a[0] + a[2]) as u8 }", 10),
+            ("""enum E { A, B(u8) }
+                fn main() -> u8 { let e = E::B(7); match e { E::A => 0, E::B(x) => x } }""", 7),
+            ((rv32.HERE / "examples/array_sum.rt").read_text(), 16),
+        ]
+        for source, expected in cases:
+            with self.subTest(source=source):
+                peak, count = self.check(source, expected)
+                self.check_raw_boot(expected, peak, count)
+
+    def test_invalid_aggregate_memory_does_not_publish(self):
+        for body in [
+            "let a = [1u8, 2]; a[2]",
+            "let a: [u8; 2]; a[0]",
+            "let p = { let a = 3u8; &a }; *p",
+        ]:
+            with self.subTest(body=body):
+                self.build("fn main() -> u8 { " + body + " }", error="MIR fault")
+                self.assertFalse(self.out.exists())
+
+    def test_closed_source_contracts(self):
+        self.check("""#[total] fn main() -> u8
+            ensures { result ≡ 7 }
+            ensures { (result ≤ 7) × (result ≢ 0) }
+            ensures { (result < 8) ⊎ (result ≡ 42) }
+            { 7 }""", 7)
+        proof = (self.out / "proof/src/Lib.antt").read_text()
+        for theorem in ["contract", "satisfies", "execution", "safety", "termination"]:
+            self.assertIn(f"pub {theorem} :", proof)
+        self.check("fn main() -> u8 ensures { result ≡ 0x07 } { 7 }", 7)
+        self.check("fn main() -> u8 ensures { result ≡ 0b111 } { 7 }", 7)
+        self.check("fn main() -> u8 ensures { result ≡ 1_0 - 3 } { 7 }", 7)
+        self.build("fn main() -> u8 ensures { result ≡ 8 } { 7 }", error="postcondition")
+
+    def test_byte_source_contracts_cover_every_input(self):
+        self.build("""#[total] fn main(x: u8) -> u8
+            ensures { result ≡ bit_xor x (x / 2) }
+            { x ^ (x >> 1) }""", "--input", "0", "--expect", "0", "--run")
+        self.build("""fn main(x: u8) -> u8
+            requires { x < 100 }
+            ensures { result ≡ x }
+            { if x < 100 { x } else { 0 } }""", "--input", "200", "--expect", "0", "--run")
+        self.build("fn main(x: u8) -> u8 ensures { result ≡ 0 } { x }",
+                   "--input", "0", error="postconditions")
+        # A precondition is preserved; it never hides an unsafe execution.
+        self.build("fn main(x: u8) -> u8 requires { x < 255 } { x + 1 }",
+                   "--input", "0", error="input 255: MIR fault")
+
+    def test_byte_aggregates_cover_every_input(self):
+        source = """fn main(x: u8) -> u8
+            ensures { (x < 8 → result ≡ x + 7) × (8 ≤ x → result ≡ 7) }
+            {
+                let a = [x, 7];
+                if x < 8 { a[0] + a[1] } else { a[1] }
+            }"""
+        self.build(source, "--input", "7", "--expect", "14", "--run")
+        original = (self.out / "firmware.elf").read_bytes()
+        self.build(source, "--input", "255", "--expect", "7", "--run", "--verify")
+        self.assertEqual(original, (self.out / "firmware.elf").read_bytes())
+        self.build("fn main(x: u8) -> u8 { let a = [1u8, 2]; a[x as usize] }",
+                   "--input", "0", error="input 2: MIR fault")
+
+    def test_word_source_contracts_follow_every_path(self):
+        self.build((rv32.HERE / "examples/clamp.rt").read_text(),
+                   "--input32", "0xffffffff", "--expect", "255", "--run")
+        self.build("""fn main(x: u32) -> u8
+            requires { x < 128 }
+            ensures { result ≡ x }
+            { if x < 128 { x as u8 } else { 0 } }""",
+                   "--input32", "255", "--expect", "0", "--run")
+        self.build("""fn main(x: u32) -> u8
+            ensures { result ≡ x / 2 ^ 24 }
+            { (x >> 24) as u8 }""", "--input32", "0", "--expect", "0", "--run")
+        self.build("""fn main(x: u32) -> u8
+            ensures { result ≡ 0 }
+            { if x < 128 { 0 } else { 1 } }""", "--input32", "0", error="contract")
+
+    def test_word_references_across_calls_and_returns(self):
+        cases = [
+            ("""fn main(x: u32) -> u8 {
+                let y = x >> 24; let p = &y; (*p) as u8
+            }""", 137),
+            ("""fn main(x: u32) -> u8 {
+                let y = (x >> 24) as u8; let p = &y; *p
+            }""", 137),
+            ("""fn change(p: &mut u8) { *p = *p ^ 90; }
+                fn main(x: u32) -> u8 {
+                    let mut y = (x >> 24) as u8; change(&mut y); y
+                }""", 211),
+            ("""fn identity(p: &u32) -> &u32 { p }
+                fn main(x: u32) -> u8 {
+                    let y = x >> 24; (*identity(&y)) as u8
+                }""", 137),
+            ("""fn main(x: u32) -> u8 {
+                let y = x >> 24; let p = &y;
+                if *p == 0 { 0 } else { (*p) as u8 }
+            }""", 137),
+            ((rv32.HERE / "examples/borrowed_byte.rt").read_text(), 211),
+        ]
+        for source, expected in cases:
+            with self.subTest(source=source):
+                message = self.build(source, "--input32", "0x89abcdef", "--expect", str(expected), "--run")
+                stats = re.search(r"(\d+) bytes of stack, (\d+) instructions", message)
+                peak, count = map(int, stats.groups())
+                self.check_raw_boot(expected, peak, count, 0x89abcdef)
+                original = (self.out / "firmware.elf").read_bytes()
+                self.build(source, "--input32", "0", "--verify", "--run")
+                self.assertEqual(original, (self.out / "firmware.elf").read_bytes())
+
+    def test_word_references_cannot_hide_dangling_memory(self):
+        self.build("""fn leak(x: u32) -> &u32 { let y = x; &y }
+            fn main(x: u32) -> u8 {
+                if x == 0 { 42 } else { ((*leak(x)) & 255) as u8 }
+            }""", "--input32", "0", "--expect", "42", error="AnTT check failed")
+        self.assertFalse(self.out.exists())
+
+    def test_unsupported_contracts_are_rejected(self):
+        for source in [
+            "fn main() -> u8 ensures { specs.answer result } { 7 }",
+            "fn main() -> u8 requires { result ≡ 0 } { 7 }",
+            "fn main(result: u8) -> u8 ensures { result ≡ 7 } { result }",
+            "fn f() -> u8 ensures { result ≡ 7 } { 7 } fn main() -> u8 { f() }",
+            "fn main() -> u8 ensures { true } { 7 }",
+            "fn main() -> u8 ensures { result≡7 } { 7 }",
+        ]:
+            with self.subTest(source=source):
+                args = ("--input", "7") if "main(result:" in source else ()
+                self.build(source, *args, error="contracts")
+                self.assertFalse(self.out.exists())
+
+    def test_only_main_termination_attributes_are_accepted(self):
+        for attribute in ["total", "never_panics", "partial"]:
+            with self.subTest(attribute=attribute):
+                self.check(f"#[{attribute}] fn main() -> u8 {{ 7 }}", 7)
+        for attribute in ["total", "never_panics"]:
+            with self.subTest(attribute=attribute):
+                self.build(f"#[{attribute}] fn helper() -> u8 {{ loop {{}} }} fn main() -> u8 {{ 7 }}",
+                           error="attributes are main-only")
+
+    def test_source_bound_contract_and_prefix_certificates(self):
+        source = "fn main() -> u8 ensures { result ≡ 7 } { 7 }"
+        self.check(source, 7)
+        module = self.out / "proof/src/Lib.antt"
+        original = module.read_text()
+        changed = source.replace("ensures { result ≡ 7 }", "ensures { result ≡ 8 }")
+        # Changing only the recorded clause leaves the compiled body and
+        # machine result unchanged. Its source-bound postcondition must fail.
+        module.write_text(original.replace(rv32.inputs(source.encode()), rv32.inputs(changed.encode())))
+        with self.assertRaisesRegex(rv32.Error, "postcondition"):
+            rv32.antt(self.out / "proof", "check", rv32.MODULE)
+        # An earlier budget success cannot justify a stronger prefix claim.
+        altered = re.sub(r"(pub prefix_budget :.*?→ k < )\d+", r"\g<1>1", original, flags=re.S)
+        self.assertNotEqual(original, altered)
+        module.write_text(altered)
+        with self.assertRaisesRegex(rv32.Error, "prefix_budget"):
+            rv32.antt(self.out / "proof", "check", rv32.MODULE)
 
     def test_every_input_uses_the_same_image(self):
         source = (rv32.HERE / "examples/gray.rt").read_text()
@@ -402,6 +570,75 @@ class FirmwareTests(unittest.TestCase):
     def test_machine_guards(self):
         rv32.antt(rv32.HERE, "check", "src/Tests.antt")
 
+    def assemble(self, assembly):
+        (self.work / "code.s").write_text("\n".join(assembly) + "\n")
+        for cmd in [
+            ["as", "-march=rv32im", "-mabi=ilp32", "-mno-relax", "code.s", "-o", "code.o"],
+            ["ld", "-m", "elf32lriscv", "--no-relax", "-Ttext", "0x80000000",
+             "code.o", "-o", "code.elf"],
+            ["objcopy", "-O", "binary", "code.elf", "code.bin"],
+        ]:
+            subprocess.run(["riscv64-unknown-elf-" + cmd[0], *cmd[1:]], cwd=self.work, check=True)
+        return (self.work / "code.bin").read_bytes()
+
+    def check_machine(self, body, expected):
+        # The independent assembler supplies bytes to both the model and
+        # QEMU. Every register and initial stack word remains arbitrary in
+        # the kernel proof; the program must explicitly initialize its data.
+        assembly = [".text", ".global _start", "_start:", "li sp,0x80020000", "addi sp,sp,-16"]
+        assembly += body
+        assembly += ["slli t0,a0,16", "li t1,0x3333", "or t0,t0,t1", "addi sp,sp,16",
+                     "li t1,0x100000", "sw t0,0(t1)"]
+        raw = self.assemble(assembly)
+        image = [w for (w,) in struct.iter_unpack("<I", raw)]
+        (self.work / "src").mkdir(exist_ok=True)
+        (self.work / "antt-project.json").write_text(rv32.project(self.work))
+        (self.work / rv32.MODULE).write_text(
+            "from RattleRV32.Machine use Initial, run\n"
+            "from RattleReference.Prelude use List, [], some, ℕ, ◌∷◌\n"
+            "from std.Path use refl, ◌≡◌\n"
+            "abbrev image : List ℕ\nimage = " + rv32.numbers(image) +
+            f"\npub agrees : (s : Initial) → run s image {len(image)} ≡ some ({expected}, {len(image)}, 16)\n"
+            "agrees s = refl\n")
+        rv32.antt(self.work, "check", rv32.MODULE)
+        self.out.mkdir(exist_ok=True)
+        (self.out / "firmware.bin").write_bytes(raw)
+        self.check_raw_boot(expected, 16, len(image))
+
+    def test_subword_memory_matches_qemu(self):
+        cases = [
+            (["li t0,0x11223344", "sw t0,0(sp)", "li t0,0xaa", "sb t0,1(sp)",
+              "li t0,0xbbcc", "sh t0,2(sp)", "lw t0,0(sp)", "srli a0,t0,8", "andi a0,a0,255"], 170),
+            (["sw zero,0(sp)", "li t0,0x80", "sb t0,0(sp)", "lb t0,0(sp)", "slt a0,t0,zero"], 1),
+            (["li t0,0x80", "sb t0,0(sp)", "lbu a0,0(sp)"], 128),
+            (["li t0,0x8001", "sh t0,0(sp)", "lh t0,0(sp)", "slt a0,t0,zero"], 1),
+            (["li t0,0x8001", "sh t0,0(sp)", "lhu t0,0(sp)", "srli a0,t0,8"], 128),
+            (["li t0,0x11223344", "sw t0,0(sp)", "sb zero,1(sp)", "li t0,0x01020304",
+              "sw t0,0(sp)", "lbu a0,1(sp)"], 3),
+        ]
+        for body, expected in cases:
+            with self.subTest(body=body):
+                self.check_machine(body, expected)
+
+    def test_high_multiply_pc_relative_and_fence_match_qemu(self):
+        operands = [(0, 0), (1, 1), (0xffffffff, 0xffffffff), (0x80000000, 2),
+                    (0x80000000, 0x80000000), (0x7fffffff, 0xffffffff),
+                    (0xffffffff, 0x7fffffff), (0x89abcdef, 0x76543210)]
+
+        def signed(n):
+            return n - 2**32 if n >= 2**31 else n
+
+        for op in ["mulh", "mulhsu", "mulhu"]:
+            for a, b in operands:
+                with self.subTest(op=op, a=a, b=b):
+                    x = signed(a) if op != "mulhu" else a
+                    y = signed(b) if op == "mulh" else b
+                    high = ((x * y) >> 32) & 0xffffffff
+                    self.check_machine([f"li t0,{a}", f"li t1,{b}", f"{op} t0,t0,t1",
+                                        f"li t1,{high}", "xor a0,t0,t1", "sltiu a0,a0,1"], 1)
+        self.check_machine(["auipc t0,1", "li t1,0x80001008", "xor a0,t0,t1",
+                            "sltiu a0,a0,1", "fence rw,rw"], 1)
+
     def test_encoding_against_gnu_as(self):
         # Let the GNU linker resolve PC-relative relocations. Exercise carries
         # into LUI, the scattered J immediate, and the frame offset limits.
@@ -418,19 +655,17 @@ class FirmwareTests(unittest.TestCase):
                     "bgeu sp,t0,.+8", "remu t0,t0,t1", "jalr zero,0(ra)"])
         expressions.append("[ addi 2 2 2064, sw 17 2 2028, lw 5 2 2028, over 7 2 5, "
                            "alu 1 7 5 5 6, imm 0x67 0 0 1 0 ]")
-        (self.work / "code.s").write_text("\n".join(asm) + "\n")
-        for cmd in [
-            ["as", "-march=rv32im", "-mabi=ilp32", "-mno-relax", "code.s", "-o", "code.o"],
-            ["ld", "-m", "elf32lriscv", "--no-relax", "-Ttext", "0x80000000",
-             "code.o", "-o", "code.elf"],
-            ["objcopy", "-O", "binary", "code.elf", "code.bin"],
-        ]:
-            subprocess.run(["riscv64-unknown-elf-" + cmd[0], *cmd[1:]], cwd=self.work, check=True)
-        words = [w for (w,) in struct.iter_unpack("<I", (self.work / "code.bin").read_bytes())]
+        asm.extend(["lb t0,-2048(sp)", "lh t0,2046(sp)", "lbu t0,2047(sp)", "lhu t0,0(sp)",
+                    "sb t0,-2048(sp)", "sh t0,2046(sp)", "auipc t0,0xfffff", "fence rw,rw",
+                    "mulh t0,t0,t1", "mulhsu t0,t0,t1", "mulhu t0,t0,t1"])
+        expressions.append("[ lb 5 2 2048, lh 5 2 2046, lbu 5 2 2047, lhu 5 2 0, "
+                           "sb 5 2 2048, sh 5 2 2046, auipc 5 1048575, fence 3 3, "
+                           "alu 1 1 5 5 6, alu 1 2 5 5 6, alu 1 3 5 5 6 ]")
+        words = [w for (w,) in struct.iter_unpack("<I", self.assemble(asm))]
         (self.work / "src").mkdir()
         (self.work / "antt-project.json").write_text(rv32.project(self.work))
         (self.work / rv32.MODULE).write_text(
-            "from RattleRV32.Encode use addi, alu, imm, jal, li, lw, over, sw\n"
+            "from RattleRV32.Encode use addi, alu, auipc, fence, imm, jal, lb, lbu, lh, lhu, li, lw, over, sb, sh, sw\n"
             "from RattleReference.Prelude use List, [], ℕ, ◌++◌, ◌∷◌\n"
             "from std.Path use refl, ◌≡◌\n\n"
             "abbrev encoded : List ℕ\nencoded = " + " ++ ".join(expressions) +

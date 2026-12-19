@@ -216,6 +216,15 @@ mod _ (e : Environment) (s : Frame) where
       assign i (M.load (place j c.kind)) c.v (after s.world (A.get p c.kind) tt) (A.ty c.kind) refl
         found (A.typed e.base c) (A.fetch e.base s.locals s.world j p c address ok same)
 
+  abbrev pub address : (i j : ℕ) (p : Pointer) (k : A.Kind)
+      → get_elem? e.types i ≡ some M.non_null
+      → s.locals j ≡ some (ptr p)
+      → has_type (context e.base) (ptr p) M.non_null ≡ true
+      → Step e s
+  address i j p k found source typed =
+      assign i (M.address_of (place j k)) (ptr p) s.world M.non_null refl found typed
+        (rw (A.pointed e.base s.locals j p k source) ready)
+
   abbrev pub widen : (i j n : ℕ)
       → n < 256
       → get_elem? e.types i ≡ some (M.int M.u32)

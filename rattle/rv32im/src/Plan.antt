@@ -4,16 +4,17 @@ from Prim.Native.Nat use zero, ℕ
 use RattleLanguage.Syntax as M
 from RattleRV32.Frontend use App
 from RattleReference.Prelude use Outcome, accepted
+from std.Bool use cond
 from std.List use List, [], ◌++◌, ◌∷◌
 
 pub data Hint : Type 0 where
-  unsupported begin_block close repeat_loop : Hint
+  unsupported begin_block close repeat_loop addressable : Hint
   entry routine argument storage byte_storage bool_storage unit_storage unit_literal finish guard
-        leave :
+        pointer_storage leave :
       ℕ → Hint
   direct never_storage save fetch boolean invert widen literal octet signed copy narrow predicate :
       ℕ → ℕ → Hint
-  mask combine toggle plus minus times divide remainder shl shr eq ne lt gt le ge : ℕ → ℕ → ℕ → Hint
+  mask combine toggle plus minus times divide remainder shl shr eq ne lt gt le ge address : ℕ → ℕ → ℕ → Hint
 
 abbrev operation : M.BinaryOp → ℕ → ℕ → ℕ → Hint
 operation M.bit_and = mask
@@ -43,6 +44,11 @@ value i (M.operand (M.constant (M.int M.u32) n)) = literal i n
 value i (M.operand (M.constant (M.int M.u8) n)) = octet i n
 value i (M.operand (M.constant (M.int M.i32) n)) = signed i n
 value i (M.load (M.deref (M.copy j) _)) = fetch i j
+value i (M.address_of (M.deref (M.copy j) (M.int M.u32))) = address i j 0
+value i (M.address_of (M.deref (M.copy j) (M.int M.u8))) = address i j 1
+value i (M.address_of (M.deref (M.copy j) M.bool)) = address i j 2
+value i (M.address_of (M.deref (M.copy j) M.unit)) = address i j 3
+value i (M.address_of (M.deref (M.copy j) M.non_null)) = address i j 4
 value i (M.cast (M.int M.u8) (M.int M.u32) (M.copy j)) = widen i j
 value i (M.cast (M.int M.u32) (M.int M.u8) (M.copy j)) = narrow i j
 value i (M.cast M.bool (M.int M.u8) (M.copy j)) = predicate i j
@@ -66,6 +72,7 @@ abbrev mutual
   statement (M.store (M.deref (M.copy i) _) (M.copy j)) = [ save i j ]
   statement (M.with_storage i (M.int M.u8) inner) = byte_storage i ∷ (body inner ++ [ close ])
   statement (M.with_storage i M.bool inner) = bool_storage i ∷ (body inner ++ [ close ])
+  statement (M.with_storage i M.non_null inner) = pointer_storage i ∷ (body inner ++ [ close ])
   statement (M.with_storage i (M.generic j) inner) = never_storage i j ∷ (body inner ++ [ close ])
   statement (M.with_storage i M.unit inner) = unit_storage i ∷ (body inner ++ [ close ])
   statement (M.with_storage i (M.int M.u32) inner) = storage i ∷ (body inner ++ [ close ])
@@ -82,5 +89,6 @@ code [] = []
 code ((id, f) ∷ rest) = routine id ∷ (body f.body ++ [ close ] ++ code rest)
 
 abbrev pub plan : Outcome (App × Unit) → List Hint
-plan (accepted (app, _)) = entry app.entry ∷ code app.code
+plan (accepted (app, _)) =
+    cond app.addressed [ addressable ] [] ++ entry app.entry ∷ code app.code
 plan _ = [ unsupported ]

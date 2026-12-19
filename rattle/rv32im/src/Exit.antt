@@ -83,6 +83,15 @@ mod _ {n : ℕ} (a : Encoded n) where
   pub loaded : some read.bits ≡ some n
   loaded = ap some read.same
 
+  -- A byte store consumes a full register but initializes only its low
+  -- byte. LBU followed by a local SW is then exactly `read` of this value.
+  abbrev pub byte_store : n < 256 → Encoded n
+  byte_store h = record {
+    bits = read.bits % 256;
+    same = rw read.same (mod-eq_of_lt h);
+    fits = a.fits;
+  }
+
   abbrev pub narrow : n < 256 → Encoded n
   narrow h = record {
     bits = bit_and read.bits 255 % modulus;

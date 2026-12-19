@@ -4,6 +4,8 @@ This experimental path compiles a single Rattle file to a little-endian
 RV32IM image for one hart on QEMU's `virt` board. It uses the
 [reference front end](../reference/README.md), Rattle's MIR semantics and
 AnTT. The self-hosted `rattle` compiler still targets x86-64 Linux.
+The [parity status](PARITY.md) records the remaining language, proof and
+runtime gaps.
 
 ## Build and run
 
@@ -26,6 +28,8 @@ python3 rv32.py examples/byte_length.rt -o ../build/rv32im/byte_length --input32
 python3 rv32.py examples/recursive_length.rt -o ../build/rv32im/recursive_length --input32 0xffffffff --expect 4 --run
 python3 rv32.py examples/contrast.rt -o ../build/rv32im/contrast --input32 0x80000000 --expect 130 --run
 python3 rv32.py examples/crc8_step.rt -o ../build/rv32im/crc8_step --input32 0x0031 --expect 0x97 --run
+python3 rv32.py examples/array_sum.rt -o ../build/rv32im/array_sum --expect 16 --run
+python3 rv32.py examples/borrowed_byte.rt -o ../build/rv32im/borrowed_byte --input32 0x89abcdef --expect 0xd3 --run
 ```
 
 The driver finds `antt/target/release/antt` or `antt` on PATH. Set `ANTT`
@@ -43,6 +47,8 @@ to override it. Building the self-hosted compiler is unnecessary.
 | [Same count, recursive](examples/recursive_length.rt) | 0 to 4 | 460 B | 208–720 B | 71, 135, 197, 259 or 321 |
 | [Contrast stretch](examples/contrast.rt) | 0 to 255 | 864 B | 384 B | 113, 139 or 186 |
 | [CRC-8/SMBUS update](examples/crc8_step.rt) | next CRC byte | 796 B | 304 B | 917 or 919 |
+| [Array mutation and sum](examples/array_sum.rt) | 16 | 2,036 B | 480 B | 873 |
+| [Borrowed word update](examples/borrowed_byte.rt) | `(x >> 24) ^ 90` | 844 B | 240 B | at most 201 |
 
 Counts start at the image's first instruction and include the exit store.
 They exclude the reset ROM and the parking loop. These are instruction
@@ -72,6 +78,66 @@ For symbolic inputs the bounds can be conservative: the checker considers
 all proved paths and budgets up to eight exit instructions for an unknown
 byte. They are upper bounds, not a promise that some input attains them.
 No output is published on a budget failure.
+
+## Addressable values
+
+The [addressed backend](src/Addressed.antt) handles fixed-size arrays,
+tuples, ordinary structs and enums using MIR's RV32 layouts. Aggregate
+arguments are copied by value; an aggregate return writes into a hidden,
+caller-owned result buffer. Shared and mutable references have real stack
+addresses. Array accesses check their bounds before computing an address.
+The array-sum example modifies a byte array and passes a shared reference
+to a loop-based helper.
+
+Byte and halfword stores preserve neighbouring bytes. The
+[decoder](src/Machine.antt) rejects uninitialized and misaligned reads.
+Frames are explicitly initialized, including padding, so no certificate
+assumes that RAM started at zero. This does not initialize source values:
+the MIR witness still rejects reads of uninitialized or expired storage.
+Each frame is aligned to 16 bytes, smaller than 2,048 bytes, and checked
+against the stack's lower bound before its first store.
+
+Closed and byte-input programs can use aggregates. The automatic word
+proof also handles scalar references, including mutable references across
+calls and references returned by helpers. Word-input aggregate values
+remain unsupported by the symbolic proof generator.
+
+## Source contracts
+
+The [contract interpreter](src/Contracts.antt) extracts main's clauses
+from the recorded source through Rattle's grammar. For example:
+
+```rattle
+#[total]
+fn main(x: u32) -> u8
+    ensures { result ≡ min x 255 }
+{
+    if x < 256 { x as u8 } else { 255 }
+}
+```
+
+Supported terms are natural-number literals, the entry parameter,
+`result`, `+`, `-`, `*`, `/`, `%`, `^`, `bit_and`, `bit_or`, `bit_xor`,
+`min` and `max`. Supported propositions use `≡`, `≢`, `<`, `≤`, `>`,
+`≥`, `×`, `⊎`, `→`, `⊤` and `⊥`, with parentheses and AnTT's spacing.
+Numerals can be decimal, hexadecimal, octal or binary, with underscores
+between digits. Subtraction is natural subtraction. `result` is available
+only in postconditions.
+
+The generated `contract` and `satisfies` theorems retain the original
+preconditions. Closed programs check their result, byte programs check
+every row, and word programs prove the postcondition on every symbolic
+path. A false postcondition rejects the build, even when it holds for the
+selected sample. Firmware safety and resource admission still cover every
+input, including inputs outside a narrower `requires`.
+
+Main can use `#[total]`, `#[never_panics]` and `#[partial]`; the admitted
+firmware always has a finite, non-faulting execution in the board model.
+Helper contracts and attributes, external specification/proof modules,
+quantifiers, signed specifications and contracts about reference state
+are unsupported. Unsupported clauses are rejected, rather than erased.
+This restricted interpreter is part of the trusted front end; it is not
+the native compiler's full AnTT contract elaborator.
 
 ## Supplying a byte at boot
 
@@ -153,6 +219,10 @@ The automatic proof covers a smaller fragment than byte input:
   can be widened to words for arithmetic. A condition returned by a
   helper can justify the caller's cast. For example, `if fits(x)` can
   refine `x` when `fits` tests `x <= 255`.
+- Shared and mutable references to scalars, including byte stores, calls
+  and returned references. Callees use the caller's actual MIR memory, and
+  a mutation remains visible after return. The pointer certificates keep
+  MIR provenance; expired storage cannot satisfy a load's proof obligation.
 
 Compare the [loop](examples/byte_length.rt) and
 [recursive](examples/recursive_length.rt) byte counters to see why the stack bound matters. The recursive image saves 36 bytes of
@@ -236,9 +306,18 @@ sequence of architectural steps and that its result is unique. The generated
 `refinement` theorem therefore quantifies over **every terminating execution
 of this ELF in that model**, without a fuel bound in its premise.
 
-This validates each image for its entire input domain. It establishes a
-permitted MIR execution, not freedom from faults on every MIR execution,
-proof of source contracts, or a general compiler theorem. The statement
+[Refinement.antt](src/Refinement.antt) additionally proves that every
+competing execution prefix has a halting suffix and cannot fault, and that
+no infinite sequence of architectural steps exists. The generated
+`execution`, `safety`, `termination`, `prefix_budget` and `stack_safe`
+theorems expose this evidence for every input and initial state. Every
+successor keeps sp aligned and in the stack region, and termination
+requires restoration of sp.
+
+This validates each image for its entire input domain and establishes its
+supported main postconditions. Its MIR connection establishes a permitted
+execution; it does not establish freedom from faults on every MIR execution
+or a general compiler theorem. The statement
 relies on the reference lowering, Rattle's semantics, AnTT (including its
 native extensions and any enabled cache), and the accuracy of this RV32
 subset and board model. The driver checks the ELF payload with GNU objcopy;
@@ -246,16 +325,17 @@ the actual QEMU loader, emulator and physical hardware are outside the proof.
 
 ## Target and limits
 
-- One file of plain functions with a zero-argument, byte-input or word-input entry
+- One file of functions and ordinary struct/enum declarations with a zero-argument, byte-input or word-input entry
   point returning `u8`, direct calls with up
   to eight arguments, recursion, conditionals, loops and integer matches.
   Values are `()`, `bool`, 8/16/32-bit signed or unsigned integers,
-  and 32-bit `isize`/`usize`. Strict overflow, invalid shifts, division
+  and 32-bit `isize`/`usize`, fixed arrays, tuples, structs, enums and
+  references. Strict overflow, invalid shifts, division
   by zero and out-of-range casts fault if executed.
-- No streaming I/O, standard library, allocator, user pointers, arrays,
-  structs, enums, statics, generics, floating point, atomics, threads,
+- No streaming I/O, standard library, allocator, raw user pointers,
+  statics, generics, floating point, atomics, threads,
   interrupts or peripheral APIs. The reference does not check borrowing,
-  moves or mutability. The driver rejects contracts, attributes and unsafe
+  moves or mutability. The driver rejects unsupported contracts, attributes and unsafe
   blocks; see [the reference's limitations](../reference/README.md#what-it-doesnt-check).
 - The upstream witness (also used for the selected word sample) searches up to 100 iterations per loop and 2,000
   MIR machine steps. The RV32 checker allows 100,000 instructions. AnTT
@@ -264,7 +344,8 @@ the actual QEMU loader, emulator and physical hardware are outside the proof.
   at most 64 KiB. The downward-growing stack occupies
   `[0x80010000, 0x80020000)`. Frames are 16-byte aligned and smaller
   than 2,048 bytes; the prologue checks the lower bound before any store.
-  Arguments use a0–a7 and results a0. This is an internal scalar calling
+  Arguments use a0–a7 and scalar results a0. An aggregate result consumes
+  a0 for its hidden buffer pointer. This is an internal calling
   convention, with no external linker or OS.
 - The stub writes `0x5555` for success, or `(status << 16) | 0x3333`
   for a nonzero result, to the QEMU virt test finisher at `0x100000`.

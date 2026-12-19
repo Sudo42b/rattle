@@ -1,6 +1,6 @@
 -- Deliberately faulty firmware. Each prefix would reach the finisher if
 -- the machine ignored the condition under test.
-from RattleRV32.Encode use addi, li, lw, sw
+from RattleRV32.Encode use addi, lbu, lh, li, lw, sb, sh, sw
 from RattleRV32.Machine use Initial, run, unknown
 from RattleReference.Prelude use List, [], none, some, ℕ, ◌++◌, ◌∷◌
 from std.Path use refl, ◌≡◌
@@ -60,3 +60,24 @@ past_top = refl
 
 pub illegal : run unknown (reset ++ [ 0 ] ++ pass) 6 ≡ none
 illegal = refl
+
+-- Partial stores define precisely their own bytes. A neighbouring byte or
+-- a whole word cannot be read until all requested bytes are initialized.
+pub partial_neighbour : run unknown
+    (frame ++ li 5 128 ++ [ sb 5 2 0, lbu 10 2 1, addi 2 2 16 ] ++ pass) 100 ≡ none
+partial_neighbour = refl
+
+pub partial_word : run unknown
+    (frame ++ li 5 128 ++ [ sb 5 2 0, lw 10 2 0, addi 2 2 16 ] ++ pass) 100 ≡ none
+partial_word = refl
+
+pub unaligned_halfword : run unknown
+    (frame ++ [ sw 0 2 0, lh 10 2 1, addi 2 2 16 ] ++ pass) 100 ≡ none
+unaligned_halfword = refl
+
+pub unaligned_store : run unknown
+    (frame ++ [ sh 0 2 1, addi 2 2 16 ] ++ pass) 100 ≡ none
+unaligned_store = refl
+
+pub partial_past_top : run unknown (reset ++ [ sb 0 2 0 ] ++ pass) 100 ≡ none
+partial_past_top = refl

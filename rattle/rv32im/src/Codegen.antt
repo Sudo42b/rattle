@@ -7,11 +7,12 @@ from RattleRV32.Assembler use
     Build, assemble, emit, function_label, go, label, mark, stack_low, stack_top, words
 from RattleRV32.Encode use addi, alu, imm, li, lw, over, sw
 from RattleRV32.Frontend use App
+use RattleRV32.Addressed as A
 from RattleRV32.Scalar use a0, compute, extend, read, scalar, sp, switch_bits, t0, t1, write
 from RattleRV32.Target use Entry, byte_input, closed, mailbox, word_input
 from RattleReference.Encoding.Numbering use never_type
 from RattleReference.Prelude use
-    List, Result, [], done, expect, for_each, get_elem?, invalid, length, numbered, require, ℕ, ◌*◌,
+    List, Result, [], done, expect, for_each, get_elem?, if◌then◌else◌, invalid, length, numbered, require, ℕ, ◌*◌,
     ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌∷◌
 
 abbrev frame_size : List M.Ty → ℕ
@@ -153,7 +154,7 @@ boot app = do
   emit 0x6f
   mark stop
   emit 0
-  for_each app.code (function stop)
+  for_each app.code (if app.addressed then A.function app stop else function stop)
 
 abbrev pub generate : App → Result (List ℕ)
 generate app = assemble (boot app)

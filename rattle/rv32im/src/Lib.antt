@@ -2,6 +2,7 @@
 
 pub mod Target
 pub mod Frontend
+pub mod Contracts
 pub mod Encode
 pub mod Assembler
 pub mod Scalar
@@ -10,6 +11,7 @@ pub mod Block
 pub mod Route
 pub mod Exit
 pub mod Codegen
+pub mod Addressed
 pub mod Machine
 pub mod Source
 pub mod Effects
@@ -29,5 +31,6 @@ pub mod Verify
 pub mod Inputs
 pub mod Parsing
 pub mod Execution
+pub mod Refinement
 pub mod Loader
 pub mod Tests
