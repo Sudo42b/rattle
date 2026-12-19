@@ -34,6 +34,7 @@ python3 rv32.py examples/word_array_sum.rt -o ../build/rv32im/word_array_sum --i
 python3 rv32.py examples/packet_bytes.rt -o ../build/rv32im/packet_bytes --input32 0x89abcdef --expect 0xd3 --run
 python3 rv32.py examples/tagged_byte.rt -o ../build/rv32im/tagged_byte --input32 0x89abcdef --expect 0x89 --run
 python3 rv32.py examples/halfword_packet.rt -o ../build/rv32im/halfword_packet --input32 0x89abcdef --expect 187 --run
+python3 rv32.py examples/indexed_bytes.rt -o ../build/rv32im/indexed_bytes --input32 0x89abcdef --expect 137 --run
 ```
 
 The driver finds `antt/target/release/antt` or `antt` on PATH. Set `ANTT`
@@ -57,6 +58,7 @@ to override it. Building the self-hosted compiler is unnecessary.
 | [Packet copy and borrowed field](examples/packet_bytes.rt) | high byte XOR 90, 211 at `0x89abcdef` | 2,448 B | 448 B | at most 595 |
 | [Tagged byte](examples/tagged_byte.rt) | high byte, 137 at `0x89abcdef` | 1,580 B | 256 B | at most 333 |
 | [Halfword packet](examples/halfword_packet.rt) | inverted high byte XOR second byte, 187 at `0x89abcdef` | 2,140 B | 464 B | at most 517 |
+| [Input-selected byte](examples/indexed_bytes.rt) | one of the input's four bytes, 137 at `0x89abcdef` | 1,804 B | 448 B | at most 439 |
 
 Counts start at the image's first instruction and include the exit store.
 They exclude the reset ROM and the parking loop. These are instruction
@@ -121,13 +123,23 @@ through aggregate copies and returns. The [halfword packet](examples/halfword_pa
 mutates one halfword through a borrowed array while preserving its neighbour,
 then proves its source postcondition for every input word.
 
-An array index must be constant on each symbolic path. Constant loop
-counters work; an arbitrary input-derived index is unsupported.
+An array index can depend on the input when its bounds can be proved,
+for example `bytes[(input & 3) as usize]` on a four-element array.
+The proof partitions the possible indices and checks every selected
+element; the firmware keeps its ordinary indexing code. Indices participate
+in the same 32-path limit as branches. Unknown bounds or too many paths
+reject the build. Constant loop counters also work.
 The [word array sum](examples/word_array_sum.rt) demonstrates an indexed
 loop. The [packet example](examples/packet_bytes.rt) returns a struct
 containing an array and mutates it through a borrowed field.
 [Tagged bytes](examples/tagged_byte.rt) checks both an empty variant and
 a variant carrying a byte for every word input.
+The [indexed byte example](examples/indexed_bytes.rt) passes an input-derived
+index and a borrowed array to a helper, with a source postcondition for all
+four choices. The [index lemmas](src/Index.antt) justify both MIR's selected
+field and the target register used for its bounds check and address calculation.
+Use a borrowed match (`match &items[index]`) for indexed enum elements,
+and dereference their borrowed fields in the selected arm.
 
 ## Source contracts
 
@@ -214,7 +226,7 @@ python3 rv32.py examples/clamp.rt -o ../build/rv32im/clamp --verify --input32 25
 
 The automatic proof covers a smaller fragment than byte input:
 
-- `u32`, `u16` and `u8` expressions with named locals and reassignment,
+- `u32`, `u16`, `u8` and 32-bit `usize` expressions with named locals and reassignment,
   returning a byte. Casts to smaller types must be exact.
   [Byte](src/Byte.antt) and [halfword](src/Half.antt) operations have their
   own overflow checks; a left shift discards high bits.
@@ -227,6 +239,7 @@ The automatic proof covers a smaller fragment than byte input:
   expressions or followed by a cast to `u8`. For example, `(x >= 0x80000000) as u8` returns 1 for the upper
   half of the word range and 0 otherwise. Integer `match` patterns lowered
   to these comparisons work too, including alternatives and wildcards.
+  Boolean results can also be cast to `u16`, `u32` and `usize`.
   Guards can use short-circuit `&&`, `||` and boolean `!`.
 - A branch can establish a lower or upper bound for later uses, e.g.
   `if x == 0 { 0 } else { (255u32 / x) as u8 }`. Proof size grows with
@@ -241,9 +254,9 @@ The automatic proof covers a smaller fragment than byte input:
   each shift reduces the upper bound by a factor of 256. After four
   shifts only zero is possible, so there are five paths to check. The
   firmware itself still contains the loop.
-- Direct [calls](src/Calls.antt), including bounded recursion and up to
+- Direct [calls](src/AggregateCalls.antt), including bounded recursion and up to
   eight arguments. The generator follows at most 32 nested calls.
-  Helpers can take and return `u32`, `u16`, `u8`, `bool` and `()`. Named bytes
+  Helpers can take and return `u32`, `u16`, `u8`, `usize`, `bool` and `()`. Named bytes
   and halfwords can be widened for arithmetic. A condition returned by a
   helper can justify the caller's cast. For example, `if fits(x)` can
   refine `x` when `fits` tests `x <= 255`.
@@ -252,9 +265,9 @@ The automatic proof covers a smaller fragment than byte input:
   a mutation remains visible after return. The pointer certificates keep
   MIR provenance; expired storage cannot satisfy a load's proof obligation.
 - Fixed-size nested aggregates with the same scalar/reference leaves,
-  aggregate calls and returns, enum tag checks and matches. Array indices
-  must be constant on each proved path. Full-word aggregate copies retain
-  their exact per-byte expressions, including across calls.
+  aggregate calls and returns, enum tag checks and matches. Input-derived
+  array indices need proved bounds and fit the path limit. Full-word aggregate
+  copies retain their exact per-byte expressions, including across calls.
 
 Compare the [loop](examples/byte_length.rt) and
 [recursive](examples/recursive_length.rt) byte counters to see why the stack bound matters. The recursive image saves 36 bytes of

@@ -26,6 +26,7 @@ pub mod AggregateCalls
 pub mod Calc
 pub mod Byte
 pub mod Half
+pub mod Index
 pub mod Invert
 pub mod Plan
 pub mod Words

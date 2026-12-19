@@ -47,6 +47,7 @@ jobs:
           python3 rv32.py examples/packet_bytes.rt -o ../build/rv32im/packet_bytes --input32 0x89abcdef --expect 211 --no-cache --run
           python3 rv32.py examples/tagged_byte.rt -o ../build/rv32im/tagged_byte --input32 0x89abcdef --expect 137 --no-cache --run
           python3 rv32.py examples/halfword_packet.rt -o ../build/rv32im/halfword_packet --input32 0x89abcdef --expect 187 --no-cache --run
+          python3 rv32.py examples/indexed_bytes.rt -o ../build/rv32im/indexed_bytes --input32 0x89abcdef --expect 137 --no-cache --run
       - uses: actions/upload-artifact@v4
         with:
           name: rv32im-checked-firmware

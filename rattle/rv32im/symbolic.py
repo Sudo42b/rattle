@@ -22,6 +22,7 @@ use RattleRV32.Calls as D
 use RattleRV32.AggregateCalls as D2
 use RattleRV32.Exit as Exit
 use RattleRV32.Half as Half
+use RattleRV32.Index as Q
 from RattleRV32.Inputs use permitted
 from RattleRV32.Machine use Initial, Report, run, supply
 use RattleRV32.Invert as I
@@ -444,6 +445,7 @@ class Builder:
         self.route = []
         self.math = ["  abbrev v0 : C.Number", "  v0 = C.input x hx"]
         self.contract_lemmas = []
+        self.indices = 0
         self.answer = ["    let v0 = x in"]
         self.steps = ["    let m = P.extract (P.lookup (lower source tt)) found in",
                       "    let e = P.env m in", "    let initial = P.start x in"]
@@ -613,7 +615,51 @@ class Builder:
     def location(self, p):
         return self.locations.get(p, (p, 0))
 
-    def locate(self, node):
+    def index(self, local, count):
+        original = value = self.values[local]
+        if value.constant is not None:
+            return value.constant, "refl", None
+        if value.kind != "u32" or value.cap > count:
+            raise Unsupported("cannot prove array index in bounds for every word input")
+        # Split the proof on the index, without adding branches to the image.
+        # Every possible value still needs its MIR and target certificate.
+        while value.minimum + 1 < value.cap:
+            n = value.minimum
+            name = self.number(str(n), f"C.literal {n} omega")
+            test, _ = self.condition("eq", value, Value(name, n + 1, n, minimum=n))
+            value = self.values[local]
+            if test == "true":
+                break
+        n = value.minimum
+        equation = f"index{self.indices}"
+        self.indices += 1
+        self.math.extend(["", f"  {equation} : {original.name}.n ≡ {n}",
+                          f"  {equation} = grind_qf ({value.name}.below)"])
+        self.contract_lemmas.append(equation)
+        return n, equation, original
+
+    def canonical_index(self, value, n, equation, count, pc):
+        # Stop just after the actual LW into t1, before the bounds branch.
+        # Installing the proved value changes only that written register.
+        for at in range(pc - 1, -1, -1):
+            inst = self.words[at]
+            if inst & 127 == 0x03 and inst >> 7 & 31 == 6:
+                break
+        else:
+            raise Unsupported("cannot locate the array index load")
+        arrived = count - (pc - at - 2)  # The intervening trap JAL is skipped.
+        if arrived < self.executed:
+            raise Unsupported("array index load precedes the current target cursor")
+        before, after = f"beforeindex{self.indices}", f"afterindex{self.indices}"
+        self.route.extend([
+            f"    let {before} = R.forward {self.path} {arrived - self.executed} refl in",
+            f"    let {after} = Q.canonical {before} 6 {n} refl",
+            f"      (Q.same {before}.cursor 6 {value.name}.n {n} {value.register()} {equation}) in",
+        ])
+        self.executed = arrived
+        self.path = after
+
+    def locate(self, node, at):
         if len(node) != 1:
             raise Unsupported("malformed MIR place")
         stmt, = node
@@ -625,19 +671,22 @@ class Builder:
             shape = shape_of(stmt.parts[0])
             if p is None or shape is None:
                 raise Unsupported("unsupported borrowed value")
-            return p, shape
-        p, shape = self.locate(stmt.parts[0])
+            return p, shape, None
+        parent = f"(Q.parent {at})"
+        p, shape, located = self.locate(stmt.parts[0], parent)
+        equation, dynamic = "refl", None
         if stmt.op == "member":
             variant, index = stmt.args
         elif stmt.op == "item":
             variant = 0
-            value = self.values[stmt.args[0]]
-            if value.constant is None:
-                raise Unsupported("symbolic array indices need a constant on each proved path")
-            index = value.constant
+            if shape.kind != "aggregate" or not shape.variants:
+                raise Unsupported("array index requires an aggregate layout")
+            index, equation, dynamic = self.index(stmt.args[0], len(shape.variants[0]))
             # These are the actual multiply and add used to locate the
             # element. R.forward checks them with the intervening code.
-            next(self.instructions)
+            count, pc = next(self.instructions)
+            if dynamic is not None:
+                self.canonical_index(dynamic, index, equation, count, pc)
             next(self.instructions)
         else:
             raise Unsupported("unsupported MIR place")
@@ -649,7 +698,21 @@ class Builder:
         root, earlier = self.location(p)
         moved = self.bind(f"offset_by {p} {offset}")
         self.locations[moved] = (root, earlier + offset)
-        return moved, child
+        if located is not None or dynamic is not None:
+            own = f"(G.own {self.env}.base (Q.place_type {self.env}.base {at}))"
+            here = located or "(λ next. refl)"
+            prefix = f"{self.env}.base {self.state}.locals {parent}"
+            if stmt.op == "member":
+                container = f"(G.own {self.env}.base (Q.place_type {self.env}.base {parent}))"
+                located = (f"(Q.field {prefix} {variant} {index} {p} {container} {moved} {own} "
+                           f"{here} (λ next. refl))")
+            else:
+                value = dynamic or self.values[stmt.args[0]]
+                source = (f"(Q.read_index {self.env}.base {self.state}.locals {stmt.args[0]} "
+                          f"{value.name}.n {index} refl {equation})")
+                located = (f"(Q.item {prefix} {stmt.args[0]} {index} {p} {own} "
+                           f"{len(shape.variants[0])} {moved} {own} {source} {here} (λ next. refl))")
+        return moved, child, located
 
     def stored(self, value):
         if value.kind == "aggregate":
@@ -725,20 +788,24 @@ class Builder:
         evaluated = "refl"
         if op in {"writing", "reading", "pointing", "reading_tag"}:
             i, = args
-            p, shape = self.locate(stmt.parts[0])
+            at = f"(Q.place_of {source})"
+            p, shape, located = self.locate(stmt.parts[0], at)
             if op == "writing":
                 value = self.values[i]
                 cell = value.as_cell()
                 self.store_memory(p, shape, self.stored(value))
                 return self.step(f"G.save {self.env} {self.state} (G.place_at {source}) {i} {p} {cell} "
-                                 "refl (λ next. refl) refl refl (refl, refl)")
+                                 f"refl {located or '(λ next. refl)'} refl refl (refl, refl)")
             if op == "pointing":
                 value = Value(p, WORDS, kind="pointer", pointer=p, address=self.location(p),
                               raw=self.layout(i).raw)
                 self.pointers[i] = p
                 self.values[i] = value
+                proof = (f"(Q.points {self.env}.base {self.state}.locals {at} {p} "
+                         f"(G.own {self.env}.base (Q.place_type {self.env}.base {at})) {located})"
+                         if located else "refl")
                 return self.step(f"G.set {self.env} {self.state} {i} (G.rhs {source}) {self.typed_cell(value, i)} "
-                                 "refl refl refl refl refl")
+                                 f"refl refl refl {proof} refl")
             value = self.load_memory(p, shape)
             if op == "reading_tag":
                 self.tag_path(shape, value.variant)
@@ -747,9 +814,13 @@ class Builder:
                 self.values[i] = result
                 start, size = shape.tag
                 at = self.bind(f"offset_by {p} {start}")
+                place = f"(Q.place_of {source})"
+                proof = (f"(Q.tags {self.env}.base {self.state}.locals {place} {p} "
+                         f"(G.own {self.env}.base (Q.place_type {self.env}.base {place})) _ {located} refl)"
+                         if located else "refl")
                 return self.step(f"G.read_value {self.env} {self.state} {i} (G.rhs {source}) "
                                  f"{self.typed_cell(result, i)} {at} {size} (G.tag_align {size}) _ "
-                                 "refl refl refl refl refl (refl, refl) refl")
+                                 f"refl refl refl {proof} refl (refl, refl) refl")
             if value.kind == "aggregate":
                 value = self.make_aggregate(i, shape, value.variant, value.fields)
             if value.kind == "pointer":
@@ -759,8 +830,10 @@ class Builder:
                 self.pointers[i] = value.pointer
             cell = self.typed_cell(value, i)
             same = f"(G.agree {shape.size} _ _ {self.equal_bytes(shape.size)})"
+            proof = (f"(Q.loads {self.env}.base {self.state}.locals {at} {p} {cell} {located} refl refl)"
+                     if located else "refl")
             return self.step(f"G.fetch {self.env} {self.state} {i} (G.load_place (G.rhs {source})) "
-                             f"{p} {cell} refl refl refl refl (refl, refl) {same}")
+                             f"{p} {cell} refl refl refl {proof} (refl, refl) {same}")
         if op == "size_literal":
             i, j = args
             name = self.number(str(j), f"C.literal {j} omega")
@@ -1114,7 +1187,8 @@ class Builder:
         elif op in {"widen", "size_widen", "from_half"}:
             v = self.values[j]
             value = replace(v.loaded(), kind="u32")
-            proof = f"(G.cast_wide M.{v.kind} {v.name}.n (C.small {v.name}))"
+            proof = "refl" if v.kind == "bool" else (
+                f"(G.cast_wide M.{v.kind} {v.name}.n (C.small {v.name}))")
             return self.cast(i, j, value, "(M.int M.u32)", proof, source)
         elif op == "to_half":
             v = self.values[j]

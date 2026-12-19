@@ -8,10 +8,10 @@ library and Linux runtime.
 | Capability | RV32IM status | x86 comparison |
 | --- | --- | --- |
 | Integer code and control flow | 8/16/32-bit integers, booleans, loops, matches, direct calls and recursion | The native compiler also supports wider integers, floating point and SIMD |
-| Addressable data | Stack arrays, tuples, ordinary structs and enums, aggregate arguments and returns; universal word proofs include nested aggregates with `u8`/`u16`/`u32`/`bool`/unit/reference leaves | Native support includes the broader language and library types and general indexing |
+| Addressable data | Stack arrays, tuples, ordinary structs and enums, aggregate arguments and returns; universal word proofs include nested aggregates with `u8`/`u16`/`u32`/`bool`/unit/reference leaves and bounded input-derived indices | Native support includes the broader language and library types and general indexing |
 | References | Shared and mutable references to scalars, aggregates, fields and array elements; universal word proofs include calls and returned references | The reference front end does not supply the native borrow/move checker and its generated safety proofs |
 | Source contracts | A source-bound natural-number fragment of main's `requires`/`ensures`; main's termination attributes | Native contracts include arbitrary AnTT specifications, helper contracts, loop invariants, models and proof modules |
-| Input coverage | Closed programs and every byte; symbolic proofs for every word in the supported scalar, reference and aggregate fragment; indices must be constant per path | Native verification is modular and is not limited to these entry signatures or a bounded path expansion |
+| Input coverage | Closed programs and every byte; symbolic proofs for every word in the supported scalar, reference and aggregate fragment; branches and selected array indices share a 32-path limit | Native verification is modular and is not limited to these entry signatures or a bounded path expansion |
 | Executable safety and termination | Every admitted image has a finite checked decoder execution for every admitted input and every initial register/stack content; competing prefixes cannot fault or continue indefinitely | The native backend has a general refinement theorem, including infinite executions and fairness |
 | MIR connection | Each admitted target result has a permitted linked MIR execution | The native theorem requires verified MIR and preserves its claims; RV32 has no general compiler correctness theorem or universal MIR safety proof |
 | Resource bounds | Checked instruction and peak-stack bounds for every input | The native theorem permits stack exhaustion at calls and does not bound execution time; the RV32 bounds apply only to its smaller admitted fragment |
@@ -28,7 +28,7 @@ Boolean-to-proposition lemmas and generated certificates do not prove that
 this parser agrees with AnTT on every possible source expression.
 
 The next substantial parity work is native compiler and proof-pipeline
-integration, broader symbolic integer proofs and input-dependent indexing,
+integration, signed and wider symbolic integer proofs and general indexing,
 then support for the library's types, generics, traits and runtime. A board
 runtime is a separate piece of that work. The [integration suite](test_rv32.py) exercises the
 currently supported boundaries, including rejection and certificate

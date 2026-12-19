@@ -1,0 +1,21 @@
+fn read_byte(bytes: &[u8; 4], index: usize) -> u8 {
+    bytes[index]
+}
+
+#[total]
+fn main(input: u32) -> u8
+    ensures {
+        (bit_and input 3 ≡ 0 → result ≡ input % 256) ×
+        (bit_and input 3 ≡ 1 → result ≡ input / 256 % 256) ×
+        (bit_and input 3 ≡ 2 → result ≡ input / 65536 % 256) ×
+        (bit_and input 3 ≡ 3 → result ≡ input / 2 ^ 24)
+    }
+{
+    let bytes = [
+        (input & 255) as u8,
+        ((input >> 8) & 255) as u8,
+        ((input >> 16) & 255) as u8,
+        (input >> 24) as u8,
+    ];
+    read_byte(&bytes, (input & 3) as usize)
+}

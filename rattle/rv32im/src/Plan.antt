@@ -139,12 +139,16 @@ value i (M.cast _ (M.int M.u16) (M.copy j)) = to_half i j
 value i (M.cast (M.int M.u16) (M.int M.u32) (M.copy j)) = from_half i j
 value i (M.cast (M.int M.u16) M.usize (M.copy j)) = from_half i j
 value i (M.cast M.bool (M.int M.u8) (M.copy j)) = predicate i j
+value i (M.cast M.bool (M.int M.u32) (M.copy j)) = widen i j
+value i (M.cast M.bool M.usize (M.copy j)) = size_widen i j
 value i (M.binary op (M.int M.u8) (M.copy j) (M.copy k)) = operation op i j k
 value i (M.binary op (M.int M.u32) (M.copy j) (M.copy k)) = operation op i j k
 value i (M.binary op (M.int M.u16) (M.copy j) (M.copy k)) = operation op i j k
 value i (M.binary op M.usize (M.copy j) (M.copy k)) = operation op i j k
 value i (M.cast M.usize (M.int M.u8) (M.copy j)) = size_narrow i j
 value i (M.cast M.usize (M.int M.u32) (M.copy j)) = size_widen i j
+value i (M.cast (M.int M.u32) M.usize (M.copy j)) = size_widen i j
+value i (M.cast (M.int M.u8) M.usize (M.copy j)) = size_widen i j
 value _ _ = unsupported
 
 abbrev arguments : List M.Operand → List Hint

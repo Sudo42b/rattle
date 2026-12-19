@@ -332,6 +332,8 @@ class FirmwareTests(unittest.TestCase):
             ("((h | 255) >> 8) as u8", 137),
             ("(h >= 32768) as u8", 1),
             ("let bit = (h >= 32768) as u16; bit as u8", 1),
+            ("(h >= 32768) as u32 as u8", 1),
+            ("(h >= 32768) as usize as u8", 1),
         ]
         for body, expected in cases:
             with self.subTest(body=body):
@@ -404,6 +406,127 @@ class FirmwareTests(unittest.TestCase):
         self.build(source, "--input32", "0xff000000", "--max-stack", str(stack - 1),
                    error="exceeds --max-stack")
         self.assertEqual(before, (self.out / "firmware.elf").read_bytes())
+
+    def test_word_input_derived_indices(self):
+        cases = [
+            ("""fn main(input: u32) -> u8 {
+                let bytes = [10u8, 20, 30, 40]; bytes[(input & 3) as usize]
+            }""", 40),
+            ("""fn main(input: u32) -> u8 {
+                let bytes = [10u8, 20, 30, 40]; let index = (input & 3) as u8;
+                bytes[index as usize]
+            }""", 40),
+            ("""fn main(input: u32) -> u8 {
+                let bytes = [20u8, 40]; bytes[(input & 1 != 0) as usize]
+            }""", 40),
+            ("""fn main(input: u32) -> u8 {
+                let bytes = [10u8, 20, 30, 40];
+                if input < 4 { bytes[input as usize] } else { 0 }
+            }""", 40),
+            ("""fn main(input: u32) -> u8 {
+                let bytes = [[10u8, 20], [30, 40]];
+                bytes[(input & 1) as usize][((input >> 1) & 1) as usize]
+            }""", 40),
+            ("""struct Pair { first: u8, second: u8 }
+                fn main(input: u32) -> u8 {
+                    let pairs = [Pair { first: 10, second: 20 }, Pair { first: 30, second: 40 }];
+                    pairs[(input & 1) as usize].second
+                }""", 40),
+            ("""struct Packet { bytes: [u8; 4] }
+                fn main(input: u32) -> u8 {
+                    let packet = Packet { bytes: [10, 20, 30, 40] };
+                    packet.bytes[(input % 4) as usize]
+                }""", 40),
+            ("""enum Byte { Empty, Value(u8) }
+                fn main(input: u32) -> u8 {
+                    let bytes = [Byte::Empty, Byte::Value(40)];
+                    match &bytes[(input & 1) as usize] { Byte::Empty => 0, Byte::Value(value) => *value }
+                }""", 40),
+            ("""fn main(input: u32) -> u8 {
+                let mut bytes: [u8; 2]; let index = (input & 1) as usize;
+                bytes[index] = 7; bytes[index]
+            }""", 7),
+        ]
+        for source, expected in cases:
+            with self.subTest(source=source):
+                message = self.build(source, "--input32", "3", "--expect", str(expected), "--run")
+                stats = re.search(r"(\d+) bytes of stack, (\d+) instructions", message)
+                self.check_raw_boot(expected, *map(int, stats.groups()), 3)
+
+    def test_word_input_derived_borrows(self):
+        cases = [
+            ("""fn read(bytes: &[u8; 4], index: usize) -> u8 { bytes[index] }
+                fn main(input: u32) -> u8 {
+                    let bytes = [10u8, 20, 30, 40]; read(&bytes, (input & 3) as usize)
+                }""", 40),
+            ("""fn flip(byte: &mut u8) { *byte = *byte ^ 90; }
+                fn main(input: u32) -> u8 {
+                    let mut bytes = [10u8, 20, 30, 40]; let index = (input & 3) as usize;
+                    flip(&mut bytes[index]); bytes[index] ^ bytes[0]
+                }""", 120),
+            ("""fn flip(words: &mut [u16; 2], index: usize) { words[index] = !words[index]; }
+                fn main(input: u32) -> u8 {
+                    let mut words = [(input >> 16) as u16, (input & 65535) as u16];
+                    flip(&mut words, (input & 1) as usize);
+                    ((words[0] >> 8) ^ (words[1] >> 8)) as u8
+                }""", 187),
+        ]
+        for source, expected in cases:
+            with self.subTest(source=source):
+                message = self.build(source, "--input32", "0x89abcdef", "--expect", str(expected), "--run")
+                stats = re.search(r"(\d+) bytes of stack, (\d+) instructions", message)
+                self.check_raw_boot(expected, *map(int, stats.groups()), 0x89abcdef)
+
+    def test_word_input_derived_index_faults(self):
+        for source, error in [
+            ("""fn main(input: u32) -> u8 {
+                let bytes = [7u8, 8]; bytes[input as usize]
+            }""", "cannot prove array index in bounds"),
+            ("""fn main(input: u32) -> u8 {
+                let bytes = [7u8, 8]; bytes[(input & 3) as usize]
+            }""", "cannot prove array index in bounds"),
+            ("""fn main(input: u32) -> u8 {
+                let mut bytes: [u8; 2]; bytes[0] = 7; bytes[(input & 1) as usize]
+            }""", "cannot construct a word proof"),
+            ("""fn main(input: u32) -> u8 {
+                let bytes = [7u8; 33]; bytes[(input % 33) as usize]
+            }""", "exceeds 32 symbolic paths"),
+        ]:
+            with self.subTest(source=source):
+                self.build(source, "--input32", "0", error=error)
+                self.assertFalse(self.out.exists())
+
+    def test_word_input_derived_index_certificate(self):
+        source = """fn main(input: u32) -> u8 {
+            let bytes = [10u8, 20, 30, 40]; bytes[(input & 3) as usize]
+        }"""
+        self.build(source, "--input32", "3", "--expect", "40", "--run")
+        path = self.out / "proof/src/Lib.antt"
+        proof = path.read_text()
+        altered, count = re.subn(r"(Q\.canonical beforeindex\d+ 6 )0", r"\g<1>1", proof, count=1)
+        self.assertEqual(count, 1)
+        path.write_text(altered)
+        # The selected input uses the final element. The wrong first-element
+        # certificate must still be rejected by the independent checker.
+        with self.assertRaises(rv32.Error):
+            rv32.antt(self.out / "proof", "check", rv32.MODULE, cold=True)
+
+    def test_word_input_derived_index_example(self):
+        source = (rv32.HERE / "examples/indexed_bytes.rt").read_text()
+        message = self.build(source, "--input32", "0x89abcdef", "--expect", "137", "--run")
+        stats = re.search(r"(\d+) bytes of stack, (\d+) instructions", message)
+        self.check_raw_boot(137, *map(int, stats.groups()), 0x89abcdef)
+        original = (self.out / "firmware.elf").read_bytes()
+        bounds = re.search(r"bounds: (\d+) stack bytes / (\d+) instructions", message)
+        stack, instructions = map(int, bounds.groups())
+        for word in [0, 1, 2, 3, 0xffffffff, 0x11223302, 0x89abcded]:
+            expected = word >> (8 * (word & 3)) & 255
+            self.build(source, "--input32", str(word), "--expect", str(expected), "--run", "--verify")
+            self.assertEqual(original, (self.out / "firmware.elf").read_bytes())
+        self.build(source, "--input32", "0", "--max-instructions", str(instructions - 1), error="exceeds limit")
+        self.assertEqual(original, (self.out / "firmware.elf").read_bytes())
+        self.build(source, "--input32", "0", "--max-stack", str(stack - 1), error="exceeds --max-stack")
+        self.assertEqual(original, (self.out / "firmware.elf").read_bytes())
 
     def test_unsupported_contracts_are_rejected(self):
         for source in [
