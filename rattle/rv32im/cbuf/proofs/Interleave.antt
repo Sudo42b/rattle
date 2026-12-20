@@ -8,7 +8,7 @@ from QueueProof.Harness use
 from QueueProof.Queue use Ring, contents, fifo, head, next_ring, pop, push
 from RattleRV32.Machine use Initial, State, advance, next, register, start, unknown
 from native.Bool use eqb
-from std.Bool use Bool, cond, not, true
+from std.Bool use Bool, cond, false, not, true
 from std.List use List, [], ◌∷◌
 from std.Option use Option, get_or, none, some
 
@@ -68,9 +68,11 @@ sample s (some (some c, (some p, some h, some t, some a, _, _, _, some o))) =
     (s.pc, get_or head 256, get_or byte 256, p, c, h, t, a, o)
 sample _ _ = (0, 0, 0, 0, 0, 0, 0, 0, 0)
 
-abbrev pub demo : List Sample
-demo = cuts sample 401 unknown.registers true 12
-    (invoke unknown (pc true) 12 0 0 (λ _. 0xa5) 99)
+-- The independent debugger also needs both resolved entry addresses.
+abbrev pub demo : ℕ × ℕ × List Sample
+demo = (pc true, pc false,
+    cuts sample 401 unknown.registers true 12
+      (invoke unknown (pc true) 12 0 0 (λ _. 0xa5) 99))
 
 abbrev pub copies : ℕ → Trial → List Trial
 copies zero _ = []

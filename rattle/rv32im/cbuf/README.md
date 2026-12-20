@@ -50,7 +50,8 @@ image certificate `proof/`, the function and interruption proofs `queue/`,
 and `cuts.csv`. Both images are 12,612 bytes; the example takes 6,245
 instructions and 1,968 bytes of stack. To rebuild and compare every
 artifact, run `python3 -B cbuf/demo.py --verify`. Use `-o DIR` to choose
-the output directory.
+the output directory. QEMU must support `-gdb stdio`; this is included in
+the Debian/Ubuntu packages. No GDB executable or network listener is needed.
 
 ## Use the queue
 
@@ -127,6 +128,23 @@ Changing the compiler or library can require a new proof even if the
 algorithm is unchanged. Python builds the example, swaps the two lines
 for the control and displays the concrete trace. The kernel checks the
 theorems independently of those summaries.
+
+## Replay with QEMU's debugger
+
+The same command also [single-steps the two ELFs](single_step.py) using
+QEMU's GDB remote protocol over pipes. For every cut, the driver snapshots
+the interrupted registers and PC, runs the other function to a breakpoint
+at return, and restores just the saved registers and PC. It keeps the
+writes to RAM. To try the next cut it rolls back the entire experiment,
+then advances A by one instruction.
+
+The driver checks both serial orders using a separate Python model. It
+replays all 9,796 schedules per build with concrete data, and compares
+all 329 rows of each empty-push trace with AnTT, including the paused PC.
+The correct image has zero non-serial outcomes. The swapped version has
+260: the same 65 cuts at each of the four empty positions. This provides
+a second implementation of instruction execution; QEMU is outside the
+AnTT proof.
 
 ## Relation to CS240LX
 

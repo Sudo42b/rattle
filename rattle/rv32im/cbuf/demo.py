@@ -15,6 +15,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 import rv32
+import single_step
 
 DEFAULT = rv32.HERE.parent / "build/rv32im/cbuf"
 STORES = "    q.data[slot] = value;\n    q.head = next;"
@@ -33,19 +34,23 @@ def project(path):
 def trace(work, early, cold):
     """Display an example from the same AnTT stepper. No Python ISA model."""
     result = rv32.antt(work, "nf", "-j", "2", "--whole", "src/Interleave.antt", "demo", cold=cold)
-    rows = result.split(" ∷ ")
+    match = re.fullmatch(r"\((\d+), (\d+), (.+)\)", result, re.S)
+    if not match:
+        raise rv32.Error("missing queue function entries")
+    push, pop = int(match[1]), int(match[2])
+    rows = match[3].split(" ∷ ")
     if rows.pop() != "[]" or not rows:
         raise rv32.Error("missing instruction trace")
     report = io.StringIO()
     writer = csv.writer(report, lineterminator="\n")
     writer.writerow(COLUMNS)
     failures = []
-    pcs = []
+    samples = []
     for cut, row in enumerate(rows):
         if not re.fullmatch(r"\(\d+(?:, \d+){8}\)", row):
             raise rv32.Error(f"invalid trace row {cut}: {row[:120]}")
         pc, head, slot, *final = map(int, row[1:-1].split(", "))
-        pcs.append(pc)
+        samples.append((pc, head, slot, *final))
         # From empty, pop can fail without touching 99, or consume 12.
         if final == [1, 0, 1, 0, 12, 99]:
             outcome = "empty"
@@ -63,8 +68,9 @@ def trace(work, early, cold):
     if failures:
         first, last = failures[0], failures[-1]
         summary += (f"; cuts {first}..{last}: pushed 12, popped 0xa5"
-                    f"\n  head published at {pcs[first - 1]:#x}, payload stored at {pcs[last]:#x}")
-    return report.getvalue().encode(), summary
+                    f"\n  head published at {samples[first - 1][0]:#x}, payload stored at {samples[last][0]:#x}")
+    stepped = single_step.check(work.parent / "firmware.elf", push, pop, samples, early)
+    return report.getvalue().encode(), f"{summary}\n  {stepped}"
 
 
 def build(stage, output, source, early, cold):
