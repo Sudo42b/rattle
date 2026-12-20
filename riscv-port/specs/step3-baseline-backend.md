@@ -1,0 +1,47 @@
+# 3단계: baseline 생성기를 RISC-V로 포팅
+
+상태: **계획**. 2단계 2.4(`Subset`)와 2.5(AnTT 모델)가 끝나야 착수할 수 있다.
+
+## 목표
+
+MIR을 rv64 기계어로 내리는 baseline 생성기를 만들고, x86 baseline과 같은 형태의 정리(`IsCompiled`)를 rv64 모델 위에서 증명한다.
+
+## 근거 사실
+
+| 사실 | 근거 |
+|---|---|
+| baseline은 MIR을 x86-64로 한 번에 컴파일하고 모든 값을 frame에 둔다. 제네릭 함수는 복사본 하나가 표를 읽는다. 다른 두 생성기가 거절한 것을 맡고, 모든 수준의 thunk와 static도 쓴다 | `rattle/compiler/backend/codegen/baseline/README.md` |
+| `proved_only`일 때 `compile`이 내는 코드는 `IsCompiled`를 만족한다. 언제 거절하는지에 대한 계약은 없다 | 같은 README "What is proved" |
+| baseline 폴더 구성: `refinement/`(ABI `specs/Convention`, MIR 각 부분이 받는 코드 `specs/Internal`, 그 코드가 MIR을 refine한다는 증명), `src/`·`specs/`·`proofs/`(생성기와 그 코드를 쓴다는 증명, `specs/Compiled`부터 읽음), `tests/` | 같은 README 표 |
+| `baseline/refinement/specs/`의 파일: `Convention`, `Host`, `Instructions`, `Interface`, `Internal`, `Lemmas`, `Lib`, `Linking` (`.antt`) | `ls` 결과 |
+| x86 쪽 공용 부분: `rattle/compiler/backend/x86/`의 `assembler`, `encode`, `inst`, `machine`, `support`, `theory` | `ls` 결과 |
+| `compiler/backend/x86/theory/performs`가 각 `Inst`를 모델에 묶어 두므로, 백엔드는 숫자 위의 함수인 `exec`만 다룬다 | `rattle/compiler/backend/refinement/x86/README.md` "Big ideas" |
+| 백엔드가 쓰는 규칙은 하나다: `refinement/x86/lemmas/Execute.antt` | 같은 README "Reading order" |
+| Rattle 코드를 쓰기 전에 `skills/rattle/SKILL.md`, AnTT는 `skills/antt/SKILL.md`를 읽어야 한다 | `AGENTS.md` |
+| 컴파일러 빌드에 4~6시간, 32 GiB 메모리가 필요하다 | `rattle/README.md` 31행, 55행 |
+
+## 미확인 (착수 전에 확인)
+
+| 항목 | 확인 방법 |
+|---|---|
+| baseline `src/`·`specs/` 중 x86에 직접 묶인 파일과 아닌 파일의 정확한 목록 | 각 파일의 import에서 `x86`, `X86` 경로 추적 |
+| `Convention`(ABI)이 x86 레지스터 이름에 직접 의존하는 범위 | `baseline/refinement/specs/Convention.antt` 정독 |
+| 빌드 시스템(Bazel)에 타깃을 추가하는 방법 | `rattle/BUILD.bazel`, `rattle/bazel/`, `MODULE.bazel` 정독 |
+| 32 GiB 이상 빌드 장비 확보 여부 | 사용자 확인 |
+
+## 하위 작업 (계획)
+
+| ID | 작업 | 완료 조건 |
+|---|---|---|
+| 3.1 | 빌드 장비에서 x86 기준 컴파일러를 그대로 빌드 | `rattle/build/rattle` 생성, 예제 하나 실행 |
+| 3.2 | 위 미확인 항목 확인 후 이 spec 갱신 | 파일 목록이 "x86 의존 / 무관"으로 나뉜 표 |
+| 3.3 | `backend/riscv/`에 `inst`, `encode`, `machine`, `theory/performs`에 해당하는 rv64 버전 작성 (2.4 `Subset` 범위) | 각 `Inst`의 `exec`와 모델의 일치 정리가 `antt check` 통과 |
+| 3.4 | rv64 `Convention` 작성. RISC-V psABI(LP64D)를 근거로 삼고, 근거 문서와 절 번호를 파일에 적는다 | 문서 근거가 붙은 ABI 정의 |
+| 3.5 | baseline 생성기의 rv64 판: MIR 각 부분 → rv64 코드 (`Internal`에 해당) | 생성기 빌드 성공 |
+| 3.6 | 3.5가 MIR을 refine한다는 증명 (`IsCompiled`의 rv64 판) | `antt check` 통과 |
+| 3.7 | 생성 코드를 1단계 Lean 에뮬레이터와 실제 rv64 하드웨어(또는 QEMU)에서 실행해 MIR 인터프리터와 비교 | 테스트 결과 기록 |
+
+## 범위 밖
+
+- quick, O3 생성기
+- 벡터, 원자 연산 중 2.4 `Subset`에 없는 것
