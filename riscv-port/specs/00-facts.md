@@ -67,9 +67,9 @@
 | 사실 | 근거 |
 |---|---|
 | Sail 모델은 확장별 모듈로 나뉘어 있다 (`I`, `A`, `M`, `FD`, `C`, `V`, `H`, `Zicsr` 등) | sail-riscv `model/riscv.sail_project` |
-| `postlude` 모듈은 `FD_instructions`, `H_insts`, `Zicfiss_insts`, `Zicbom_insts`, `Zaamo`, `Zalrsc` 등을 `requires`로 요구한다 | `model/riscv.sail_project` 621행 |
+| (HEAD `63268e3e` 기준) `postlude` 모듈은 `FD_instructions`, `H_insts`, `Zicfiss_insts`, `Zicbom_insts`, `Zaamo`, `Zalrsc` 등을 `requires`로 요구한다 | `model/riscv.sail_project` 621행 |
 | 따라서 모듈 선택만으로 H, Zicfiss 등을 빼고 rv64g만 담은 모델을 만들 수는 없다 | 위 621행의 `requires` 목록 |
-| Lean 출력 대상은 `generated_lean_<arch>`와 `generated_lean_executable_<arch>`다 | `model/CMakeLists.txt` 494~495행 |
+| Lean 출력 대상은 `generated_lean_<arch>`와 `generated_lean_executable_<arch>`다 | `model/CMakeLists.txt` 493~494행 (HEAD `63268e3e`) |
 | Lean 에뮬레이터 README가 쓰는 모듈 목록: `H;Zca;Zicbom_insts;Zicboz;Zicsr_insts;Zicfiss_regs;Zimop;Zaamo;Zicntr;Zkr;Sscofpmf;Zihpm;Ssqosid;postlude` | `lean_emulator/README.md` |
 
 ## 0.7 Open Rattle (커뮤니티 fork)

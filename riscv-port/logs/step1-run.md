@@ -26,7 +26,7 @@
 ## 사실로 확인된 것
 
 1. 공식 목록 50개는 모두 통과한다. 완료 조건(테스트 pass 판정 일치)을 만족한다.
-2. `M` 확장은 이 모듈 목록에 없다. 목록(`H;Zca;Zicbom_insts;Zicboz;Zicsr_insts;Zicfiss_regs;Zimop;Zaamo;Zicntr;Zkr;Sscofpmf;Zihpm;Ssqosid;postlude`)에 `M_insts`가 없고, `postlude`의 `requires`에도 없다 (`model/riscv.sail_project` 621행). `rv64um` 실패와 일치한다.
+2. `M` 확장은 이 모듈 목록에 없다. 목록(`H;Zca;Zicbom_insts;Zicboz;Zicsr_insts;Zicfiss_regs;Zimop;Zaamo;Zicntr;Zkr;Sscofpmf;Zihpm;Ssqosid;postlude`)에 `M_insts`가 없고, `postlude`의 `requires`에도 없다 (`92079109` 기준 `model/riscv.sail_project` 589행). `rv64um` 실패와 일치한다.
 3. LR/SC와 F·D는 `logs/step1-structure.md`의 "구현되지 않은 부분"과 같은 함수에서 멈춘다 (`match_reservation`, `riscv_f32Add`).
 4. 성공한 실행에서도 `TODO: cancel_reservation` 메시지가 나온다 (`rv64ui-p-add`, `rv64um-p-mul` 출력 첫 줄). panic 후 실행이 계속된다.
 

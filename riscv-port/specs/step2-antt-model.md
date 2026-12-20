@@ -21,12 +21,22 @@
 | 그 번역기의 요구 사항: Lean 4.35.0, Python 3.10+, Cargo 1.82+, AnTT release 빌드 | `antt/mathlib/README.md` 15행 |
 | 번역된 정리가 Lean 원본과 같은 뜻이라는 증명은 없다 | `antt/mathlib/DETAILS.md` 71행 |
 
+## 1단계에서 확인된 사실
+
+| 사실 | 근거 |
+|---|---|
+| sail 출력의 명령어 의미는 `FreeM` free monad이고, 효과는 레지스터·메모리·barrier·TLB 등이다. x86 `Prog`와 같은 계열이지만 레지스터를 요청으로 다룬다 | `logs/step1-interface-map.md` |
+| F, D, LR/SC 관련 함수는 executable 판에서 `panic`, 증명용 판에서 `axiom`이다 | `logs/step1-structure.md` |
+| 실행이 확인된 범위는 RV64I(`fence_i` 제외) + M + AMO | `logs/step1-run-m.md` |
+| lean-sail `v6`는 Lean 4.33.1과 4.35.0에서 빌드되지 않는다 | `logs/step1-lean-version.md` |
+
 ## 미확인 (착수 전에 확인)
 
 | 항목 | 확인 방법 |
 |---|---|
-| sail이 생성한 Lean 코드의 상태·효과 구조가 x86 `Prog`/`Req`와 어떻게 대응하는가 | 1단계 1.5, 1.6 |
-| 생성 코드가 Lean 4.35.0(번역기 요구)과 4.33.1(x86-model)에서 빌드되는가 | 1단계 1.7과 같은 방법으로 4.35.0도 시도 |
+| AMO가 sail 효과로 어떻게 표현되는가 (효과 목록에 `rmw` 없음) | `G/ZaamoInsts.lean`의 `execute` 절 정독 (`logs/step1-interface-map.md`) |
+| 페이지 테이블 워크가 `memRead`로 이루어지는가 | `G/VmemPtw.lean` 정독 |
+| lean-sail `v10`(Lean 4.34.1)으로 생성 코드가 빌드되는가, 4.33.1/4.35.0은 어떤가 | `logs/step1-lean-version.md` 3항 |
 | `tools/port`를 sail 생성 패키지에 적용할 수 있는가 (고정 대상 외 입력) | `antt/mathlib/tools/port/` 소스와 `DETAILS.md` 정독 |
 | Open Rattle이 ARM64용 ISA 모델을 어떻게 만들었는가 (손으로 쓴 AnTT인지, 다른 공식 명세에서 생성했는지) | `openrattles/rattle` 이슈 #1과 저장소 직접 열람 (이 세션에서는 실패, `00-facts.md` 0.7) |
 | AnTT 검사기를 이 작업 공간(2코어, 7 GiB)에서 빌드·실행할 수 있는가 | `cargo build --release -p antt -p antt-core` 시도 |

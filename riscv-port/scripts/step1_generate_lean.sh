@@ -9,8 +9,11 @@ set -euo pipefail
 
 WORK=${1:?usage: $0 WORK_DIR}
 SAIL_VERSION=0.20.3
-SAIL_RISCV_COMMIT=63268e3e764eba0fb5b2ae508a1ef15f25d35b33
+# HEAD(63268e3e)는 Sail 0.20.3 바이너리로 Lean 생성 실패 (logs/step1-generate.md 시도 1).
+# Sdtrig 도입(8a76e8c6) 직전 커밋을 쓴다.
+SAIL_RISCV_COMMIT=92079109706b802ead111cbe0be173f7917d5faa
 # lean_emulator/README.md 의 모듈 목록 그대로
+# M 확장까지 넣으려면 앞에 M_insts; 를 붙인다 (logs/step1-run-m.md)
 MODULES="H;Zca;Zicbom_insts;Zicboz;Zicsr_insts;Zicfiss_regs;Zimop;Zaamo;Zicntr;Zkr;Sscofpmf;Zihpm;Ssqosid;postlude"
 
 mkdir -p "$WORK"
@@ -35,9 +38,12 @@ git -C sail-riscv checkout --quiet "$SAIL_RISCV_COMMIT"
 cd sail-riscv
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
   -DSAIL_MODULES="$MODULES" -DPRINT_EFFECTS=true \
-  -DENABLE_LEAN_EMULATOR_TESTS=FALSE -DDOWNLOAD_CPP_DEPENDENCIES=FALSE \
-  -DDOWNLOAD_GMP=FALSE -DENABLE_RISCV_TESTS=FALSE
-cmake --build build --target generated_lean_executable_rv64d generated_lean_rv64d
+  -DENABLE_LEAN_EMULATOR_TESTS=FALSE -DDOWNLOAD_GMP=FALSE -DENABLE_RISCV_TESTS=FALSE \
+  -DDOWNLOAD_JSONCONS=OFF -DDOWNLOAD_CLI11=OFF -DDOWNLOAD_ASIO=OFF
+cmake --build build --target generated_lean_executable_rv64d
+
+# 1.3 모델 패키지 빌드
+(cd build/model/Lean_RV64D_executable && lake update && lake build)
 
 # 1.3 Lean 에뮬레이터 빌드 (lean_emulator/README.md 의 CMake 경로)
 cmake --build build --target build_lean_emulator

@@ -13,7 +13,7 @@ sail-riscv의 공식 Sail 모델에서 rv64 Lean 정의를 생성하고, Lean으
 
 | 항목 | 값 |
 |---|---|
-| sail-riscv | `63268e3e764eba0fb5b2ae508a1ef15f25d35b33` |
+| sail-riscv | `92079109706b802ead111cbe0be173f7917d5faa` (처음 계획한 HEAD `63268e3e`는 Sail 0.20.3으로 Lean 생성 실패. `logs/step1-generate.md`) |
 | Sail | 0.20.3 바이너리 |
 | 모듈 목록 | `lean_emulator/README.md`의 목록 그대로 (1.2에서 바꾸지 않는다) |
 | CMake 옵션 | `-DDOWNLOAD_CPP_DEPENDENCIES=FALSE -DDOWNLOAD_GMP=FALSE -DENABLE_RISCV_TESTS=FALSE -DPRINT_EFFECTS=true -DENABLE_LEAN_EMULATOR_TESTS=FALSE` |
@@ -38,3 +38,23 @@ sail-riscv의 공식 Sail 모델에서 rv64 Lean 정의를 생성하고, Lean으
 ## 재현
 
 `scripts/step1_generate_lean.sh`
+
+## 결과 (2026-12-20)
+
+| ID | 상태 | 기록 |
+|---|---|---|
+| 1.1 | 완료 | `logs/step1-env.md` |
+| 1.2 | 완료. HEAD는 실패, `92079109`에서 성공 | `logs/step1-generate.md` |
+| 1.3 | 완료 | `logs/step1-build.md` |
+| 1.4 | 완료. 공식 목록 50개 통과. `M_insts` 추가 시 rv64ui 53/54, rv64um 13/13, rv64ua(LR/SC 제외) 18/18 | `logs/step1-run.md`, `logs/step1-run-m.md` |
+| 1.5 | 완료 | `logs/step1-structure.md` |
+| 1.6 | 완료. 미확인 2건(AMO 표현, 페이지 워크) 남음 | `logs/step1-interface-map.md` |
+| 1.7 | 완료. 4.33.1, 4.35.0 모두 lean-sail `v6`에서 실패 | `logs/step1-lean-version.md` |
+
+### 2단계로 넘기는 사실
+
+1. 실행이 확인된 범위: RV64I(`fence_i` 제외) + M + AMO.
+2. F, D, LR/SC는 Lean 출력에 의미가 없다 (executable 판 `panic`, 증명용 판 `axiom`).
+3. 디코더·인코더 정리는 없다.
+4. Lean 버전 세 가지(4.29.0 / 4.33.1 / 4.35.0)가 맞지 않는다.
+5. 증명용 대상 `generated_lean_rv64d`는 아직 생성하지 않았다.
