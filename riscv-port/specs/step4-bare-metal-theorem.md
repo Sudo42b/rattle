@@ -18,16 +18,18 @@ x86 판의 최종 정리 `IsCompiledFrom`은 "x86-64와 Linux 모델 위의 프�
 | x86 모델의 `Defined`는 port나 MSR 접근이 장치를 움직이지 않는 `closed` 기계를 위한 것이다 | `x86-model/x86/docs/THEOREMS.md` "Statements about runs" |
 | 대상 PE Core는 RISC-V rv64g다 | 사용자 진술 |
 
-## 미확인 (착수 전에 확인)
+## 미확인 항목 처리 현황 (2026-12-20)
 
-| 항목 | 확인 방법 |
-|---|---|
-| PE Core가 구현한 특권 모드(M만인지, S/U도 있는지)와 CSR 목록 | GTX PE Core 설계 문서 / RTL (사용자 제공) |
-| PE Core의 메모리 맵(SRAM, DRAM, MMIO 영역)과 펌웨어 진입점 | 링커 스크립트와 설계 문서 (사용자 제공) |
-| 펌웨어가 쓰는 인터럽트·예외 경로 | 설계 문서 / 기존 펌웨어 소스 (사용자 제공) |
-| PE Core의 커스텀 명령어 유무와 인코딩 | ISA 문서 (사용자 제공) |
-| `Behavior.antt`의 "관찰 가능한 동작" 중 시스템 콜에 묶인 부분의 범위 | `refinement/behavior/src/Behavior.antt` 정독 |
-| Open Rattle에 freestanding 타깃 계획이 있는가 | Open Rattle 이슈·로드맵 열람 (`00-facts.md` 0.7) |
+| 항목 | 상태 | 결과 / 필요한 것 | 기록 |
+|---|---|---|---|
+| `Behavior`의 관찰 동작이 시스템 콜에 묶인 범위 | 확인됨 | 관찰 동작 = 시스템 콜 요청·응답 순서 + OS 자원 장부. `Event`, `SystemRequest`는 MIR 의미론(`logic/semantics/denotation/src/Platform.antt`)에 있다 | `logs/prep-sources.md` G |
+| PE Core 특권 모드·CSR 목록 | **사용자 자료 필요** | 비공개 저장소(ISS, 펌웨어) 열람 허가 또는 문서 제공 | — |
+| PE Core 메모리 맵·펌웨어 진입점 | **사용자 자료 필요** | 위와 같음 | — |
+| 인터럽트·예외 경로 | **사용자 자료 필요** | 위와 같음 | — |
+| 커스텀 명령어 유무와 인코딩 | **사용자 자료 필요** | 위와 같음 | — |
+| Open Rattle의 freestanding 타깃 계획 | **미확인** | 열람 실패 | `logs/prep-sources.md` H |
+
+PE Core 자료는 회사 비공개 정보일 수 있다. 이 fork(`Sudo42b/rattle`)는 공개 저장소이므로, 그 내용은 이 브랜치에 올리지 않고 비공개 위치에 둔다. 이 spec에는 "확인됨" 여부와 비공개 기록의 위치만 적는다.
 
 ## 하위 작업 (계획)
 

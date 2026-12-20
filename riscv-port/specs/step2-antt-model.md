@@ -30,16 +30,24 @@
 | 실행이 확인된 범위는 RV64I(`fence_i` 제외) + M + AMO | `logs/step1-run-m.md` |
 | lean-sail `v6`는 Lean 4.33.1과 4.35.0에서 빌드되지 않는다 | `logs/step1-lean-version.md` |
 
-## 미확인 (착수 전에 확인)
+## 미확인 항목 처리 현황 (2026-12-20)
 
-| 항목 | 확인 방법 |
-|---|---|
-| AMO가 sail 효과로 어떻게 표현되는가 (효과 목록에 `rmw` 없음) | `G/ZaamoInsts.lean`의 `execute` 절 정독 (`logs/step1-interface-map.md`) |
-| 페이지 테이블 워크가 `memRead`로 이루어지는가 | `G/VmemPtw.lean` 정독 |
-| lean-sail `v10`(Lean 4.34.1)으로 생성 코드가 빌드되는가, 4.33.1/4.35.0은 어떤가 | `logs/step1-lean-version.md` 3항 |
-| `tools/port`를 sail 생성 패키지에 적용할 수 있는가 (고정 대상 외 입력) | `antt/mathlib/tools/port/` 소스와 `DETAILS.md` 정독 |
-| Open Rattle이 ARM64용 ISA 모델을 어떻게 만들었는가 (손으로 쓴 AnTT인지, 다른 공식 명세에서 생성했는지) | `openrattles/rattle` 이슈 #1과 저장소 직접 열람 (이 세션에서는 실패, `00-facts.md` 0.7) |
-| AnTT 검사기를 이 작업 공간(2코어, 7 GiB)에서 빌드·실행할 수 있는가 | `cargo build --release -p antt -p antt-core` 시도 |
+| 항목 | 상태 | 결과 | 기록 |
+|---|---|---|---|
+| AMO가 sail 효과로 어떻게 표현되는가 | 확인됨 | 전용 효과 없음. `mem_write_ea` → `mem_read` → `mem_write_value` 세 호출, 원자성은 `access = Atomic ...` 값으로만 표시 | `logs/prep-sources.md` A |
+| 페이지 테이블 워크가 `memRead`로 이루어지는가 | 확인됨 | 그렇다. `read_pte`가 `mem_read (Load PageTableEntry) ...` | `logs/prep-sources.md` B |
+| lean-sail `v10` + Lean 4.34.1로 빌드되는가 | 확인됨 | 실패. lean-sail은 빌드되나 생성 코드에서 오류 250개 | `logs/prep-tools.md` A |
+| Lean 4.33.1 / 4.35.0 | 확인됨 | 둘 다 lean-sail `v6`에서 실패 | `logs/step1-lean-version.md` |
+| AnTT 번역기를 sail 패키지에 쓸 수 있는가 | 부분 확인 | dump 도구에 모듈·뿌리 지정 옵션이 있으나 Lean 4.35.0 빌드가 선행 조건이고, 지금은 그 조건을 만족하지 못함. 실제 번역 가능 여부는 미확인 | `logs/prep-sources.md` C |
+| AnTT 검사기를 이 작업 공간에서 빌드·실행할 수 있는가 | 확인됨 (조건부) | 저장소 설정 그대로는 메모리 부족. LTO를 끈 stable 빌드로 성공, x86 모델 검사 통과(459 모듈, 9,942 선언, 0 거부, 18초) | `logs/prep-tools.md` B, C |
+| 증명용 Lean 대상이 빌드되는가 | 확인됨 | 성공. 공리 75개(`RiscvExtras.lean`) | `logs/prep-tools.md` D |
+| Open Rattle의 ARM64 ISA 모델 작성 방식 | **미확인** | 이슈·로드맵 열람 실패. 공개된 다른 ARM64 포팅들은 백엔드를 검증하지 않았다고 밝힘 | `logs/prep-sources.md` H |
+
+### 이 결과로 바뀐 판단 근거
+
+- 2.3의 선택지 (a) 번역기 경로는 Lean 버전 문제(4.29.0 ↔ 4.35.0)를 먼저 풀어야 한다. 그 방법(새 Sail로 재생성, 또는 lean-sail `v6`를 4.35.0에 맞게 수정)은 아직 정하지 않았다.
+- 2.4 `Subset`의 출발점은 1단계에서 실행이 확인된 RV64I(`fence_i` 제외) + M + AMO다. F, D, LR/SC는 sail 출력에 의미가 없다.
+- 2.5는 레지스터를 값으로 다루는 x86 `Isa` 형태와, 요청으로 다루는 sail 형태 중 하나를 골라야 한다 (`logs/step1-interface-map.md`).
 
 ## 하위 작업 (계획)
 

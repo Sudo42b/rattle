@@ -20,14 +20,14 @@ MIR을 rv64 기계어로 내리는 baseline 생성기를 만들고, x86 baseline
 | Rattle 코드를 쓰기 전에 `skills/rattle/SKILL.md`, AnTT는 `skills/antt/SKILL.md`를 읽어야 한다 | `AGENTS.md` |
 | 컴파일러 빌드에 4~6시간, 32 GiB 메모리가 필요하다 | `rattle/README.md` 31행, 55행 |
 
-## 미확인 (착수 전에 확인)
+## 미확인 항목 처리 현황 (2026-12-20)
 
-| 항목 | 확인 방법 |
-|---|---|
-| baseline `src/`·`specs/` 중 x86에 직접 묶인 파일과 아닌 파일의 정확한 목록 | 각 파일의 import에서 `x86`, `X86` 경로 추적 |
-| `Convention`(ABI)이 x86 레지스터 이름에 직접 의존하는 범위 | `baseline/refinement/specs/Convention.antt` 정독 |
-| 빌드 시스템(Bazel)에 타깃을 추가하는 방법 | `rattle/BUILD.bazel`, `rattle/bazel/`, `MODULE.bazel` 정독 |
-| 32 GiB 이상 빌드 장비 확보 여부 | 사용자 확인 |
+| 항목 | 상태 | 결과 | 기록 |
+|---|---|---|---|
+| baseline 중 x86에 묶인 파일 목록 | 확인됨 (문자열 기준) | 592개 중 409개가 x86 어셈블러·레지스터·모델 이름을 포함. 목록 파일 있음 | `logs/prep-sources.md` D, `logs/prep-baseline-x86-files.txt` |
+| `Convention`(ABI)의 x86 의존 | 확인됨 | x86 레지스터(`R8`~`R15`, `Rax` 등, `Xmm0`~`Xmm7`)를 직접 가져오고 `r10`/`r11`/`r14`/`r15`에 역할을 둔다 | `logs/prep-sources.md` E |
+| Bazel 타깃 추가 방법 | 확인됨 | `rattle_library` 매크로 (`rattle/bazel/rules.bzl` 450행) | `logs/prep-sources.md` F |
+| 32 GiB 이상 빌드 장비 | **사용자 확인 필요** | 이 작업 공간은 약 7.8 GiB | `00-facts.md` 0.5 |
 
 ## 하위 작업 (계획)
 

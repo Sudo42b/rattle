@@ -13,7 +13,7 @@
 | x86-model의 Lean 버전 | `leanprover/lean4:v4.33.1` | `x86-model/lean-toolchain` |
 | sail-riscv Lean 에뮬레이터의 Lean 버전 | `leanprover/lean4:v4.29.0` | sail-riscv `lean_emulator/lean-toolchain` |
 
-두 Lean 버전이 다르다. 2단계에서 두 모델을 한 Lean 프로젝트에 넣으려면 버전을 맞춰야 한다. 어느 쪽으로 맞출 수 있는지는 **미확인**이다 (확인 방법: 생성된 rv64 Lean 코드를 v4.33.1로 빌드해 본다).
+두 Lean 버전이 다르다. 생성된 rv64 코드는 4.29.0에서만 빌드가 확인됐고, 4.33.1·4.35.0(lean-sail `v6`)과 4.34.1(lean-sail `v10`)에서는 실패한다 (`logs/step1-lean-version.md`, `logs/prep-tools.md` A).
 
 ## 0.2 Rattle이 x86에 묶여 있다는 근거
 
@@ -81,4 +81,4 @@
 | RISC-V: 모든 항목이 로드맵 단계 (이슈 #14) | 같은 페이지 |
 | x86-64 Linux는 증명이 기계어까지 닿는 수준을 "A3"로 표기한다 | 같은 페이지. A1~A3의 정의는 `ROADMAP.md`에 있다고 하나 **미확인** |
 
-**조회 실패 기록.** 2026-12-20에 `github.com/openrattles/rattle/issues/1`, `/issues/14`, `/blob/main/ROADMAP.md`, `openrattles.com/llms.txt`를 읽으려 했으나 읽지 못했다 (조회 서비스의 요청 한도 또는 클라이언트 오류, 이 작업 공간의 네트워크 허용 목록에 `openrattles.com` 없음). 이 세션에는 같은 이름의 저장소 두 개를 동시에 붙일 수 없어 clone도 하지 못했다. Open Rattle의 ARM64 포팅 방식(어떤 ISA 모델을 썼는지, 어떤 생성기부터 옮겼는지)은 **미확인**이며, 2단계 착수 전에 확인한다.
+**조회 실패 기록.** 2026-12-20에 `github.com/openrattles/rattle/issues/1`, `/issues/14`, `/blob/main/ROADMAP.md`, `openrattles.com/llms.txt`를 읽으려 했으나 읽지 못했다 (조회 서비스의 요청 한도 또는 클라이언트 오류, 이 작업 공간의 네트워크 허용 목록에 `openrattles.com` 없음). 이 세션에는 같은 이름의 저장소 두 개를 동시에 붙일 수 없어 clone도 하지 못했다. Open Rattle의 ARM64 포팅 방식(어떤 ISA 모델을 썼는지, 어떤 생성기부터 옮겼는지)은 **미확인**이다. 같은 날 이슈 #1을 두 번 더 조회했으나 조회 서비스 요청 한도로 실패했다. 다른 공개 ARM64 포팅의 상태는 `logs/prep-sources.md` H에 적었다.

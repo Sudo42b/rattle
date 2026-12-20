@@ -22,6 +22,15 @@ Rattle의 검증 파이프라인을 RISC-V(rv64)로 옮기기 위한 작업 공�
 | 3 | [specs/step3-baseline-backend.md](specs/step3-baseline-backend.md) | baseline 생성기를 RISC-V로 포팅 | 계획 |
 | 4 | [specs/step4-bare-metal-theorem.md](specs/step4-bare-metal-theorem.md) | Linux 대신 bare-metal 머신 기준으로 최종 정리 재정의 | 계획 |
 
+## 착수 전 확인 현황 (2026-12-20)
+
+| 구분 | 내용 | 기록 |
+|---|---|---|
+| 소스를 읽어 확인 | AMO 표현, 페이지 워크, 번역기 구조, baseline의 x86 의존, ABI, Bazel, 관찰 동작 정의 | `logs/prep-sources.md` |
+| 도구를 실행해 확인 | lean-sail `v10`, AnTT 빌드, x86 AnTT 검사, 증명용 Lean 대상 | `logs/prep-tools.md` |
+| 남은 미확인 | Open Rattle 이슈·로드맵 (열람 실패), 번역기의 실제 적용 가능성 (Lean 버전 선행) | 각 spec의 "처리 현황" |
+| 사용자 확인 필요 | 32 GiB 이상 빌드 장비, PE Core 자료(특권 모드, CSR, 메모리 맵, 인터럽트, 커스텀 명령어) | `specs/step3-*`, `specs/step4-*` |
+
 ## 디렉터리
 
 | 경로 | 내용 |
