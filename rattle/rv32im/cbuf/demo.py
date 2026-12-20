@@ -34,11 +34,11 @@ def project(path):
 def trace(work, early, cold):
     """Display an example from the same AnTT stepper. No Python ISA model."""
     result = rv32.antt(work, "nf", "-j", "2", "--whole", "src/Interleave.antt", "demo", cold=cold)
-    match = re.fullmatch(r"\((\d+), (\d+), (.+)\)", result, re.S)
+    match = re.fullmatch(r"\((\d+), (\d+), (\d+), (.+)\)", result, re.S)
     if not match:
         raise rv32.Error("missing queue function entries")
-    push, pop = int(match[1]), int(match[2])
-    rows = match[3].split(" ∷ ")
+    push, pop, create = map(int, match.groups()[:3])
+    rows = match[4].split(" ∷ ")
     if rows.pop() != "[]" or not rows:
         raise rv32.Error("missing instruction trace")
     report = io.StringIO()
@@ -69,7 +69,7 @@ def trace(work, early, cold):
         first, last = failures[0], failures[-1]
         summary += (f"; cuts {first}..{last}: pushed 12, popped 0xa5"
                     f"\n  head published at {samples[first - 1][0]:#x}, payload stored at {samples[last][0]:#x}")
-    stepped = single_step.check(work.parent / "firmware.elf", push, pop, samples, early)
+    stepped = single_step.check(work.parent / "firmware.elf", push, pop, create, samples, early)
     return report.getvalue().encode(), f"{summary}\n  {stepped}"
 
 

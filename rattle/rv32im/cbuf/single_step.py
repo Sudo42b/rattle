@@ -85,13 +85,31 @@ def returned(regs, top):
     return regs[10]
 
 
-def interrupt(g, push, pop, pushing, initial):
+def warm(g, push, pop, create, expected):
+    """Reach the demo state using the compiled queue API."""
+
+    def call(pc, arg, result):
+        g.enter(QUEUE, pc, arg)
+        if returned(g.resume(), QUEUE) != result:
+            raise Error(f"unexpected warm-up result at {pc:#x}")
+
+    call(create, 0, QUEUE)
+    for _ in range(4):
+        call(push, 0xa5, 1)
+        call(pop, QUEUE + 12, 1)
+        if g.read(QUEUE + 12, 1) != b"\xa5":
+            raise Error("wrong byte popped during warm-up")
+    g.write(QUEUE + 12, bytes([99]))
+    if g.read(QUEUE, MEM.size) != expected:
+        raise Error("warm-up did not reach the expected empty queue")
+
+
+def interrupt(g, push, pop, pushing):
     """Use single steps for A's prefixes; stop B and A's suffix on return."""
     a, b = (push, 12), (pop, QUEUE + 12)
     if not pushing:
         a, b = b, a
     low = QUEUE - 2 * STACK
-    g.write(low, bytes(2 * STACK) + initial)
     g.enter(QUEUE, *a)
     paused = g.registers()
     for cut in range(401):
@@ -126,7 +144,7 @@ def serial(tail, size, slots, push_first):
             (tail + popped) % 4, cells[tail] if popped else 99)
 
 
-def check(elf, push, pop, trace, early):
+def check(elf, push, pop, create, trace, early):
     """Replay both directions and every cursor pair with concrete bytes."""
     scheduled = stale = 0
     with Debugger(elf) as g:
@@ -140,8 +158,12 @@ def check(elf, push, pop, trace, early):
                 pc = serial(tail, size, slots, True)
                 cp = serial(tail, size, slots, False)
                 for pushing in (True, False):
+                    if demo:
+                        warm(g, push, pop, create, initial)
+                    else:
+                        g.write(QUEUE - 2 * STACK, bytes(2 * STACK) + initial)
                     rows = []
-                    for cut, addr, head, slot, final in interrupt(g, push, pop, pushing, initial):
+                    for cut, addr, head, slot, final in interrupt(g, push, pop, pushing):
                         scheduled += 1
                         if early and pushing and size == 0 and 249 <= cut < 314:
                             stale += 1
