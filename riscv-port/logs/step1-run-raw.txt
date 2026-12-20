@@ -1,0 +1,57 @@
+rv64ui-p-add rc=0 ms=87 last=SUCCESS
+rv64ui-p-addi rc=0 ms=66 last=SUCCESS
+rv64ui-p-addiw rc=0 ms=58 last=SUCCESS
+rv64ui-p-addw rc=0 ms=73 last=SUCCESS
+rv64ui-p-and rc=0 ms=81 last=SUCCESS
+rv64ui-p-andi rc=0 ms=55 last=SUCCESS
+rv64ui-p-auipc rc=0 ms=43 last=SUCCESS
+rv64ui-p-beq rc=0 ms=62 last=SUCCESS
+rv64ui-p-bge rc=0 ms=61 last=SUCCESS
+rv64ui-p-bgeu rc=0 ms=68 last=SUCCESS
+rv64ui-p-blt rc=0 ms=62 last=SUCCESS
+rv64ui-p-bltu rc=0 ms=69 last=SUCCESS
+rv64ui-p-bne rc=0 ms=62 last=SUCCESS
+rv64ui-p-jal rc=0 ms=45 last=SUCCESS
+rv64ui-p-jalr rc=0 ms=49 last=SUCCESS
+rv64ui-p-lb rc=0 ms=60 last=SUCCESS
+rv64ui-p-lbu rc=0 ms=59 last=SUCCESS
+rv64ui-p-ld rc=0 ms=75 last=SUCCESS
+rv64ui-p-lh rc=0 ms=85 last=SUCCESS
+rv64ui-p-lhu rc=0 ms=64 last=SUCCESS
+rv64ui-p-lui rc=0 ms=50 last=SUCCESS
+rv64ui-p-lw rc=0 ms=63 last=SUCCESS
+rv64ui-p-lwu rc=0 ms=77 last=SUCCESS
+rv64ui-p-or rc=0 ms=86 last=SUCCESS
+rv64ui-p-ori rc=0 ms=66 last=SUCCESS
+rv64ui-p-sb rc=0 ms=85 last=SUCCESS
+rv64ui-p-sd rc=0 ms=91 last=SUCCESS
+rv64ui-p-sh rc=0 ms=87 last=SUCCESS
+rv64ui-p-simple rc=0 ms=45 last=SUCCESS
+rv64ui-p-sll rc=0 ms=84 last=SUCCESS
+rv64ui-p-slli rc=0 ms=63 last=SUCCESS
+rv64ui-p-slliw rc=0 ms=61 last=SUCCESS
+rv64ui-p-sllw rc=0 ms=80 last=SUCCESS
+rv64ui-p-slt rc=0 ms=74 last=SUCCESS
+rv64ui-p-slti rc=0 ms=58 last=SUCCESS
+rv64ui-p-sltiu rc=0 ms=59 last=SUCCESS
+rv64ui-p-sltu rc=0 ms=76 last=SUCCESS
+rv64ui-p-sra rc=0 ms=79 last=SUCCESS
+rv64ui-p-srai rc=0 ms=60 last=SUCCESS
+rv64ui-p-sraiw rc=0 ms=68 last=SUCCESS
+rv64ui-p-sraw rc=0 ms=84 last=SUCCESS
+rv64ui-p-srl rc=0 ms=86 last=SUCCESS
+rv64ui-p-srli rc=0 ms=73 last=SUCCESS
+rv64ui-p-srliw rc=0 ms=66 last=SUCCESS
+rv64ui-p-srlw rc=0 ms=91 last=SUCCESS
+rv64ui-p-sub rc=0 ms=82 last=SUCCESS
+rv64ui-p-subw rc=0 ms=81 last=SUCCESS
+rv64ui-p-sw rc=0 ms=88 last=SUCCESS
+rv64ui-p-xor rc=0 ms=87 last=SUCCESS
+rv64ui-p-xori rc=0 ms=60 last=SUCCESS
+rv64um-p-mul rc=156 ms=53 last=FAILURE: 668
+rv64um-p-div rc=157 ms=48 last=FAILURE: 669
+rv64ua-p-amoadd_d rc=0 ms=57 last=SUCCESS
+rv64ua-p-lrsc rc=124 ms=304466 last=lean_riscv_emulator(+0x6
+rv64uf-p-fadd rc=2 ms=118 last=FAILURE: 2
+rv64ud-p-fadd rc=2 ms=52 last=FAILURE: 2
+rv64ui-p-fence_i rc=156 ms=56 last=FAILURE: 668

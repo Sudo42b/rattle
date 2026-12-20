@@ -31,4 +31,5 @@ extensions/Sdtrig/sdtrig_regs.sail:32.40-62:
 - sail-riscv: `92079109706b802ead111cbe0be173f7917d5faa` (2026-10-06, "Lean: update list of non-beq types (#2000)") = `8a76e8c6^`
 - 이 커밋의 `cmake/sail_required_version.txt`: `0.20.3`
 - 이 커밋은 C++ 의존성을 `DOWNLOAD_CPP_DEPENDENCIES`가 아니라 개별 옵션으로 받는다. `-DDOWNLOAD_JSONCONS=OFF -DDOWNLOAD_CLI11=OFF -DDOWNLOAD_ASIO=OFF`로 구성 성공 (`dependencies/*/CMakeLists.txt`)
-- 결과: (진행 중, 아래에 추가)
+- 결과: `generated_lean_executable_rv64d` 성공 (종료 코드 0). 130개 `.lean` 파일, 156,233줄, 16 MB.
+- 이 시도에서는 executable 대상만 만들었다. 증명용 대상(`generated_lean_rv64d`)은 아직 만들지 않았다 (2단계 착수 전에 생성).
