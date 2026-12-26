@@ -1,6 +1,6 @@
 # riscv-port
 
-Rattle의 검증 파이프라인을 RISC-V(rv64)로 옮기기 위한 작업 공간입니다. 이 디렉터리는 `anthropics/rattle` 커밋 `3237c1496bb7566637d2bacf51c67d8c984d4e56`(2026-12-17)을 fork한 `Sudo42b/rattle`의 `riscv-port` 브랜치에만 있습니다.
+Rattle의 검증 파이프라인을 RISC-V(rv64)로 옮기기 위한 작업 공간입니다. 이 디렉터리는 `anthropics/rattle` 커밋 `3237c1496bb7566637d2bacf51c67d8c984d4e56`(2026-12-17)을 fork한 `Sudo42b/rattle`의 `riscv-port` 브랜치에서 시작했고, 3a단계는 `rv64-embedded` 브랜치에서 진행합니다. 외부 출처는 [ORIGIN.md](ORIGIN.md)에 있습니다.
 
 ## 작업 규칙
 
@@ -19,7 +19,8 @@ Rattle의 검증 파이프라인을 RISC-V(rv64)로 옮기기 위한 작업 공�
 | 0 | [specs/00-facts.md](specs/00-facts.md) | 출발점 사실 정리 (버전, 구조, 외부 참고) | 작성됨 |
 | 1 | [specs/step1-sail-rv64-lean.md](specs/step1-sail-rv64-lean.md) | sail-riscv에서 rv64 Lean 모델 생성 | 완료 (2026-12-20) |
 | 2 | [specs/step2-antt-model.md](specs/step2-antt-model.md) | 그 모델을 AnTT로 옮기고 디코더·인코더 정리 재증명 | 계획 |
-| 3 | [specs/step3-baseline-backend.md](specs/step3-baseline-backend.md) | baseline 생성기를 RISC-V로 포팅 | 계획 |
+| 3a | [specs/step3a-rv64-embedded.md](specs/step3a-rv64-embedded.md) | 참조 프런트엔드 기반 rv64 bare-metal 경로 (이미지별 검사) | 진행 중 |
+| 3b | [specs/step3-baseline-backend.md](specs/step3-baseline-backend.md) | baseline 생성기를 RISC-V로 포팅 | 계획 |
 | 4 | [specs/step4-bare-metal-theorem.md](specs/step4-bare-metal-theorem.md) | Linux 대신 bare-metal 머신 기준으로 최종 정리 재정의 | 계획 |
 
 ## 착수 전 확인 현황 (2026-12-20)
