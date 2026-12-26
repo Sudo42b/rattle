@@ -1,6 +1,6 @@
 # 3a단계: 참조 프런트엔드 기반 rv64 bare-metal 경로
 
-상태: **진행 중** (3a.2까지 완료). 브랜치: `rv64-embedded`.
+상태: **진행 중** (3a.2까지 완료, 다음은 3a.3). 브랜치: `rv64-embedded`.
 
 ## 목표
 
@@ -51,8 +51,8 @@
 
 | 항목 | 확인 방법 |
 |---|---|
-| `rattle/embedded`를 폭에 대해 매개변수화할 수 있는지, 별도 사본이 필요한지 | 3a.3에서 `Word`, `Storage`부터 시도해 `antt check` 결과로 판단 |
-| `grind_qf`, `omega`를 쓰는 증명이 `2^64`에서도 통과하는지 | 3a.3에서 `fits_word`부터 검사 |
+| `rattle/embedded`를 폭에 대해 매개변수화할 수 있는지 | **겸용으로 결정.** 근거와 남은 항목은 `step3a3-shared-width.md` |
+| `grind_qf`, `omega`를 쓰는 증명이 `2^64`에서도 통과하는지 | 부분 확인. 치환 사본에서 606개 중 599개 승인 (`logs/step3a3-width-probe.md`) |
 | 이 모델과 Sail rv64 모델의 일치 | 2단계 결과가 있어야 함 (3a.6) |
 | PE Core의 메모리 맵·특권 모드 | 4단계의 사용자 자료 필요. QEMU `virt` 결과는 PE Core에 대한 근거가 아니다 |
 
@@ -62,7 +62,7 @@
 |---|---|---|---|
 | 3a.1 | 이 spec과 `ORIGIN.md` 작성 | 병합 전에 커밋됨 | 완료 |
 | 3a.2 | `apullin/rv32`를 이력 유지한 채 병합하고 기존 RV32 동작 확인 | 병합 커밋의 부모에 `5128fb22`가 있음. 라이브러리 검사, 통합 테스트, 예제 결과가 `logs/step3a-rv32-baseline.md`에 있음 | 완료 (`logs/step3a-rv32-baseline.md`) |
-| 3a.3 | rv64 폭 처리 방식 결정 | 위 미확인 두 항목의 `antt check` 결과가 기록됨 | 계획 |
+| 3a.3 | `rattle/embedded`를 32/64비트 겸용으로 변경 (2026-12-26 결정) | [step3a3-shared-width.md](step3a3-shared-width.md)의 하위 작업 완료 | 착수 전 |
 | 3a.4 | `rattle/rv64im`: 디코더·스테퍼(`*W`, `LD`/`SD`/`LWU`, 6비트 shift 포함), 인코더, LP64 레이아웃, ELF64 | `antt check` 통과. `rattle/rv32im` 결과가 3a.2와 같음 | 계획 |
 | 3a.5 | `gcd` 하나를 rv64 이미지로 만들어 증명하고 QEMU `virt`에서 실행 | 증명 통과, 종료 상태 21 | 계획 |
 | 3a.6 | 디코더·스테퍼가 2단계 모델과 일치함을 증명 | `antt check` 통과 | 계획 (2단계 선행) |
