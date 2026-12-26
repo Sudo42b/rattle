@@ -30,7 +30,7 @@
 
 | ID | 작업 | 파일 | 완료 조건 | 상태 |
 |---|---|---|---|---|
-| 3a.3.0 | 작업 장비에서 회귀 기준 재현 | - | 아래 "회귀 확인" 통과 | 계획 |
+| 3a.3.0 | 작업 장비에서 회귀 기준 재현 | - | 아래 "회귀 확인" 통과 | 완료 (`../logs/step3a3-baseline-repro.md`) |
 | 3a.3.1 | 4와 `M.u32`가 나오는 자리를 "기계 워드 / `u32` / 무관"으로 분류한 표 작성 | `../logs/step3a3-classification.md` | `embedded`와 `rv32im`의 모든 해당 줄이 표에 있음 | 계획 |
 | 3a.3.2 | `Word`, `Layout`에 `size : PointerSize` 추가. `rv32im`은 `bits32`로 연결 | `Word`, `Layout`, 가져오는 쪽 | 회귀 확인 | 계획 |
 | 3a.3.3 | `Calc`: shift 상한 `32`를 폭으로 | `Calc`, `Invert` | 회귀 확인. `bits64`에서 `shr`, `shl` 승인 | 계획 |
@@ -41,6 +41,8 @@
 | 3a.3.8 | `bits32`, `bits64` 둘 다로 라이브러리를 구체화해 검사하는 모듈 추가 | 새 모듈 | `antt check` 종료 코드 0, 거부 0 | 계획 |
 
 ## 회귀 확인
+
+아래 1~3을 한 번에 실행: `python3 -B riscv-port/scripts/step3a3_regression.py --tests`
 
 `rattle/rv32im`에서 실행한다. 기준값은 `../logs/step3a-rv32-baseline.md`에 있다.
 
