@@ -41,3 +41,4 @@ pub mod Words
 pub mod Byte
 pub mod Invert
 pub mod Half
+pub mod Widths

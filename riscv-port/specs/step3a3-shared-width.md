@@ -1,6 +1,6 @@
 # 3a.3: `rattle/embedded`를 32/64비트 겸용으로 바꾸기
 
-상태: **진행 중** (3a.3.7까지 완료). 결정(2026-12-26, 사용자): rv64용 사본을 두지 않고 `rattle/embedded`를 겸용으로 바꾼다.
+상태: **완료** (2026-12-26, 3a.3.8까지). 결정(2026-12-26, 사용자): rv64용 사본을 두지 않고 `rattle/embedded`를 겸용으로 바꾼다.
 
 ## 목표
 
@@ -50,7 +50,7 @@
 | 3a.3.5 | `Storage`와 그 위의 모듈: 레지스터의 폭을 받고, `usize` 셀을 `u32` 셀과 분리. 두 폭 사이의 cast 규칙 | `Storage`, `Aggregates`, `Index`, `Trace`, `Calls`, `AggregateCalls`, `Loop`, `Main`, `Plan` | 회귀 확인. `bits64`에서 모두 승인. `u32`와 `usize` 사이의 cast 정리가 `bits64`에서 증명됨 | 완료 (`../logs/step3a3-changes.md`) |
 | 3a.3.6 | 코드 생성 쪽 슬롯 크기를 폭으로 | `Codegen`, `Emitter`, `Addressed` | 회귀 확인 | 완료 (`../logs/step3a3-changes.md`) |
 | 3a.3.7 | ELF64와 Python 드라이버의 폭 처리 | `Elf`, `firmware.py`, `symbolic.py` | 회귀 확인. ELF64 파서가 정상 헤더를 받고 변조한 헤더를 거부 | 완료 (`../logs/step3a3-changes.md`) |
-| 3a.3.8 | `bits32`, `bits64` 둘 다로 라이브러리를 구체화해 검사하는 모듈 추가 | 새 모듈 | `antt check` 종료 코드 0, 거부 0 | 계획 |
+| 3a.3.8 | `bits32`, `bits64` 둘 다로 라이브러리를 구체화해 검사하는 모듈 추가 | 새 모듈 | `antt check` 종료 코드 0, 거부 0 | 완료 (`../logs/step3a3-changes.md`) |
 
 ## 회귀 확인
 

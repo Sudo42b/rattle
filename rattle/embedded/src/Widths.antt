@@ -1,0 +1,154 @@
+-- The library at both register widths. Every module above has its proofs for
+-- either one; these are the facts that a backend relies on at each.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleDenotation.Context use Context
+from RattleIntegers.Integer use pos
+from RattleLanguage.Operators use cast_value, unary_value
+use RattleLanguage.Syntax as M
+from RattleLanguage.Target use PointerSize, bits32, bits64
+from RattleLanguage.Value use Pointer, int, width
+from RattleEmbedded.Emitter use Ops
+from RattleReference.Prelude use Action, List, [], accepted, done, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use refl, ◌≡◌
+use RattleEmbedded.Calc bits32 as U32
+use RattleEmbedded.Calc bits64 as U64
+use RattleEmbedded.Invert bits32 as Not32
+use RattleEmbedded.Invert bits64 as Not64
+use RattleEmbedded.Encoding bits64 as Register
+use RattleEmbedded.Packing bits32 bits32 as Word32
+use RattleEmbedded.Packing bits32 bits64 as Half64
+use RattleEmbedded.Packing bits64 bits64 as Word64
+use RattleEmbedded.Byte bits32 as Byte32
+use RattleEmbedded.Byte bits64 as Byte64
+use RattleEmbedded.Half bits32 bits32 4 as Short32
+use RattleEmbedded.Half bits32 bits64 4 as Short64
+use RattleEmbedded.Half bits64 bits64 4 as Short64Usize
+use RattleEmbedded.Storage bits32 4 as A32
+use RattleEmbedded.Storage bits64 4 as A64
+use RattleEmbedded.Aggregates bits32 4 as G32
+use RattleEmbedded.Aggregates bits64 4 as G64
+use RattleEmbedded.Index bits32 4 as Q32
+use RattleEmbedded.Index bits64 4 as Q64
+use RattleEmbedded.Loop bits32 4 as L32
+use RattleEmbedded.Loop bits64 4 as L64
+use RattleEmbedded.Calls bits32 4 as D32
+use RattleEmbedded.Calls bits64 4 as D64
+use RattleEmbedded.AggregateCalls bits32 4 as E32
+use RattleEmbedded.AggregateCalls bits64 4 as E64
+
+-- A u32 keeps its own shift limit on a 64-bit register.
+u32_shift : (a b : U32.Number) → b.n < 32 → U32.Calculation a b
+u32_shift = U32.shl
+
+usize_shift : (a b : U64.Number) → b.n < 64 → U64.Calculation a b
+usize_shift = U64.shl
+
+not_u32 : (n : ℕ) → n < 2 ^ 32
+    → unary_value M.not (int M.u32 (pos n)) ≡ some (int M.u32 (pos (2 ^ 32 - 1 - n)))
+not_u32 = Not32.wide
+
+not_usize : (n : ℕ) → n < 2 ^ 64
+    → unary_value M.not (int M.u64 (pos n)) ≡ some (int M.u64 (pos (2 ^ 64 - 1 - n)))
+not_usize = Not64.wide
+
+-- Both widths of value share the expressions of one register.
+u32_copy : {n : ℕ} → Register.Encoded n → n < 2 ^ 32 → Register.Encoded n
+u32_copy = Half64.byte_copy
+
+usize_copy : {n : ℕ} → Register.Encoded n → Register.Encoded n
+usize_copy a = Word64.byte_copy a a.fits
+
+four_digits : (d : ℕ → ℕ)
+    → Half64.digits_sum d ≡ d 0 + 256 * (d 1 + 256 * (d 2 + 256 * (d 3 + 256 * 0)))
+four_digits d = refl
+
+same_digits : (d : ℕ → ℕ) → Word32.digits_sum d ≡ Half64.digits_sum d
+same_digits d = refl
+
+mod _ (n : ℕ) where
+  u32_size : (h : n < 2 ^ 32) → A64.size (A64.wide n h).kind ≡ 4
+  u32_size h = refl
+
+  usize_size : (h : n < 2 ^ 64) → A64.size (A64.usize n h).kind ≡ 8
+  usize_size h = refl
+
+  usize_size32 : (h : n < 2 ^ 32) → A32.size (A32.usize n h).kind ≡ 4
+  usize_size32 h = refl
+
+  -- The casts that join the two widths.
+  widened : n < 2 ^ 32 → cast_value (M.int M.u64) (int M.u32 (pos n)) ≡ some (int M.u64 (pos n))
+  widened h = G64.cast_usize M.u32 n (omega h)
+
+  narrowed : n < 2 ^ 32 → cast_value (M.int M.u32) (int M.u64 (pos n)) ≡ some (int M.u32 (pos n))
+  narrowed = G64.cast_wide M.u64 n
+
+  unchanged : n < 2 ^ 32 → cast_value (M.int M.u32) (int M.u32 (pos n)) ≡ some (int M.u32 (pos n))
+  unchanged = G32.cast_usize M.u32 n
+
+pointer_size : A64.size A64.pointer_slot ≡ 8
+pointer_size = refl
+
+pointer_size32 : A32.size A32.pointer_slot ≡ 4
+pointer_size32 = refl
+
+high_pointer : (p : Pointer) → 2 ^ 32 ≤ p.address → p.address < 2 ^ 64 → A64.Cell
+high_pointer p low high = A64.pointer p omega high
+
+usize_cell : (base : Context) (n : ℕ) (h : n < 2 ^ 64) → G64.Cell
+usize_cell base n h = G64.retype base M.usize (G64.of_scalar (A64.usize n h)) refl
+
+-- Emitters that only record the size and place of each access to a slot.
+abbrev note : List ℕ → Action (List ℕ) Unit
+note entry = λ log. accepted (tt, log ++ entry)
+
+abbrev bits_of : M.Ty → ℕ
+bits_of (M.int ty) = width ty
+bits_of _ = 0
+
+abbrev recorder : PointerSize → Ops
+recorder register = record {
+  Image = List ℕ;
+  register = register;
+  a0 = 10; sp = 2; t0 = 5; t1 = 6; t2 = 7;
+  label = λ log. accepted (0, log);
+  mark = λ _. done;
+  go = λ _. done;
+  function_label = λ id. id;
+  invoke = λ _. done;
+  arity = λ _. done;
+  send = λ _ _. done;
+  receive = λ _ _. done;
+  frame = λ n. n;
+  enter = λ _ _. done;
+  leave = λ _. done;
+  clear = λ _. done;
+  constant = λ _ _. done;
+  scalar = λ _. done;
+  extend = λ _ _. done;
+  arithmetic = λ _ _. done;
+  negate = done;
+  invert = done;
+  if_zero = λ _. done;
+  if_equal = λ _. done;
+  check_index = λ _. done;
+  index = done;
+  address = λ _ _ _. done;
+  load = λ _ _ offset ty. note [ bits_of ty, offset ];
+  store = λ size _ _ offset. note [ size, offset ];
+  insert_byte = λ _. done;
+  next_byte = done;
+}
+
+-- Local 3 lies after the return address and three slots of one register.
+slot32 : RattleEmbedded.Scalar.write (recorder bits32) 5 3 [] ≡ accepted (tt, [ 4, 16 ])
+slot32 = refl
+
+slot64 : RattleEmbedded.Scalar.write (recorder bits64) 5 3 [] ≡ accepted (tt, [ 8, 32 ])
+slot64 = refl
+
+read32 : RattleEmbedded.Scalar.read (recorder bits32) 5 (M.copy 3) [] ≡ accepted (tt, [ 32, 16 ])
+read32 = refl
+
+read64 : RattleEmbedded.Scalar.read (recorder bits64) 5 (M.copy 3) [] ≡ accepted (tt, [ 64, 32 ])
+read64 = refl
