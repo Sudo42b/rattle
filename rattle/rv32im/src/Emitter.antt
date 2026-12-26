@@ -1,6 +1,7 @@
 -- RV32IM internal ABI and primitives for the shared MIR lowering.
 from RattleEmbedded.Emitter use Ops
 use RattleLanguage.Syntax as M
+from RattleLanguage.Target use bits32
 from RattleRV32.Assembler use
     Build, Image, emit, function_label, go, label, mark, stack_low, words
 from RattleRV32.Encode use addi, alu, imm, li, lw, over, store, sw
@@ -44,6 +45,7 @@ leave size = do
 abbrev pub ops : Ops
 ops = record {
   Image = Image;
+  register = bits32;
   a0 = a0;
   sp = sp;
   t0 = t0;

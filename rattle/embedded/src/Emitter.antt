@@ -2,10 +2,12 @@
 -- layouts. send and receive let the backend choose each argument register.
 -- The scratch registers t0/t1/t2 hold value, second operand, place address.
 use RattleLanguage.Syntax as M
-from RattleReference.Prelude use Action, ℕ, ◌*◌, ◌+◌
+from RattleLanguage.Target use PointerSize
+from RattleReference.Prelude use Action, ℕ
 
 pub record Ops : Type 1 where
   pub Image : Type 0
+  pub register : PointerSize
   pub a0 : ℕ
   pub sp : ℕ
   pub t0 : ℕ
@@ -38,6 +40,3 @@ pub record Ops : Type 1 where
   pub store : (size src base offset : ℕ) → Action Image Unit
   pub insert_byte : (shift : ℕ) → Action Image Unit
   pub next_byte : Action Image Unit
-
-abbrev pub slot : M.Local → ℕ
-slot x = 4 + 4 * x

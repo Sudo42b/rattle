@@ -1,15 +1,26 @@
 -- Non-addressed locals need only one register-sized slot.
-from RattleEmbedded.Emitter use Ops, slot
+from RattleEmbedded.Emitter use Ops
 use RattleLanguage.Syntax as M
+from RattleLanguage.Target use bits32, bits64
 from RattleLanguage.Value use unsigned_of
-from RattleReference.Prelude use Action, List, expect, get_elem?, invalid, ℕ, ◌>>=◌, ◌>>◌
+from RattleReference.Prelude use Action, List, expect, get_elem?, invalid, ℕ, ◌*◌, ◌+◌, ◌>>=◌, ◌>>◌
 
 mod Scalar (ops : Ops) where
+-- A slot holds a whole register, whatever the width of the value in it.
+abbrev pub bytes : ℕ
+bytes = elim ops.register [ bits32 ↦ 4 | bits64 ↦ 8 ]
+
+abbrev pub whole : M.Ty
+whole = M.int (RattleEmbedded.Word.integer ops.register)
+
+abbrev slot : M.Local → ℕ
+slot x = bytes + bytes * x
+
 abbrev Build : Type 0 → Type 0
 Build = Action ops.Image
 
 abbrev pub read : (rd : ℕ) → M.Operand → Build Unit
-read rd (M.copy x) = ops.load rd ops.sp (slot x) (M.int M.u32)
+read rd (M.copy x) = ops.load rd ops.sp (slot x) whole
 read rd (M.constant ty n) = do ops.constant rd n; ops.extend rd ty
 
 -- Switch keys are the original bit pattern: -1i8 has key 255 even
@@ -22,7 +33,7 @@ switch_bits types (M.copy x) = do
   elim ty [ M.int number ↦ ops.extend ops.t0 (M.int (unsigned_of number)) | other ↦ ops.scalar other ]
 
 abbrev pub write : (rd x : ℕ) → Build Unit
-write rd x = ops.store 4 rd ops.sp (slot x)
+write rd x = ops.store bytes rd ops.sp (slot x)
 
 -- The source evaluator must succeed; strict overflows, invalid shifts,
 -- division by zero and out-of-range casts are rejected before publication.

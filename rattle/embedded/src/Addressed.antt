@@ -17,13 +17,15 @@ from RattleReference.Prelude use
 from std.Option use none, some
 
 mod Addressed (ops : Ops) where
+from RattleEmbedded.Word ops.register use modulus
 use RattleEmbedded.Scalar ops as S
+from RattleEmbedded.Scalar ops use bytes, whole
 
 abbrev Build : Type 0 → Type 0
 Build = Action ops.Image
 
 abbrev pad : ℕ → ℕ
-pad n = (n + 3) / 4 * 4
+pad n = (n + (bytes - 1)) / bytes * bytes
 
 abbrev is_scalar : Concrete → Bool
 is_scalar (scalar _) = true
@@ -51,7 +53,7 @@ mod _ (ctx : Context) where
   layout ty = do
     it ← expect "value has no concrete layout" (type_layout ctx ty)
     require (it.size < 2041) "value exceeds frame capacity"
-    require (it.align < 5) "value requires alignment greater than four"
+    require (it.align < bytes + 1) "value requires alignment greater than one word"
     pure it
 
   abbrev kind : M.Ty → Build Concrete
@@ -61,7 +63,7 @@ mod _ (ctx : Context) where
   span ty = do
     k ← kind ty
     it ← layout ty
-    pure (if is_scalar k then 4 else pad it.size)
+    pure (if is_scalar k then bytes else pad it.size)
 
   abbrev offsets : (start : ℕ) → List M.Ty → Build (List ℕ × ℕ)
   offsets start [] = pure ([], start)
@@ -103,7 +105,7 @@ mod _ (app : App) (ctx : Context) (types : List M.Ty) (slots : List ℕ)
   read rd (M.copy i) = do
     k ← kind ctx (← local_type i)
     require (is_scalar k) "aggregate used as a scalar operand"
-    ops.load rd ops.sp (← offset i) (M.int M.u32)
+    ops.load rd ops.sp (← offset i) whole
   read rd source = S.read rd source
 
   abbrev source : ℕ → M.Operand → Build Unit
@@ -116,7 +118,7 @@ mod _ (app : App) (ctx : Context) (types : List M.Ty) (slots : List ℕ)
   save i = do
     k ← kind ctx (← local_type i)
     extend ops.t0 k
-    ops.store 4 ops.t0 ops.sp (← offset i)
+    ops.store bytes ops.t0 ops.sp (← offset i)
 
   abbrev field : Concrete → (variant index : ℕ) → Build (ℕ × Concrete)
   field ty variant index = do
@@ -161,7 +163,7 @@ mod _ (app : App) (ctx : Context) (types : List M.Ty) (slots : List ℕ)
   abbrev load_value : (dest base start : ℕ) → Concrete → Build Unit
   load_value dest base start (scalar ty) = do
     ops.load ops.t0 base start ty
-    ops.store 4 ops.t0 ops.sp (← offset dest)
+    ops.store bytes ops.t0 ops.sp (← offset dest)
   load_value dest base start ty = do
     it ← expect "loaded value has no layout" (RattleLanguage.Layout.layout_of ctx.declarations ty)
     copy_bytes base start ops.sp (← offset dest) it.size
@@ -171,7 +173,7 @@ mod _ (app : App) (ctx : Context) (types : List M.Ty) (slots : List ℕ)
   store_value base start (scalar ty) value = do
     read ops.t0 value
     it ← expect "stored scalar has no layout" (RattleLanguage.Layout.layout_of ctx.declarations (scalar ty))
-    require (it.size == 1 || it.size == 2 || it.size == 4) "unsupported store width"
+    require (it.size == 1 || it.size == 2 || it.size == 4 || it.size == bytes) "unsupported store width"
     ops.store it.size ops.t0 base start
   store_value base start ty (M.copy i) = do
     it ← expect "stored value has no layout" (RattleLanguage.Layout.layout_of ctx.declarations ty)
@@ -203,7 +205,7 @@ mod _ (app : App) (ctx : Context) (types : List M.Ty) (slots : List ℕ)
 
   abbrev read_tag : (base start : ℕ) → Shape → Build Unit
   read_tag base start shape = do
-    require (shape.tag.size < 5) "enum tag exceeds one word"
+    require (shape.tag.size < bytes + 1) "enum tag exceeds one word"
     ops.constant ops.t0 0
     for_each (count_from 0 shape.tag.size) λ i. do
       ops.load ops.t1 base (start + shape.tag.start + i) (M.int M.u8)
@@ -272,7 +274,7 @@ mod _ (app : App) (ctx : Context) (types : List M.Ty) (slots : List ℕ)
       store_value ops.sp (start + field_offset) member value
     elim (RattleLanguage.Layout.Shapes.tag_of_variant shape variant) [
       | some n ↦ do
-        require (shape.tag.size < 5) "enum tag exceeds one word"
+        require (shape.tag.size < bytes + 1) "enum tag exceeds one word"
         ops.constant ops.t0 n
         for_each (count_from 0 shape.tag.size) λ i. do
           ops.store 1 ops.t0 ops.sp (start + shape.tag.start + i)
@@ -300,11 +302,11 @@ mod _ (app : App) (ctx : Context) (types : List M.Ty) (slots : List ℕ)
       if hidden then ops.address ops.a0 ops.sp (← offset dest) else done
       arguments hidden args
       ops.invoke id
-      if hidden then done else ops.store 4 ops.a0 ops.sp (← offset dest)
+      if hidden then done else ops.store bytes ops.a0 ops.sp (← offset dest)
     statement result exits (M.with_storage i ty inner) = do
       buffer ← expect "missing stack buffer" (find (λ pair. pair.0 == i) allocations)
       ops.address ops.t0 ops.sp buffer.1
-      ops.store 4 ops.t0 ops.sp (← offset i)
+      ops.store bytes ops.t0 ops.sp (← offset i)
       body result exits inner
     statement result exits (M.cond test on_true on_false) = do
       other ← ops.label
@@ -344,7 +346,7 @@ mod _ (app : App) (ctx : Context) (types : List M.Ty) (slots : List ℕ)
     statement result _ (M.return value) = do
       own ← kind ctx result
       if is_scalar own then read ops.a0 value
-          else do ops.load ops.t2 ops.sp 4 (M.int M.u32); store_value ops.t2 0 own value
+          else do ops.load ops.t2 ops.sp bytes whole; store_value ops.t2 0 own value
       ops.leave size
     statement _ _ M.unreachable = ops.go stop
     statement _ _ (M.abort _) = ops.go stop
@@ -366,7 +368,7 @@ mod _ (app : App) (ctx : Context) (types : List M.Ty) (slots : List ℕ)
       here ← ops.label
       end ← ops.label
       for_each keys λ key. do
-        require (key < 4294967296) "switch key exceeds one word"
+        require (key < modulus) "switch key exceeds one word"
         ops.constant ops.t1 key
         ops.if_equal here
       arms result exits rest
@@ -379,7 +381,7 @@ abbrev pub function : App → ℕ → (ℕ × M.Function) → Build Unit
 function app stop (id, f) = do
   ctx ← expect "function has no concrete context" (context_of app.program.declarations f [])
   let types = M.local_types f
-  (slots, end) ← offsets ctx 8 types
+  (slots, end) ← offsets ctx (2 * bytes) types
   (allocations, last) ← buffers ctx end (stored f.body)
   let size = ops.frame last
   own ← kind ctx f.result
@@ -388,13 +390,13 @@ function app stop (id, f) = do
   ops.arity (length f.parameters + shift)
   ops.mark (ops.function_label id)
   ops.enter size stop
-  for_each (count_from 1 (size / 4 - 1)) λ i. ops.clear (i * 4)
-  if hidden then ops.store 4 ops.a0 ops.sp 4 else done
+  for_each (count_from 1 (size / bytes - 1)) λ i. ops.clear (i * bytes)
+  if hidden then ops.store bytes ops.a0 ops.sp bytes else done
   for_each (numbered f.parameters) λ (i, ty). do
     own ← kind ctx ty
     offset ← expect "missing argument slot" (get_elem? slots i)
     ops.receive (shift + i) λ r.
-      if is_scalar own then ops.store 4 r ops.sp offset
+      if is_scalar own then ops.store bytes r ops.sp offset
           else do
             it ← layout ctx ty
             copy_bytes r 0 ops.sp offset it.size

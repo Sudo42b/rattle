@@ -9,14 +9,15 @@ from RattleReference.Prelude use
     require, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌∷◌
 
 mod Codegen (ops : Ops) where
-from RattleEmbedded.Scalar ops use compute, read, switch_bits, write
+from RattleEmbedded.Word ops.register use modulus
+from RattleEmbedded.Scalar ops use bytes, compute, read, switch_bits, write
 use RattleEmbedded.Addressed ops as A
 
 abbrev Build : Type 0 → Type 0
 Build = Action ops.Image
 
 abbrev frame_size : List M.Ty → ℕ
-frame_size types = ops.frame (4 + 4 * length types)
+frame_size types = ops.frame (bytes + bytes * length types)
 
 abbrev arguments : List M.Operand → Build Unit
 arguments args = do
@@ -94,7 +95,7 @@ mod _ (types : List M.Ty) (terms : List M.Term) (stop : ℕ) where
       here ← ops.label
       end ← ops.label
       for_each keys λ key. do
-        require (key < 4294967296) "switch key exceeds one word"
+        require (key < modulus) "switch key exceeds one word"
         ops.constant ops.t1 key
         ops.if_equal here
       arms exits rest

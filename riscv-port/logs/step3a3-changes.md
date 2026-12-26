@@ -9,6 +9,7 @@
 | 3a.3.3 | 632 | 203 | 7/7 | 안 돌림 (spec대로) |
 | 3a.3.4 | 644 | 213 | 7/7 | 안 돌림 (spec대로) |
 | 3a.3.5 | 653 | 213 | 7/7 | 59/59 |
+| 3a.3.6 | 658 | 213 | 7/7 | 안 돌림 (spec대로) |
 
 ## 3a.3.2 `Word`, `Layout`
 
@@ -39,3 +40,10 @@
 - `Index.tags`는 variant 번호를 계속 `M.u32`로 둔다. 앞선 시험에서 `tags`가 거부된 것은 이 값까지 `u64`로 바꿨기 때문이다.
 - `Plan`: `u64` 배치에 `scalar_shape 7`을 주고, `u16`에서 `usize`로의 cast를 `size_widen`으로 구분한다. 생성기는 `from_half`와 `size_widen`을 같은 분기에서 처리하므로 rv32 결과는 같다.
 - `Main`의 입력은 폭과 상관없이 `u32`다.
+
+## 3a.3.6 `Codegen`, `Emitter`, `Scalar`, `Addressed`
+
+- `Ops`에 `register : PointerSize`를 더했다. 슬롯 하나는 레지스터 하나이고, `Scalar`의 `bytes`와 `whole`이 크기와 읽는 타입을 정한다.
+- 함께 바뀐 한도: 슬롯 채움, 값의 정렬, enum 태그 크기, switch 키, 값 하나를 저장하는 폭. `bits32`에서는 모두 이전과 같은 수다.
+- 오류 문구 하나가 바뀌었다: "value requires alignment greater than four"가 "... greater than one word"로. 이 문구를 확인하는 테스트는 없다.
+- 프레임과 오프셋의 한도(2041, 2048)는 명령의 즉시값에서 온 것이라 그대로 뒀다.
