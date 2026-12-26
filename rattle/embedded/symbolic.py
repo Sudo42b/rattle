@@ -38,6 +38,7 @@ from std.Bool use Bool, cond, false, not, true
 """
 
 WORDS = 2**32
+USIZES = 2**64  # A usize on a 64-bit register. On a 32-bit one it has the kind of a u32.
 MAX_PATHS = 32
 MAX_STATEMENTS = 2048
 MAX_ITERATIONS = 100
@@ -185,21 +186,23 @@ def hints(outline):
 def calculate(op, a, b, ordered):
     """Choose a range rule, its proof arguments and a readable result term."""
     x, y = a.name, b.name
+    words = USIZES if a.kind == "usize" else WORDS
+    width = words.bit_length() - 1
     if op == "mask":
         return min(a.cap, b.cap), "", f"bit_and {x} {y}"
     if op in {"combine", "toggle"}:
-        width = (max(a.cap, b.cap) - 1).bit_length()
+        used = (max(a.cap, b.cap) - 1).bit_length()
         fn = "bit_or" if op == "combine" else "bit_xor"
-        return 2**width, f" {width} omega omega omega", f"{fn} {x} {y}"
+        return 2**used, f" {used} omega omega omega", f"{fn} {x} {y}"
     if op in {"shr", "shl"}:
-        if b.cap > 32:
-            raise Unsupported("cannot prove shift count in 0..31")
+        if b.cap > width:
+            raise Unsupported(f"cannot prove shift count in 0..{width - 1}")
         count = f"(omega {y}.below)"
         if op == "shr":
             cap = ((a.cap - 1) >> b.minimum) + 1
             bound = f"(C.shift_bound {x}.cap {y}.n {cap} {b.minimum} grind_qf omega)"
             return cap, f" {cap} {count} {bound} omega", f"{x} / 2 ^ {y}"
-        return WORDS, f" {count}", f"{x} * 2 ^ {y} % modulus"
+        return words, f" {count}", f"{x} * 2 ^ {y} % modulus"
     if op in {"divide", "remainder"}:
         if not b.minimum:
             raise Unsupported("cannot prove a positive divisor")
@@ -218,8 +221,8 @@ def calculate(op, a, b, ordered):
         if a.minimum < b.cap - 1 and x != y and (y, x) not in ordered:
             raise Unsupported(f"cannot establish {a.kind} subtraction without underflow")
         return a.cap - b.minimum, f" {b.minimum} grind_qf (grind_qf {b.name}.below)", f"{x} - {y}"
-    if cap > WORDS:
-        raise Unsupported(f"cannot establish u32 {op} without overflow")
+    if cap > words:
+        raise Unsupported(f"cannot establish {'usize' if words == USIZES else 'u32'} {op} without overflow")
     return cap, " omega", term
 
 
@@ -268,7 +271,7 @@ class Shape:
     raw: bool = False
 
 
-def shape_of(parts):
+def shape_of(parts, register):
     if len(parts) != 1:
         raise Unsupported("malformed MIR layout hint")
     stmt, = parts
@@ -277,13 +280,15 @@ def shape_of(parts):
     if stmt.op == "scalar_shape":
         code, = stmt.args
         kinds = (("u32", 4, 4), ("u8", 1, 1), ("bool", 1, 1), ("unit", 0, 1),
-                 ("pointer", 4, 4), ("pointer", 4, 4), ("u16", 2, 2))
+                 ("pointer", register, register), ("pointer", register, register), ("u16", 2, 2))
+        if code == len(kinds):
+            raise Unsupported("usize values wider than u32 have no symbolic rules yet")
         if not 0 <= code < len(kinds):
             raise Unsupported("unknown scalar layout")
         return Shape(*kinds[code], raw=code == 5)
     if stmt.op == "array_shape":
         count, = stmt.args
-        element = shape_of(stmt.parts[0])
+        element = shape_of(stmt.parts[0], register)
         if element is None or count * element.size >= 2048 or count > 2048:
             raise Unsupported("unsupported array layout")
         return Shape("aggregate", count * element.size, element.align,
@@ -297,7 +302,7 @@ def shape_of(parts):
                 for field in part.parts[0]:
                     if field.op != "field_shape":
                         raise Unsupported("unsupported composite field")
-                    child = shape_of(field.parts[0])
+                    child = shape_of(field.parts[0], register)
                     if child is None:
                         raise Unsupported("unsupported composite field type")
                     members.append((field.args[0], child))
@@ -365,6 +370,8 @@ class Walk:
     selected operation. Counts, operands, and destinations are all checked
     by the kernel against the loaded code; this is not another emulator.
     """
+    register = 4  # Bytes, also of a pointer.
+
     def __init__(self, words):
         self.words = words
         self.decisions = []
@@ -378,7 +385,7 @@ class Split(Exception):
 
 class Builder:
     def __init__(self, walk, decisions, functions, guard_locals, addressed=False):
-        self.types = {fid: {s.args[0]: shape_of(s.parts[0]) for s in body if s.op == "known"}
+        self.types = {fid: {s.args[0]: shape_of(s.parts[0], walk.register) for s in body if s.op == "known"}
                       for fid, body in functions.items()}
         self.plain_types = {fid: {s.args[0] for s in body if s.op == "known" and s.args[1] == 1}
                             for fid, body in functions.items()}
@@ -503,7 +510,7 @@ class Builder:
             return name, depth
         if op == "region":
             slot, = args
-            shape = shape_of(stmt.parts[0])
+            shape = shape_of(stmt.parts[0], self.walk.register)
             if shape is None:
                 raise Unsupported("unsupported addressable storage type")
             index = self.allocations
@@ -620,7 +627,7 @@ class Builder:
             p = self.pointers.get(i)
             if p is None:
                 p = self.values[i].pointer
-            shape = shape_of(stmt.parts[0])
+            shape = shape_of(stmt.parts[0], self.walk.register)
             if p is None or shape is None:
                 raise Unsupported("unsupported borrowed value")
             return p, shape, None
@@ -1135,7 +1142,8 @@ class Builder:
             if v.kind == "pointer":
                 self.pointers[i] = v.pointer
             agree = {"u32": "(A.agree _ _ refl refl refl refl)", "unit": "(A.agree_empty _ _)",
-                     "pointer": "(A.agree _ _ refl refl refl refl)"}
+                     "pointer": "(A.agree _ _ refl refl refl refl)" if self.walk.register == 4 else (
+                         "(A.agree_eight _ _ refl refl refl refl refl refl refl refl)")}
             same = agree.get(v.kind, "(A.agree_one _ _ refl)")
             return self.step(f"T.fetch {args} {self.pointers[j]} ({v.scalar()}) refl refl (refl, refl) {same}")
         elif op in {"widen", "size_widen", "from_half"}:

@@ -37,6 +37,7 @@ class Target:
     emulate: Callable
     vectors: bytes = b""
     word_walker: type[symbolic.Walk] | None = None
+    bits: int = 32
 
 
 class Error(Exception):
@@ -336,6 +337,27 @@ def elf32(target, code):
     return payload.ljust(sections, b"\0") + bytes(40) + text + shstrtab
 
 
+
+def elf64(target, code):
+    """The same file as `elf32`, in the ELF64 layout."""
+    ident = b"\x7fELF\x02\x01\x01" + bytes(9)
+    names = b"\0.text\0.shstrtab\0"
+    offset = 128  # ELF64 header, one program header, padding to 16 bytes
+    strings = offset + len(code)
+    sections = (strings + len(names) + 7) & ~7
+    header = struct.pack("<16sHHI3QI6H", ident, 2, target.machine, 1, target.entry, 64, sections, target.flags,
+                         64, 56, 1, 64, 3, 2)
+    load = struct.pack("<2I6Q", 1, 5, offset, target.base, target.base, len(code), len(code), 16)
+    text = struct.pack("<2I4Q2I2Q", 1, 1, 6, target.base, offset, len(code), 0, 0, 4, 0)
+    shstrtab = struct.pack("<2I4Q2I2Q", 7, 3, 0, 0, strings, len(names), 0, 0, 1, 0)
+    payload = (header + load).ljust(offset, b"\0") + code + names
+    return payload.ljust(sections, b"\0") + bytes(64) + text + shstrtab
+
+
+def executable(target, code):
+    return {32: elf32, 64: elf64}[target.bits](target, code)
+
+
 def publish(output, files, source):
     # Stage all data on the destination filesystem before replacing any file.
     # A full disk or a conflicting path must not truncate an earlier build.
@@ -372,7 +394,7 @@ def execute(target, args):
         if args.expect is not None and status != args.expect:
             raise Error(f"expected main to return {args.expect}, MIR returned {status}")
         raw = target.vectors + struct.pack(f"<{len(words)}{target.unit}", *words)
-        elf = elf32(target, raw)
+        elf = executable(target, raw)
         word_proof = word_derivation(target, work, source, words) if word_input else None
         instructions, stack = bounds(reports, word_proof)
         proof = certificate(target, source, words, raw, elf, status, count, peak,

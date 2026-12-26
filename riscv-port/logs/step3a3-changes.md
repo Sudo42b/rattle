@@ -10,6 +10,7 @@
 | 3a.3.4 | 644 | 213 | 7/7 | 안 돌림 (spec대로) |
 | 3a.3.5 | 653 | 213 | 7/7 | 59/59 |
 | 3a.3.6 | 658 | 213 | 7/7 | 안 돌림 (spec대로) |
+| 3a.3.7 | 660 | 213 | 7/7 | 안 돌림 (spec대로) |
 
 ## 3a.3.2 `Word`, `Layout`
 
@@ -47,3 +48,11 @@
 - 함께 바뀐 한도: 슬롯 채움, 값의 정렬, enum 태그 크기, switch 키, 값 하나를 저장하는 폭. `bits32`에서는 모두 이전과 같은 수다.
 - 오류 문구 하나가 바뀌었다: "value requires alignment greater than four"가 "... greater than one word"로. 이 문구를 확인하는 테스트는 없다.
 - 프레임과 오프셋의 한도(2041, 2048)는 명령의 즉시값에서 온 것이라 그대로 뒀다.
+
+## 3a.3.7 `Elf`, `firmware.py`, `symbolic.py`
+
+- `Elf.payload64`와 `firmware.elf64`를 더했다. `Target.bits`가 형식을 고르고 기본값은 32다. ELF32 쪽은 그대로다.
+- 확인: `../scripts/step3a3_elf_check.py`. 정상 파일은 두 형식 모두 받는다. 헤더 바이트를 하나씩 바꾸면 ELF32는 96개 중 65개, ELF64는 128개 중 97개를 거부한다. 나머지는 두 형식 모두 파서가 보지 않는 위치(ident 7 이후, 섹션 표의 위치와 개수, 채움)다. 잘린 파일과 다른 machine도 거부한다. readelf와 objcopy도 같은 내용으로 읽는다.
+- `symbolic.py`: 산술 범위와 shift 상한은 값의 종류로, 포인터의 크기와 비교는 `Walk.register`로 정한다.
+- 64비트 `usize` 지역 변수는 명시적으로 거부한다. 그 증명 문장은 검사할 백엔드가 없어 만들지 않았다.
+- `WORDS` 측정: `../scripts/step3a3_words_measure.py 300 3`. 생성기의 `calculate`가 고른 규칙으로 연산 2100개를 검사했다. 2^32는 1.32초(1.25~1.34), 235 MiB. 2^64는 1.34초(1.33~1.36), 256 MiB.

@@ -1,4 +1,5 @@
--- ELF32 little-endian executable with one RX segment at the load address.
+-- ELF32 or ELF64 little-endian executable with one RX segment at the load
+-- address, for a register of the same width.
 -- Bytes outside the segment, including section names, are not executable.
 from RattleLanguage.Options use only_if
 from RattleReference.Prelude use
@@ -44,3 +45,33 @@ mod _ (machine base entry flags : ℕ) (elf : List ℕ) where
           && 0 < size
           && 96 + size ≤ length elf)
         (take size (skip 96 elf))
+
+  -- An address, offset or size of ELF64 takes eight bytes.
+  abbrev long : ℕ → ℕ
+  long i = field i + 4294967296 * field (i + 4)
+
+  abbrev pub payload64 : Option (List ℕ)
+  payload64 =
+      let size = long 96 in
+      only_if
+        (all (◌< 256) elf
+          && same_text (take 7 elf) [ 0x7f, 69, 76, 70, 2, 1, 1 ]
+          && half 16 == 2
+          && half 18 == machine
+          && field 20 == 1
+          && long 24 == entry
+          && long 32 == 64
+          && field 48 == flags
+          && half 52 == 64
+          && half 54 == 56
+          && half 56 == 1
+          && field 64 == 1
+          && field 68 == 5
+          && long 72 == 128
+          && long 80 == base
+          && long 88 == base
+          && long 104 == size
+          && long 112 == 16
+          && 0 < size
+          && 128 + size ≤ length elf)
+        (take size (skip 128 elf))
