@@ -1,15 +1,16 @@
 -- The MIR values and validity judgement of an integer type. `size` is the
 -- width of that type, not of a register: a 64-bit backend uses u32 at
 -- bits32 and usize at bits64.
-from Prim.Native.Nat use ℕ, ◌<◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌^◌
 from RattleIntegers.Integer use pos
 from RattleLanguage.Operators use binary_value
 use RattleLanguage.Syntax as M
 from RattleLanguage.Target use PointerSize, bits32, bits64
-from RattleLanguage.Value use Value, fits, int
+from RattleLanguage.Value use Value, eqb_IntTy, fits, from_bits, int, to_bits, width
+from native.Nat use mod-eq_of_lt
 from std.Bool use Bool, cond, true
 from std.Option use some
-from std.Path use ◌≡◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
 mod Word (size : PointerSize) where
 
 abbrev pub modulus : ℕ
@@ -27,6 +28,33 @@ bit b = cond b 1 0
 abbrev pub byte : ℕ → Value
 byte n = int M.u8 (pos n)
 
+-- Bounds of the narrower types stay below any size of a word.
+pub half_below : 65536 < modulus
+half_below = go size
+  where
+    go : (s : PointerSize)
+        → 65536 < elim s [ bits32 ↦ 4294967296 | bits64 ↦ 18446744073709551616 ]
+    go bits32 = omega
+    go bits64 = omega
+
+-- What computes at each size, stated for the proofs that leave it open.
+pub same_integer : eqb_IntTy integer integer ≡ true
+same_integer = go size
+  where
+    go : (s : PointerSize)
+        → eqb_IntTy (elim s [ bits32 ↦ M.u32 | bits64 ↦ M.u64 ]) (elim s [ bits32 ↦ M.u32 | bits64 ↦ M.u64 ]) ≡ true
+    go bits32 = refl
+    go bits64 = refl
+
+pub power : 2 ^ width integer ≡ modulus
+power = go size
+  where
+    go : (s : PointerSize)
+        → 2 ^ width (elim s [ bits32 ↦ M.u32 | bits64 ↦ M.u64 ])
+          ≡ elim s [ bits32 ↦ 4294967296 | bits64 ↦ 18446744073709551616 ]
+    go bits32 = refl
+    go bits64 = refl
+
 pub fits_word : (x : ℕ) → x < modulus → fits integer (pos x) ≡ true
 fits_word x h = go size x h
   where
@@ -35,6 +63,15 @@ fits_word x h = go size x h
         → fits (elim s [ bits32 ↦ M.u32 | bits64 ↦ M.u64 ]) (pos x) ≡ true
     go bits32 x h = grind_qf
     go bits64 x h = grind_qf
+
+pub to_word : (x : ℕ) → to_bits integer (pos x) ≡ x % modulus
+to_word x = ap (λ m. x % m) power
+
+pub of_word : (x : ℕ) → x < modulus → to_bits integer (pos x) ≡ x
+of_word x h = to_word x ∙ mod-eq_of_lt h
+
+pub from_word : (x : ℕ) → x < modulus → from_bits integer x ≡ pos x
+from_word x h = rw (fits_word x h) refl
 
 pub fits_byte : (x : ℕ) → x < 256 → fits M.u8 (pos x) ≡ true
 fits_byte x h = grind_qf

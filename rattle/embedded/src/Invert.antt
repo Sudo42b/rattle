@@ -1,19 +1,28 @@
 -- Strict MIR ones' complement, independent of the selected instruction.
-from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use pos
 from RattleLanguage.Operators use unary_value
 use RattleLanguage.Syntax as M
-from RattleLanguage.Target use bits32
-from RattleEmbedded.Calc use Number
-from RattleEmbedded.Word bits32 use byte, fits_byte, fits_word, modulus, word
+from RattleLanguage.Target use PointerSize
+from RattleLanguage.Value use from_bits, int, to_bits, width
 from native.Nat use mod-eq_of_lt
 from std.Option use some
-from std.Path use refl, ◌≡◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+mod Invert (size : PointerSize) where
+from RattleEmbedded.Calc size use Number
+from RattleEmbedded.Word size use byte, fits_byte, from_word, integer, modulus, of_word, power, word
 
 abbrev pub flipped : (limit x : ℕ) → limit ≤ modulus → 0 < limit → Number
-flipped limit x fits pos = record { n = limit - 1 - x; cap = limit; below = omega; fits = fits }
+flipped limit x fits positive = record { n = limit - 1 - x; cap = limit; below = omega; fits = fits }
 
 pub wide : (n : ℕ) → n < modulus → unary_value M.not (word n) ≡ some (word (modulus - 1 - n))
-wide n h = rw (mod-eq_of_lt h, fits_word (modulus - 1 - n) omega) refl
+wide n h =
+    ap (λ x. some (int integer (from_bits integer x))) same
+    ∙ ap (λ z. some (int integer z)) (from_word (modulus - 1 - n) omega)
+  where
+    same : 2 ^ width integer - 1 - to_bits integer (pos n) ≡ modulus - 1 - n
+    same = rw (of_word n h, power) refl
 
 pub octet : (n : ℕ) → n < 256 → unary_value M.not (byte n) ≡ some (byte (255 - n))
 octet n h = rw (mod-eq_of_lt h, fits_byte (255 - n) omega) refl

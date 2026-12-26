@@ -1,21 +1,24 @@
 -- Range certificates for integer expressions. Bounds are exclusive and are
 -- checked without enumerating the input. Every calculation also has to be
--- defined according to the actual MIR binary operator.
+-- defined according to the actual MIR binary operator, at an integer type of
+-- width `size`. That width, not the register's, bounds a shift count.
 from Prim.Native.Nat use
     bit_and, bit_or, bit_xor, min, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleIntegers.Integer use eqb_ℤ, pos, ◌-ℤ◌
 use RattleLanguage.Syntax as M
-from RattleLanguage.Value use bool
-from RattleLanguage.Target use bits32
-from RattleEmbedded.Word bits32 use fits_word
-from RattleEmbedded.Word bits32 use Valid, bit, modulus, word
+from RattleLanguage.Value use bool, width
+from RattleLanguage.Target use PointerSize
 from native.Bits use bit_and-le_left, bit_and-le_right, bit_or-lt-two-pow, bit_xor-lt-two-pow
 from native.Bool use eqb, leb, ltb, ltb-eq-true_iff
 from native.Nat use
-    add-zero, div-le_self, div-lt_iff_lt-mul, lt_of_lt_of_le, mod-eq_of_lt, mod-lt, mul-le-mul,
+    add-zero, div-le_self, div-lt_iff_lt-mul, lt_of_lt_of_le, mod-lt, mul-le-mul,
     mul-le-mul_left, one-le-pow, pow-le-pow_right
 from std.Bool use Bool, false, not, true
 from std.Path use refl, subst, ◌≡◌
+
+mod Calc (size : PointerSize) where
+from RattleEmbedded.Word size use
+    Valid, bit, fits_word, from_word, half_below, integer, modulus, of_word, same_integer, to_word, word
 
 pub record Number : Type 0 where
   pub n : ℕ
@@ -68,13 +71,13 @@ mod _ (a b : Number) where
       fits = omega a.fits;
     };
     correct =
-        rw (mod-eq_of_lt (small a), mod-eq_of_lt (small b),
-            fits_word (bit_and a.n b.n) (omega (small a, bit_and-le_left a.n b.n)))
+        rw (same_integer, of_word a.n (small a), of_word b.n (small b),
+            from_word (bit_and a.n b.n) (omega (small a, bit_and-le_left a.n b.n)))
           refl;
   }
 
   abbrev pub shr :
-      (limit : ℕ) → b.n < 32 → a.cap ≤ limit * 2 ^ b.n → limit ≤ modulus → Calculation a b
+      (limit : ℕ) → b.n < width integer → a.cap ≤ limit * 2 ^ b.n → limit ≤ modulus → Calculation a b
   shr limit count bound fits = record {
     op = M.shr M.strict;
     value = record {
@@ -83,7 +86,7 @@ mod _ (a b : Number) where
       below = (div-lt_iff_lt-mul (omega (one-le-pow b.n 2 omega))).1 (lt_of_lt_of_le a.below bound);
       fits = fits;
     };
-    correct = rw ((ltb-eq-true_iff b.n 32).1 count) refl;
+    correct = rw (same_integer, (ltb-eq-true_iff b.n (width integer)).1 count) refl;
   }
 
   abbrev pub combine :
@@ -96,8 +99,8 @@ mod _ (a b : Number) where
         op = M.bit_or;
         value = record { n = bit_or a.n b.n; cap = 2 ^ width; below = below; fits = fits };
         correct =
-            rw (mod-eq_of_lt (small a), mod-eq_of_lt (small b),
-                fits_word (bit_or a.n b.n) (lt_of_lt_of_le below fits))
+            rw (same_integer, of_word a.n (small a), of_word b.n (small b),
+                from_word (bit_or a.n b.n) (lt_of_lt_of_le below fits))
               refl;
       }
 
@@ -111,19 +114,19 @@ mod _ (a b : Number) where
         op = M.bit_xor;
         value = record { n = bit_xor a.n b.n; cap = 2 ^ width; below = below; fits = fits };
         correct =
-            rw (mod-eq_of_lt (small a), mod-eq_of_lt (small b),
-                fits_word (bit_xor a.n b.n) (lt_of_lt_of_le below fits))
+            rw (same_integer, of_word a.n (small a), of_word b.n (small b),
+                from_word (bit_xor a.n b.n) (lt_of_lt_of_le below fits))
               refl;
       }
 
-  abbrev pub shl : b.n < 32 → Calculation a b
+  abbrev pub shl : b.n < width integer → Calculation a b
   shl count =
       let n = a.n * 2 ^ b.n % modulus in
       let h : n < modulus = mod-lt _ omega in
       record {
         op = M.shl M.strict;
         value = input n h;
-        correct = rw ((ltb-eq-true_iff b.n 32).1 count, fits_word n h) refl;
+        correct = rw (same_integer, (ltb-eq-true_iff b.n (width integer)).1 count, to_word (a.n * 2 ^ b.n), from_word n h) refl;
       }
 
   abbrev pub divide :
@@ -133,7 +136,7 @@ mod _ (a b : Number) where
       record {
         op = M.div M.strict;
         value = record { n = a.n / b.n; cap = limit; below = below; fits = fits };
-        correct = rw (nonzero b.n positive, fits_word (a.n / b.n) (lt_of_lt_of_le below fits)) refl;
+        correct = rw (same_integer, nonzero b.n positive, fits_word (a.n / b.n) (lt_of_lt_of_le below fits)) refl;
       }
 
   abbrev pub remainder : 0 < b.n → Calculation a b
@@ -146,7 +149,7 @@ mod _ (a b : Number) where
       fits = omega b.fits;
     };
     correct =
-        rw (nonzero b.n positive, fits_word (a.n / b.n) (omega (div-le_self a.n b.n, small a)))
+        rw (same_integer, nonzero b.n positive, fits_word (a.n / b.n) (omega (div-le_self a.n b.n, small a)))
           refl;
   }
 
@@ -156,7 +159,7 @@ mod _ (a b : Number) where
       record {
         op = M.add M.strict;
         value = record { n = a.n + b.n; cap = a.cap + b.cap - 1; below = below; fits = fits };
-        correct = rw (fits_word (a.n + b.n) (lt_of_lt_of_le below fits)) refl;
+        correct = rw (same_integer, fits_word (a.n + b.n) (lt_of_lt_of_le below fits)) refl;
       }
 
   abbrev pub minus : (minimum : ℕ) → minimum ≤ b.n → b.n ≤ a.n → Calculation a b
@@ -168,7 +171,7 @@ mod _ (a b : Number) where
       below = omega a.below;
       fits = omega a.fits;
     };
-    correct = rw (difference a.n b.n ordered, fits_word (a.n - b.n) (omega (small a))) refl;
+    correct = rw (same_integer, difference a.n b.n ordered, fits_word (a.n - b.n) (omega (small a))) refl;
   }
 
   abbrev pub times : (a.cap - 1) * (b.cap - 1) < modulus → Calculation a b
@@ -180,7 +183,7 @@ mod _ (a b : Number) where
       record {
         op = M.mul M.strict;
         value = record { n = a.n * b.n; cap = cap; below = below; fits = omega };
-        correct = rw (fits_word (a.n * b.n) omega) refl;
+        correct = rw (same_integer, fits_word (a.n * b.n) omega) refl;
       }
 
 -- A comparison has a boolean MIR result; its cast to u8 preserves the
@@ -199,7 +202,7 @@ is_bit true = omega
 is_bit false = omega
 
 abbrev pub flag : Bool → Number
-flag p = record { n = bit p; cap = 2; below = is_bit p; fits = omega }
+flag p = record { n = bit p; cap = 2; below = is_bit p; fits = omega half_below }
 
 abbrev pub lt : ℕ → ℕ → Bool
 lt a b = ltb a b
@@ -224,40 +227,40 @@ mod _ (a b : Number) where
   compare_lt = record {
     op = M.lt;
     test = lt a.n b.n;
-    correct = rw (add-zero a.n, add-zero b.n) refl;
+    correct = rw (same_integer, add-zero a.n, add-zero b.n) refl;
   }
 
   abbrev pub compare_le : Comparison a b
   compare_le = record {
     op = M.le;
     test = le a.n b.n;
-    correct = rw (add-zero a.n, add-zero b.n) refl;
+    correct = rw (same_integer, add-zero a.n, add-zero b.n) refl;
   }
 
   abbrev pub compare_gt : Comparison a b
   compare_gt = record {
     op = M.gt;
     test = gt a.n b.n;
-    correct = rw (add-zero a.n, add-zero b.n) refl;
+    correct = rw (same_integer, add-zero a.n, add-zero b.n) refl;
   }
 
   abbrev pub compare_ge : Comparison a b
   compare_ge = record {
     op = M.ge;
     test = ge a.n b.n;
-    correct = rw (add-zero a.n, add-zero b.n) refl;
+    correct = rw (same_integer, add-zero a.n, add-zero b.n) refl;
   }
 
   abbrev pub compare_eq : Comparison a b
   compare_eq = record {
     op = M.eq;
     test = eq a.n b.n;
-    correct = rw (add-zero a.n, add-zero b.n) refl;
+    correct = rw (same_integer, add-zero a.n, add-zero b.n) refl;
   }
 
   abbrev pub compare_ne : Comparison a b
   compare_ne = record {
     op = M.ne;
     test = ne a.n b.n;
-    correct = rw (add-zero a.n, add-zero b.n) refl;
+    correct = rw (same_integer, add-zero a.n, add-zero b.n) refl;
   }

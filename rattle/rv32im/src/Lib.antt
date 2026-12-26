@@ -1,5 +1,6 @@
 -- A freestanding single-hart target for the reference front end.
 
+from RattleLanguage.Target use bits32
 pub mod Target
 pub mod Frontend
 pub use RattleEmbedded.Contracts
@@ -23,7 +24,7 @@ pub use RattleEmbedded.Loop 4 as Loop
 pub use RattleEmbedded.Main 4 as Main
 pub use RattleEmbedded.Calls 4 as Calls
 pub use RattleEmbedded.AggregateCalls 4 as AggregateCalls
-pub use RattleEmbedded.Calc
+pub use RattleEmbedded.Calc bits32 as Calc
 pub mod Byte
 pub mod Half
 pub mod Index

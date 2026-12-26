@@ -16,7 +16,7 @@ use RattleLanguage.Syntax as M
 from RattleLanguage.Value use Pointer, Value, bool, int, ptr, unit
 from RattleMachine.World use World
 from RattleLanguage.Target use bits32
-from RattleEmbedded.Calc use is_bit
+from RattleEmbedded.Calc bits32 use is_bit
 from RattleEmbedded.Effects use Eval, bind, ready
 use RattleEmbedded.Straight as S
 from RattleEmbedded.Word bits32 use bit, word

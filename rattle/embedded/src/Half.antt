@@ -8,7 +8,7 @@ use RattleLanguage.Syntax as M
 from RattleLanguage.Types use scalar
 from RattleLanguage.Value use Value, fits, int, no_provenance, to_bits
 from RattleLanguage.Target use bits32
-from RattleEmbedded.Calc use Number, difference, nonzero
+from RattleEmbedded.Calc bits32 use Number, difference, nonzero
 from RattleEmbedded.Encoding use Encoded, read
 from RattleEmbedded.Word bits32 use modulus
 from native.Bool use ltb-eq-true_iff

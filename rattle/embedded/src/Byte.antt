@@ -4,7 +4,7 @@ from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+�
 from RattleLanguage.Operators use binary_value
 use RattleLanguage.Syntax as M
 from RattleLanguage.Target use bits32
-from RattleEmbedded.Calc use Number, difference, nonzero
+from RattleEmbedded.Calc bits32 use Number, difference, nonzero
 from RattleEmbedded.Word bits32 use byte, fits_byte
 from native.Bool use ltb-eq-true_iff
 from native.Nat use div-le_self, mod-eq_of_lt, mod-lt
