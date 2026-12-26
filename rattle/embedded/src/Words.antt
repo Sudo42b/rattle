@@ -1,11 +1,12 @@
 -- A universal, per-image word-input certificate, without a table of inputs.
 from Prim.Native.Nat use ◌<◌
+from RattleLanguage.Target use bits32
 from RattleEmbedded.Backend use Backend
 from RattleEmbedded.Entry use word_input
 from RattleEmbedded.Frontend use App, lower_for
 from RattleEmbedded.Platform use Initial, Report, supply
 from RattleEmbedded.Source use permitted
-from RattleEmbedded.Word use modulus
+from RattleEmbedded.Word bits32 use modulus
 from RattleReference.Prelude use List, Outcome, Result, Text, accepted, some, ℕ, ◌>>=◌
 from std.Bool use Bool, cond, false, true
 from std.Path use refl, subst, ◌≡◌

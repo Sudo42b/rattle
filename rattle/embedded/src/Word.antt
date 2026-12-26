@@ -1,18 +1,25 @@
--- The MIR values and validity judgement shared by 32-bit backends.
+-- The MIR values and validity judgement of an integer type. `size` is the
+-- width of that type, not of a register: a 64-bit backend uses u32 at
+-- bits32 and usize at bits64.
 from Prim.Native.Nat use ℕ, ◌<◌
 from RattleIntegers.Integer use pos
 from RattleLanguage.Operators use binary_value
 use RattleLanguage.Syntax as M
+from RattleLanguage.Target use PointerSize, bits32, bits64
 from RattleLanguage.Value use Value, fits, int
 from std.Bool use Bool, cond, true
 from std.Option use some
 from std.Path use ◌≡◌
+mod Word (size : PointerSize) where
 
 abbrev pub modulus : ℕ
-modulus = 4294967296
+modulus = elim size [ bits32 ↦ 4294967296 | bits64 ↦ 18446744073709551616 ]
+
+abbrev pub integer : M.IntTy
+integer = elim size [ bits32 ↦ M.u32 | bits64 ↦ M.u64 ]
 
 abbrev pub word : ℕ → Value
-word a = int M.u32 (pos a)
+word a = int integer (pos a)
 
 abbrev pub bit : Bool → ℕ
 bit b = cond b 1 0
@@ -20,8 +27,14 @@ bit b = cond b 1 0
 abbrev pub byte : ℕ → Value
 byte n = int M.u8 (pos n)
 
-pub fits_word : (x : ℕ) → x < modulus → fits M.u32 (pos x) ≡ true
-fits_word x h = grind_qf
+pub fits_word : (x : ℕ) → x < modulus → fits integer (pos x) ≡ true
+fits_word x h = go size x h
+  where
+    go : (s : PointerSize) (x : ℕ)
+        → x < elim s [ bits32 ↦ 4294967296 | bits64 ↦ 18446744073709551616 ]
+        → fits (elim s [ bits32 ↦ M.u32 | bits64 ↦ M.u64 ]) (pos x) ≡ true
+    go bits32 x h = grind_qf
+    go bits64 x h = grind_qf
 
 pub fits_byte : (x : ℕ) → x < 256 → fits M.u8 (pos x) ≡ true
 fits_byte x h = grind_qf

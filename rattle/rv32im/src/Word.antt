@@ -7,9 +7,10 @@ from RattleLanguage.Operators use exact
 from RattleLanguage.Proofs.Value use to_bits-from_bits
 use RattleLanguage.Syntax as M
 from RattleLanguage.Value use Value, bool, from_bits, int, to_bits
+from RattleLanguage.Target use bits32
 from RattleRV32.Assembler use assemble
 from RattleRV32.Machine use State, next, register, step, write
-pub from RattleEmbedded.Word use Valid, bit, modulus, word
+pub from RattleEmbedded.Word bits32 use Valid, bit, modulus, word
 from RattleRV32.Scalar use arithmetic, t0, t1
 from RattleReference.Prelude use accepted, refused
 from native.Bits use bit_and-le_left, bit_or-lt-two-pow, bit_xor-eq-zero_iff, bit_xor-lt-two-pow

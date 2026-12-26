@@ -1,9 +1,10 @@
 -- XORI t0,t0,-1 is followed by the result-width mask for u8 and bool.
 -- The input includes the full register expression from the last store.
 from Prim.Native.Nat use bit_and, bit_xor, ℕ, ◌%◌, ◌-◌, ◌<◌
+from RattleLanguage.Target use bits32
 from RattleEmbedded.Encoding use Encoded
 pub from RattleEmbedded.Invert use flipped, octet, wide
-from RattleEmbedded.Word use bit, modulus
+from RattleEmbedded.Word bits32 use bit, modulus
 from native.Bits use bit_and-two-pow-sub-one, bit_not_of_lt, bit_xor-two-pow-sub-one
 from native.Nat use mod-eq_of_lt
 from std.Bool use Bool, false, not, true

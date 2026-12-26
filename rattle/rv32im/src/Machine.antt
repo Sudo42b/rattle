@@ -2,6 +2,7 @@
 -- Entry is the first instruction in RAM. Only x0 has a fixed reset value.
 -- The certificate is parametric in every other register and stack word.
 from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from RattleLanguage.Target use bits32
 pub from RattleEmbedded.Platform use Initial, Report, halt, next, supply, unknown
 use RattleEmbedded.Platform as Platform
 use RattleEmbedded.Runner as Runner
@@ -16,7 +17,7 @@ from std.Bool use Bool, beq, cond, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, get_or, map, none, some
 
-pub from RattleEmbedded.Word use modulus
+pub from RattleEmbedded.Word bits32 use modulus
 
 abbrev reduce : ℕ → ℕ
 reduce n = n % modulus

@@ -4,12 +4,13 @@
 사용: python3 riscv-port/scripts/step3a3_regression.py [--tests] [--jobs N]
 QEMU 8.2 이상이 PATH에 있어야 한다. 테스트는 나눠서 동시에 돌리지만 하나도 빼지 않는다.
 """
-import argparse, os, re, subprocess, sys, tempfile, time
+import argparse, os, re, shutil, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 RV32 = ROOT / "rattle/rv32im"
+ANTT = ROOT / "antt/target/release/antt"
 BUILD = ROOT / "rattle/build/rv32im"
 SUMS = ROOT / "riscv-port/logs/step3a-rv32-elf.sha256"
 TESTS = 59
@@ -41,7 +42,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--tests", action="store_true")
 parser.add_argument("--jobs", type=int, default=10)
 args = parser.parse_args()
-good = show(run("check", [ROOT / "antt/target/release/antt", "check", "--no-cache", "--step-limit",
+good = show(run("check", [ANTT, "check", "--no-cache", "--step-limit",
                           "10000000000", "src"]), "checked together")
 
 for name in EXAMPLES:  # 앞선 빌드의 파일이 해시 검사를 통과하지 못하게 한다.
@@ -61,9 +62,18 @@ if args.tests:
         print(f"[FAIL] 테스트가 {len(names)}개다. 기준은 {TESTS}개")
     passed = 0
     with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(args.jobs) as pool:
-        # 작업자마다 캐시를 따로 둔다. 한 테스트의 결과가 다른 테스트에 섞이지 않는다.
-        runs = [pool.submit(run, n, [sys.executable, "-B", "-m", "unittest", f"test_rv32.FirmwareTests.{n}"],
-                            env={"ANTT_CACHE_DIR": f"{tmp}/{n}"}) for n in names]
+        # 라이브러리만 검사한 캐시를 테스트마다 복사한다. 한 테스트의 결과가 다른 테스트에 섞이지 않는다.
+        good &= show(run("warm", [ANTT, "check", "--step-limit", "10000000000", "src"],
+                         env={"ANTT_CACHE_DIR": f"{tmp}/library"}), "checked together")
+
+        def test(n):
+            shutil.copytree(f"{tmp}/library", f"{tmp}/{n}")
+            r = run(n, [sys.executable, "-B", "-m", "unittest", f"test_rv32.FirmwareTests.{n}"],
+                    env={"ANTT_CACHE_DIR": f"{tmp}/{n}"})
+            shutil.rmtree(f"{tmp}/{n}")
+            return r
+
+        runs = [pool.submit(test, n) for n in names]
         for r in (f.result() for f in runs):
             ok = r[1] == 0 and "Ran 1 test" in r[2] and "skipped" not in r[2]
             passed += ok

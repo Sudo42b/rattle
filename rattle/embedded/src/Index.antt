@@ -10,10 +10,10 @@ from RattleLanguage.Layout.Shapes use read_variant
 from RattleLanguage.MemoryOp use load
 from RattleLanguage.Options use bind, ◌>>=◌
 use RattleLanguage.Syntax as M
-from RattleLanguage.Target use int_align
+from RattleLanguage.Target use bits32, int_align
 from RattleLanguage.Types use Concrete, array_of, simd_of
 from RattleLanguage.Value use Pointer, int, ptr
-from RattleEmbedded.Word use word
+from RattleEmbedded.Word bits32 use word
 from std.Option use Option, none, some
 from std.Path use refl, ◌∙◌, ◌≡◌
 

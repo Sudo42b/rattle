@@ -1,7 +1,8 @@
 -- Exact expressions for 32-bit loads and little-endian scalar and
 -- aggregate copies. The selector supplies its own narrowing operations.
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
-from RattleEmbedded.Word use modulus
+from RattleLanguage.Target use bits32
+from RattleEmbedded.Word bits32 use modulus
 from native.Nat use mod-eq_of_lt, mod-lt
 from std.Option use some
 from std.Path use ap, refl, ◌≡◌

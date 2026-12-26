@@ -7,16 +7,17 @@ from RattleLanguage.Operators use binary_value, cast_value, unary_value
 use RattleLanguage.Syntax as M
 from RattleLanguage.Types use scalar
 from RattleLanguage.Value use Value, fits, int, no_provenance, to_bits
+from RattleLanguage.Target use bits32
 from RattleEmbedded.Calc use Number, difference, nonzero
 from RattleEmbedded.Encoding use Encoded, read
-from RattleEmbedded.Word use modulus
+from RattleEmbedded.Word bits32 use modulus
 from native.Bool use ltb-eq-true_iff
 from native.Nat use div-le_self, mod-eq_of_lt, mod-lt
 from std.Option use some
 from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
 mod Half (alignment : ℕ) where
-from RattleEmbedded.Layout alignment use target
+from RattleEmbedded.Layout bits32 alignment use target
 from RattleEmbedded.Aggregates alignment use Cell
 
 abbrev pub half : ℕ → Value

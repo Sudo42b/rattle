@@ -1,8 +1,9 @@
 -- ANDI normalizes the full register result to an octet.
 from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌<◌
+from RattleLanguage.Target use bits32
 pub from RattleEmbedded.Byte use Valid, combine, divide, low, mask, minus, plus, remainder, shl, shr, times, toggle
 from RattleEmbedded.Encoding use Encoded
-from RattleEmbedded.Word use modulus
+from RattleEmbedded.Word bits32 use modulus
 from native.Bits use bit_and-two-pow-sub-one
 from native.Nat use dvd-mul_right, mod-eq_of_lt, mod-mod_of_dvd
 

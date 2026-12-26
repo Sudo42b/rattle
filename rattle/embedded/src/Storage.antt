@@ -19,10 +19,11 @@ from RattleMachine.Machine use is_asleep
 from RattleMachine.World use World, perform
 from RattleMemory.Memory use MemoryChoice
 from RattleMemory.Result use done
+from RattleLanguage.Target use bits32
 from RattleEmbedded.Effects use Eval, bind, effect, ready
 from RattleEmbedded.Straight use Does
-pub from RattleEmbedded.Word use byte, fits_byte, fits_word
-from RattleEmbedded.Word use bit, modulus, word
+pub from RattleEmbedded.Word bits32 use byte, fits_byte, fits_word
+from RattleEmbedded.Word bits32 use bit, modulus, word
 from RattleTrees.Tree use pure, ◌>>=◌
 from std.Bool use Bool, false, true
 from std.List use List
@@ -30,7 +31,7 @@ from std.Option use some
 from std.Path use refl, ◌≡◌
 
 mod Storage (alignment : ℕ) where
-from RattleEmbedded.Layout alignment use target
+from RattleEmbedded.Layout bits32 alignment use target
 
 
 abbrev pub bytes : ℕ → Bytes

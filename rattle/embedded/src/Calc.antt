@@ -6,8 +6,9 @@ from Prim.Native.Nat use
 from RattleIntegers.Integer use eqb_ℤ, pos, ◌-ℤ◌
 use RattleLanguage.Syntax as M
 from RattleLanguage.Value use bool
-from RattleEmbedded.Word use fits_word
-from RattleEmbedded.Word use Valid, bit, modulus, word
+from RattleLanguage.Target use bits32
+from RattleEmbedded.Word bits32 use fits_word
+from RattleEmbedded.Word bits32 use Valid, bit, modulus, word
 from native.Bits use bit_and-le_left, bit_and-le_right, bit_or-lt-two-pow, bit_xor-lt-two-pow
 from native.Bool use eqb, leb, ltb, ltb-eq-true_iff
 from native.Nat use
