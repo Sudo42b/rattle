@@ -1,10 +1,14 @@
 -- Little-endian copies of a word, byte by byte. `value` is the width of the
 -- MIR value and says how many bytes there are. `size` is the width of the
 -- register that each byte passes through.
+--
+-- The RISC-V calling convention sign-extends a u32 to a 64-bit register, so
+-- the register then holds `held n` and not `n`. At any other widths the two
+-- are one number.
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
 from RattleLanguage.Target use PointerSize, bits32, bits64
 from native.Nat use mod-lt
-from std.Path use ap, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
 mod Packing (value size : PointerSize) where
 from RattleEmbedded.Encoding size use Encoded, keeps_byte
@@ -18,6 +22,45 @@ sum bits64 bytes =
     + 256 * (bytes 1 + 256 * (bytes 2 + 256 * (bytes 3
     + 256 * (bytes 4 + 256 * (bytes 5 + 256 * (bytes 6 + 256 * (bytes 7 + 256 * 0)))))))
 
+abbrev extended : (value size : PointerSize) → ℕ → ℕ
+extended bits32 bits64 n = n + n / 2147483648 * 18446744069414584320
+extended bits32 bits32 n = n
+extended bits64 _ n = n
+
+abbrev pub held : ℕ → ℕ
+held = extended value size
+
+-- A value below the sign bit of a u32 is its own register expression.
+pub held_small : (n : ℕ) → n < 2147483648 → held n ≡ n
+held_small n h = go value size n h
+  where
+    go : (v s : PointerSize) (n : ℕ) → n < 2147483648 → extended v s n ≡ n
+    go bits32 bits64 n h = omega
+    go bits32 bits32 n h = refl
+    go bits64 _ n h = refl
+
+pub held_fits : (n : ℕ) → n < Value.modulus → n < modulus → held n < modulus
+held_fits n h fits = go value size n h fits
+  where
+    go : (v s : PointerSize) (n : ℕ)
+        → n < RattleEmbedded.Word.modulus v
+        → n < RattleEmbedded.Word.modulus s
+        → extended v s n < RattleEmbedded.Word.modulus s
+    go bits32 bits64 n h fits = omega
+    go bits32 bits32 n h fits = fits
+    go bits64 _ n h fits = fits
+
+-- The low bits give the value back.
+pub held_low : (n : ℕ) → n < Value.modulus → held n % Value.modulus ≡ n
+held_low n h = go value size n h
+  where
+    go : (v s : PointerSize) (n : ℕ)
+        → n < RattleEmbedded.Word.modulus v
+        → extended v s n % RattleEmbedded.Word.modulus v ≡ n
+    go bits32 bits64 n h = omega
+    go bits32 bits32 n h = omega
+    go bits64 _ n h = omega
+
 abbrev pub digits_sum : (ℕ → ℕ) → ℕ
 digits_sum = sum value
 
@@ -25,22 +68,24 @@ pub record Packed (n : ℕ) : Type 0 where
   pub digits : ℕ → ℕ
   pub small : (k : ℕ) → digits k < 256
   pub same : digits_sum digits ≡ n
-  pub fits : n < modulus
+  pub fits : held n < modulus
 
 abbrev digit : ℕ → ℕ → ℕ
 digit x k = x / 256 ^ k % 256 % modulus % 256
 
-pub split : (x : ℕ) → x < Value.modulus → digits_sum (digit x) ≡ x
+pub split : (x : ℕ) → x < Value.modulus → digits_sum (digit (held x)) ≡ x
 split x h =
-    ap digits_sum (λ j k. keeps_byte (x / 256 ^ k % 256) (mod-lt (x / 256 ^ k) omega) j) ∙ go value x h
+    ap digits_sum (λ j k. keeps_byte (held x / 256 ^ k % 256) (mod-lt (held x / 256 ^ k) omega) j)
+    ∙ go value size x h
   where
-    go : (v : PointerSize) (x : ℕ)
+    go : (v s : PointerSize) (x : ℕ)
         → x < elim v [ bits32 ↦ 4294967296 | bits64 ↦ 18446744073709551616 ]
-        → sum v (λ k. x / 256 ^ k % 256) ≡ x
-    go bits32 x h = omega
-    go bits64 x h = omega
+        → sum v (λ k. extended v s x / 256 ^ k % 256) ≡ x
+    go bits32 bits64 x h = omega
+    go bits32 bits32 x h = omega
+    go bits64 _ x h = omega
 
-abbrev pub pack : {n : ℕ} → Encoded n → n < Value.modulus → Packed n
+abbrev pub pack : {n : ℕ} → Encoded (held n) → n < Value.modulus → Packed n
 pack {n} a h = record {
   digits = digit a.bits;
   small = λ k. mod-lt (a.bits / 256 ^ k % 256 % modulus) omega;
@@ -56,10 +101,10 @@ copy_pack a = record {
   fits = a.fits;
 }
 
-abbrev pub unpack : {n : ℕ} → Packed n → Encoded n
-unpack a = record { bits = digits_sum a.digits; same = a.same; fits = a.fits }
+abbrev pub unpack : {n : ℕ} → Packed n → Encoded (held n)
+unpack a = record { bits = held (digits_sum a.digits); same = ap held a.same; fits = a.fits }
 
 -- The addressed ABI copies an aggregate byte by byte. Keep that exact
 -- expression, and prove that loading its bytes recovers the word.
-abbrev pub byte_copy : {n : ℕ} → Encoded n → n < Value.modulus → Encoded n
+abbrev pub byte_copy : {n : ℕ} → Encoded (held n) → n < Value.modulus → Encoded (held n)
 byte_copy a h = unpack (pack a h)

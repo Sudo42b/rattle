@@ -1,6 +1,6 @@
 # 3a.3: `rattle/embedded`를 32/64비트 겸용으로 바꾸기
 
-상태: **완료** (2026-12-26, 3a.3.8까지). 결정(2026-12-26, 사용자): rv64용 사본을 두지 않고 `rattle/embedded`를 겸용으로 바꾼다.
+상태: **완료** (2026-12-26, 3a.3.9까지). 결정(2026-12-26, 사용자): rv64용 사본을 두지 않고 `rattle/embedded`를 겸용으로 바꾼다.
 
 ## 목표
 
@@ -51,6 +51,7 @@
 | 3a.3.6 | 코드 생성 쪽 슬롯 크기를 폭으로 | `Codegen`, `Emitter`, `Addressed` | 회귀 확인 | 완료 (`../logs/step3a3-changes.md`) |
 | 3a.3.7 | ELF64와 Python 드라이버의 폭 처리 | `Elf`, `firmware.py`, `symbolic.py` | 회귀 확인. ELF64 파서가 정상 헤더를 받고 변조한 헤더를 거부 | 완료 (`../logs/step3a3-changes.md`) |
 | 3a.3.8 | `bits32`, `bits64` 둘 다로 라이브러리를 구체화해 검사하는 모듈 추가 | 새 모듈 | `antt check` 종료 코드 0, 거부 0 | 완료 (`../logs/step3a3-changes.md`) |
+| 3a.3.9 | 64비트 레지스터의 `u32`를 부호 확장으로 표현 (위 규약) | `Packing`, `Widths` | 회귀 확인. (32, 64)에서 분해와 복사가 부호 확장된 레지스터 값으로 승인되고, (32, 32)와 (64, 64)의 명제는 그대로 | 완료 (`../logs/step3a3-changes.md`) |
 
 ## 회귀 확인
 
@@ -71,7 +72,7 @@ binutils 버전이 다르면 ELF 해시가 다를 수 있다. 3a.3.0에서 해�
 | 항목 | 확인 방법 |
 |---|---|
 | 폭이 정해지지 않은 채로 `omega`, `grind_qf`가 통과하는지 | 해결 (3a.3.3). `modulus`를 모르는 수로 두고 선형인 목표는 통과한다. `modulus`의 크기나 `integer`의 계산이 필요하면 막히므로, 폭마다 절을 나눠 증명한 `Word`의 보조정리를 쓴다 |
-| rv64 레지스터에서 `u32`를 어떻게 확장해 두는지 | 규약은 확인. RISC-V ELF psABI v1.0 (2022-11-08), `riscv-cc.adoc`, "Procedure Calling Convention" 아래 "Integer Calling Convention": XLEN보다 좁은 정수는 타입의 부호에 따라 32비트까지 넓힌 뒤 XLEN까지 부호 확장한다. 그래서 2^31 이상인 `u32`는 레지스터 값이 자신과 다르다. `Encoding.Encoded.same`은 레지스터 값이 값과 같다고 하므로 0 확장에 해당한다. 내부 호출에 어느 쪽을 쓸지는 3a.4에서 정한다 (**미확인**) |
+| rv64 레지스터에서 `u32`를 어떻게 확장해 두는지 | **결정** (2026-12-26, 사용자): RISC-V 표준 호출 규약을 따른다. RISC-V ELF psABI v1.0 (2022-11-08), `riscv-cc.adoc`, "Procedure Calling Convention" 아래 "Integer Calling Convention": XLEN보다 좁은 정수는 타입의 부호에 따라 32비트까지 넓힌 뒤 XLEN까지 부호 확장한다. 그래서 `u32`는 부호 확장, `u8`과 `u16`은 0 확장과 같다. 3a.3.9에서 `Packing.held`로 반영 |
 | rv64에서 8바이트 enum 태그를 받아야 하는지 | 해결 (3a.3.6). 받아야 한다. 태그가 포인터의 빈 값(niche)에 들어가면 태그 범위가 그 niche의 바이트 전체이고 (`Layout/Rules.antt`의 `with_tag_in_niche`), 포인터의 niche는 `word_bytes`만큼이다 (`Layout/Scalars.antt`의 `pointer_layout`). 코드 생성은 레지스터 크기까지 받는다 |
 | 폭이 다른 두 구체화(`bits32`, `bits64`)를 한 증명에서 잇는 cast 규칙 | 해결 (3a.3.5). `usize`로는 `Aggregates.cast_usize`, `u32`로는 `cast_wide`. 레지스터 식 `Encoded`는 두 폭이 함께 쓴다 |
 | `symbolic.py`의 `WORDS = 2**32`를 바꿀 때 증명 시간과 메모리 | 산술 규칙만 측정 (3a.3.7): 연산 2100개에서 1.32초, 235 MiB가 1.34초, 256 MiB가 됐다. 8바이트 메모리와 64비트 명령까지 포함한 전체 인증서는 RV64 백엔드가 있어야 잰다 (**미확인**, 3a.4) |

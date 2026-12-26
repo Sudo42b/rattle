@@ -1,6 +1,7 @@
 -- Exact register expressions for loads and byte stores. `size` is the width
 -- of a register, whatever the width of the value that it holds. The selector
--- supplies its own narrowing operations.
+-- supplies its own narrowing operations. `n` below is what the register holds;
+-- `Packing.held` gives it for a value narrower than the register.
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌<◌
 from RattleLanguage.Target use PointerSize
 from native.Nat use mod-eq_of_lt

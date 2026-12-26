@@ -53,11 +53,28 @@ not_usize : (n : ℕ) → n < 2 ^ 64
 not_usize = Not64.wide
 
 -- Both widths of value share the expressions of one register.
-u32_copy : {n : ℕ} → Register.Encoded n → n < 2 ^ 32 → Register.Encoded n
+u32_copy : {n : ℕ} → Register.Encoded (Half64.held n) → n < 2 ^ 32 → Register.Encoded (Half64.held n)
 u32_copy = Half64.byte_copy
 
 usize_copy : {n : ℕ} → Register.Encoded n → Register.Encoded n
 usize_copy a = Word64.byte_copy a a.fits
+
+-- A 64-bit register holds a u32 as RISC-V's calling convention says:
+-- sign-extended from 32 bits. A usize, and a u32 on RV32, stand as they are.
+extended_top : Half64.held 4294967295 ≡ 18446744073709551615
+extended_top = refl
+
+extended_sign : Half64.held 2147483648 ≡ 18446744071562067968
+extended_sign = refl
+
+extended_below : Half64.held 2147483647 ≡ 2147483647
+extended_below = refl
+
+usize_held : (n : ℕ) → Word64.held n ≡ n
+usize_held n = refl
+
+u32_held32 : (n : ℕ) → Word32.held n ≡ n
+u32_held32 n = refl
 
 four_digits : (d : ℕ → ℕ)
     → Half64.digits_sum d ≡ d 0 + 256 * (d 1 + 256 * (d 2 + 256 * (d 3 + 256 * 0)))
