@@ -1,6 +1,6 @@
 # 3a.3: `rattle/embedded`를 32/64비트 겸용으로 바꾸기
 
-상태: **진행 중** (3a.3.3까지 완료). 결정(2026-12-26, 사용자): rv64용 사본을 두지 않고 `rattle/embedded`를 겸용으로 바꾼다.
+상태: **진행 중** (3a.3.4까지 완료). 결정(2026-12-26, 사용자): rv64용 사본을 두지 않고 `rattle/embedded`를 겸용으로 바꾼다.
 
 ## 목표
 
@@ -46,7 +46,7 @@
 | 3a.3.1 | 4와 `M.u32`가 나오는 자리를 "기계 워드 / `u32` / 무관"으로 분류한 표 작성 | `../logs/step3a3-classification.md` | `embedded`와 `rv32im`의 모든 해당 줄이 표에 있음 | 완료 |
 | 3a.3.2 | `Word`에 값의 폭, `Layout`에 레지스터의 폭 `size : PointerSize` 추가. 가져오는 쪽은 그 모듈의 차례가 올 때까지 `bits32`로 고정 | `Word`, `Layout`, 가져오는 쪽 | 회귀 확인. 두 폭 모두에서 `Word`, `Layout` 승인 | 완료 (`../logs/step3a3-changes.md`) |
 | 3a.3.3 | `Calc`: shift 상한 `32`를 값의 폭으로 | `Calc`, `Invert` | 회귀 확인. 두 폭 모두에서 모든 선언 승인 | 완료 (`../logs/step3a3-changes.md`) |
-| 3a.3.4 | `Encoding`: 4바이트 분해를 값의 폭만큼으로, `modulus`를 레지스터의 폭으로 | `Encoding`, `Half`, `Byte` | 회귀 확인. (값, 레지스터) = (32, 32), (32, 64), (64, 64)에서 `pack`, `byte_copy` 승인 | 계획 |
+| 3a.3.4 | `Encoding`: 4바이트 분해를 값의 폭만큼으로, `modulus`를 레지스터의 폭으로 | `Encoding`, `Half`, `Byte` | 회귀 확인. (값, 레지스터) = (32, 32), (32, 64), (64, 64)에서 `pack`, `byte_copy` 승인 | 완료 (`../logs/step3a3-changes.md`) |
 | 3a.3.5 | `Storage`와 그 위의 모듈: 레지스터의 폭을 받고, `usize` 셀을 `u32` 셀과 분리. 두 폭 사이의 cast 규칙 | `Storage`, `Aggregates`, `Index`, `Trace`, `Calls`, `AggregateCalls`, `Loop`, `Main`, `Plan` | 회귀 확인. `bits64`에서 모두 승인. `u32`와 `usize` 사이의 cast 정리가 `bits64`에서 증명됨 | 계획 |
 | 3a.3.6 | 코드 생성 쪽 슬롯 크기를 폭으로 | `Codegen`, `Emitter`, `Addressed` | 회귀 확인 | 계획 |
 | 3a.3.7 | ELF64와 Python 드라이버의 폭 처리 | `Elf`, `firmware.py`, `symbolic.py` | 회귀 확인. ELF64 파서가 정상 헤더를 받고 변조한 헤더를 거부 | 계획 |

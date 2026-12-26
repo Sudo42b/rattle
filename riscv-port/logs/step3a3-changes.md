@@ -7,6 +7,7 @@
 | 기준 | 606 | 196 | 7/7 | 59/59 |
 | 3a.3.2 | 621 | 201 | 7/7 | 59/59 |
 | 3a.3.3 | 632 | 203 | 7/7 | 안 돌림 (spec대로) |
+| 3a.3.4 | 644 | 213 | 7/7 | 안 돌림 (spec대로) |
 
 ## 3a.3.2 `Word`, `Layout`
 
@@ -21,3 +22,10 @@
 - 두 모듈이 값의 폭을 받는다. `shr`, `shl`의 전제 `b.n < 32`는 `b.n < width integer`가 됐다. `bits32`에서는 같은 명제다.
 - 폭이 정해지지 않으면 계산되지 않는 사실은 `Word`에 보조정리로 뒀다: `same_integer`, `power`, `half_below`, `to_word`, `of_word`, `from_word`. 정리의 전제는 늘지 않았다.
 - 외부 모듈에서 확인: `u32`(`bits32`)는 shift 상한 32, `usize`(`bits64`)는 64로 승인된다.
+
+## 3a.3.4 `Encoding`, `Packing`, `Half`, `Byte`
+
+- `Encoding`은 레지스터의 폭만 받는다. `Encoded`는 `u32`와 `usize`가 함께 쓴다.
+- 바이트 분해(`digits_sum`, `Packed`, `pack`, `copy_pack`, `unpack`, `byte_copy`)는 새 모듈 `Packing (value size)`으로 옮겼다. 4바이트 또는 8바이트로 나눈다.
+- `pack`과 `byte_copy`는 값이 값의 폭에 맞는다는 전제 `n < Value.modulus`를 받는다. 레지스터가 값보다 넓으면 이 전제 없이는 거짓이기 때문이다. `rv32im`에서는 두 폭이 같으므로 `Exit.pack`, `Exit.byte_copy`가 `a.fits`를 넘기고, 두 정의의 타입은 이전과 같다. 약해진 정리는 없다.
+- (값, 레지스터) = (32, 32), (32, 64), (64, 64)에서 승인된다.

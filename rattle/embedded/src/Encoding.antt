@@ -1,11 +1,14 @@
--- Exact expressions for 32-bit loads and little-endian scalar and
--- aggregate copies. The selector supplies its own narrowing operations.
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
-from RattleLanguage.Target use bits32
-from RattleEmbedded.Word bits32 use modulus
-from native.Nat use mod-eq_of_lt, mod-lt
+-- Exact register expressions for loads and byte stores. `size` is the width
+-- of a register, whatever the width of the value that it holds. The selector
+-- supplies its own narrowing operations.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌<◌
+from RattleLanguage.Target use PointerSize
+from native.Nat use mod-eq_of_lt
 from std.Option use some
 from std.Path use ap, refl, ◌≡◌
+
+mod Encoding (size : PointerSize) where
+from RattleEmbedded.Word size use half_below, modulus
 
 abbrev pub wrap : ℕ → ℕ → ℕ
 wrap zero x = x
@@ -18,6 +21,11 @@ clean (suc m) x h = rw (clean m x h, mod-eq_of_lt h) refl
 pub normalize : (n x : ℕ) → x < modulus → some (wrap n x) ≡ some x
 normalize n x h = ap some (clean n x h)
 
+-- A register keeps a byte as it is.
+pub keeps_byte : (d : ℕ) → d < 256 → d % modulus % 256 ≡ d
+keeps_byte d h =
+    rw (mod-eq_of_lt {n = d} {m = modulus} (omega (h, half_below))) (mod-eq_of_lt h)
+
 -- A scalar may cross any number of local copies, calls and returns.
 -- Track the exact register expression, including each load.
 pub record Encoded (n : ℕ) : Type 0 where
@@ -27,39 +35,6 @@ pub record Encoded (n : ℕ) : Type 0 where
 
 abbrev pub from_word : (loads n : ℕ) → n < modulus → Encoded n
 from_word loads n h = record { bits = wrap loads n; same = clean loads n h; fits = h }
-
-abbrev pub digits_sum : (ℕ → ℕ) → ℕ
-digits_sum bytes = bytes 0 + 256 * (bytes 1 + 256 * (bytes 2 + 256 * (bytes 3 + 256 * 0)))
-
-pub record Packed (n : ℕ) : Type 0 where
-  pub digits : ℕ → ℕ
-  pub small : (k : ℕ) → digits k < 256
-  pub same : digits_sum digits ≡ n
-  pub fits : n < modulus
-
-abbrev pub pack : {n : ℕ} → Encoded n → Packed n
-pack a = record {
-  digits = λ k. a.bits / 256 ^ k % 256 % modulus % 256;
-  small = λ k. mod-lt (a.bits / 256 ^ k % 256 % modulus) omega;
-  same = rw a.same omega;
-  fits = a.fits;
-}
-
-abbrev pub copy_pack : {n : ℕ} → Packed n → Packed n
-copy_pack a = record {
-  digits = λ k. a.digits k % modulus % 256;
-  small = λ k. mod-lt (a.digits k % modulus) omega;
-  same = ap digits_sum (λ j k. exact k j) std.Path.∙ a.same;
-  fits = a.fits;
-}
-  where
-    exact : (k : ℕ) → a.digits k % modulus % 256 ≡ a.digits k
-    exact k =
-        rw (mod-eq_of_lt {n = a.digits k} {m = modulus} (omega (a.small k)))
-          (mod-eq_of_lt (a.small k))
-
-abbrev pub unpack : {n : ℕ} → Packed n → Encoded n
-unpack a = record { bits = digits_sum a.digits; same = a.same; fits = a.fits }
 
 mod _ {n : ℕ} (a : Encoded n) where
   abbrev pub read : Encoded n
@@ -76,14 +51,3 @@ mod _ {n : ℕ} (a : Encoded n) where
     same = rw read.same (mod-eq_of_lt h);
     fits = a.fits;
   }
-
-  -- The addressed ABI copies an aggregate byte by byte. Keep that exact
-  -- expression, and prove that loading its four bytes recovers the word.
-  abbrev pub byte_copy : Encoded n
-  byte_copy =
-      let digit : ℕ → ℕ = λ k. (a.bits / 256 ^ k % 256 % modulus) % 256 in
-      record {
-        bits = digit 0 + 256 * (digit 1 + 256 * (digit 2 + 256 * (digit 3 + 256 * 0)));
-        same = rw a.same omega;
-        fits = a.fits;
-      }

@@ -2,7 +2,7 @@
 -- The input includes the full register expression from the last store.
 from Prim.Native.Nat use bit_and, bit_xor, ℕ, ◌%◌, ◌-◌, ◌<◌
 from RattleLanguage.Target use bits32
-from RattleEmbedded.Encoding use Encoded
+from RattleEmbedded.Encoding bits32 use Encoded
 pub from RattleEmbedded.Invert bits32 use flipped, octet, wide
 from RattleEmbedded.Word bits32 use bit, modulus
 from native.Bits use bit_and-two-pow-sub-one, bit_not_of_lt, bit_xor-two-pow-sub-one

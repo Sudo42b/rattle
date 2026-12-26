@@ -33,6 +33,7 @@ pub mod AggregateCalls
 pub mod Aggregates
 pub mod Index
 pub mod Encoding
+pub mod Packing
 pub mod Route
 pub mod Registers
 pub mod Exit

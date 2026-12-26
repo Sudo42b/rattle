@@ -8,7 +8,8 @@ from RattleRV32.Scalar use t0, t1
 from RattleRV32.Word use Valid, after, bit, bits, code, modulus, word
 pub from RattleEmbedded.Route board use
     Covered, Cursor, Path, begin, boot, destination, extend, follow, forward, hop, move, reset, resume, walk
-pub from RattleEmbedded.Encoding use clean, normalize, wrap
+from RattleLanguage.Target use bits32
+pub from RattleEmbedded.Encoding bits32 use clean, normalize, wrap
 from native.List use length
 from native.Nat use mod-eq_of_lt
 from std.Bool use Bool, false, true

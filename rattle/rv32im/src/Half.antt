@@ -1,8 +1,8 @@
 -- RV32 zero-extends a halfword with a pair of shifts.
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌-◌, ◌/◌, ◌<◌
 from RattleLanguage.Target use bits32
-from RattleEmbedded.Encoding use Encoded, read
-pub from RattleEmbedded.Half 4 use
+from RattleEmbedded.Encoding bits32 use Encoded, read
+pub from RattleEmbedded.Half bits32 bits32 4 use
     Valid, combine, divide, low, mask, minus, plus, remainder, shl, shr, times, toggle,
     Packed, cast, cell, copy_pack, digits_sum, fits_half, half, inverted, pack, small, store, unpack
 from RattleEmbedded.Word bits32 use modulus

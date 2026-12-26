@@ -1,4 +1,6 @@
--- Halfword MIR semantics and byte-accurate storage witnesses.
+-- Halfword MIR semantics and byte-accurate storage witnesses. `value` is the
+-- width of the integer type whose range certificates are used, `size` that of
+-- a register.
 from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from RattleIntegers.Integer use pos
 from RattleLanguage.Bytes use number_bytes
@@ -7,16 +9,17 @@ from RattleLanguage.Operators use binary_value, cast_value, unary_value
 use RattleLanguage.Syntax as M
 from RattleLanguage.Types use scalar
 from RattleLanguage.Value use Value, fits, int, no_provenance, to_bits
-from RattleLanguage.Target use bits32
-from RattleEmbedded.Calc bits32 use Number, difference, nonzero
-from RattleEmbedded.Encoding use Encoded, read
-from RattleEmbedded.Word bits32 use modulus
+from RattleLanguage.Target use PointerSize, bits32
 from native.Bool use ltb-eq-true_iff
 from native.Nat use div-le_self, mod-eq_of_lt, mod-lt
 from std.Option use some
 from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
-mod Half (alignment : ℕ) where
+mod Half (value size : PointerSize) (alignment : ℕ) where
+from RattleEmbedded.Calc value use Number, difference, nonzero
+from RattleEmbedded.Encoding size use Encoded, keeps_byte, read
+from RattleEmbedded.Word size use modulus
+use RattleEmbedded.Word value as Value
 from RattleEmbedded.Layout bits32 alignment use target
 from RattleEmbedded.Aggregates alignment use Cell
 
@@ -46,7 +49,7 @@ cell n h = record {
 }
 
 abbrev pub low : ℕ → Number
-low n = record { n = n % 65536; cap = 65536; below = mod-lt n omega; fits = omega }
+low n = record { n = n % 65536; cap = 65536; below = mod-lt n omega; fits = omega Value.half_below }
 
 pub inverted : (n : ℕ) → n < 65536 → unary_value M.not (half n) ≡ some (half (65535 - n))
 inverted n h = rw (mod-eq_of_lt h, fits_half (65535 - n) omega) refl
@@ -65,7 +68,9 @@ abbrev pub pack : {n : ℕ} → Encoded n → n < 65536 → Packed n
 pack a h = record {
   digits = λ k. a.bits / 256 ^ k % 256 % modulus % 256;
   small = λ k. mod-lt (a.bits / 256 ^ k % 256 % modulus) omega;
-  same = rw a.same omega;
+  same =
+      ap digits_sum (λ j k. keeps_byte (a.bits / 256 ^ k % 256) (mod-lt (a.bits / 256 ^ k) omega) j)
+      ∙ rw a.same omega;
   fits = a.fits;
 }
 
@@ -91,13 +96,9 @@ abbrev pub copy_pack : {n : ℕ} → Packed n → Packed n
 copy_pack a = record {
   digits = λ k. a.digits k % modulus % 256;
   small = λ k. mod-lt (a.digits k % modulus) omega;
-  same = ap digits_sum (λ j k. exact k j) ∙ a.same;
+  same = ap digits_sum (λ j k. keeps_byte (a.digits k) (a.small k) j) ∙ a.same;
   fits = a.fits;
 }
-  where
-    exact : (k : ℕ) → a.digits k % modulus % 256 ≡ a.digits k
-    exact k = rw (mod-eq_of_lt {n = a.digits k} {m = modulus} (omega (a.small k)))
-      (mod-eq_of_lt (a.small k))
 
 abbrev pub unpack : {n : ℕ} → Packed n → Encoded n
 unpack a = record { bits = digits_sum a.digits; same = a.same; fits = a.fits }

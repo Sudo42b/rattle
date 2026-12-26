@@ -5,12 +5,22 @@ from RattleRV32.Scalar use a0
 pub from RattleRV32.Target use cost
 pub from RattleEmbedded.Exit backend register replace_reg a0 cost use Written, checked, current, report, returns
 from RattleRV32.Word use bit, modulus
-pub from RattleEmbedded.Encoding use
-    Encoded, Packed, byte_copy, byte_store, copy_pack, digits_sum, from_word, loaded, pack, read, unpack
+from RattleLanguage.Target use bits32
+pub from RattleEmbedded.Encoding bits32 use Encoded, byte_store, from_word, loaded, read
+use RattleEmbedded.Packing bits32 bits32 as Word
+pub from RattleEmbedded.Packing bits32 bits32 use Packed, copy_pack, digits_sum, unpack
 from native.Bits use bit_and-two-pow-sub-one
 from native.Nat use mod-eq_of_lt
 from std.Bool use Bool, false, true
 from std.Path use refl, ◌≡◌
+
+-- A value is as wide as a register here, so whatever the register holds can
+-- be split into the bytes of a word.
+abbrev pub pack : {n : ℕ} → Encoded n → Packed n
+pack a = Word.pack a a.fits
+
+abbrev pub byte_copy : {n : ℕ} → Encoded n → Encoded n
+byte_copy a = Word.byte_copy a a.fits
 
 abbrev pub predicate : (b : Bool) → Encoded (bit b)
 predicate b = record { bits = bit_and (bit b) 1 % modulus; same = exact b; fits = below b }

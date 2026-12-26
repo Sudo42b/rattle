@@ -1,0 +1,65 @@
+-- Little-endian copies of a word, byte by byte. `value` is the width of the
+-- MIR value and says how many bytes there are. `size` is the width of the
+-- register that each byte passes through.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from RattleLanguage.Target use PointerSize, bits32, bits64
+from native.Nat use mod-lt
+from std.Path use ap, ◌∙◌, ◌≡◌
+
+mod Packing (value size : PointerSize) where
+from RattleEmbedded.Encoding size use Encoded, keeps_byte
+from RattleEmbedded.Word size use modulus
+use RattleEmbedded.Word value as Value
+
+abbrev sum : PointerSize → (ℕ → ℕ) → ℕ
+sum bits32 bytes = bytes 0 + 256 * (bytes 1 + 256 * (bytes 2 + 256 * (bytes 3 + 256 * 0)))
+sum bits64 bytes =
+    bytes 0
+    + 256 * (bytes 1 + 256 * (bytes 2 + 256 * (bytes 3
+    + 256 * (bytes 4 + 256 * (bytes 5 + 256 * (bytes 6 + 256 * (bytes 7 + 256 * 0)))))))
+
+abbrev pub digits_sum : (ℕ → ℕ) → ℕ
+digits_sum = sum value
+
+pub record Packed (n : ℕ) : Type 0 where
+  pub digits : ℕ → ℕ
+  pub small : (k : ℕ) → digits k < 256
+  pub same : digits_sum digits ≡ n
+  pub fits : n < modulus
+
+abbrev digit : ℕ → ℕ → ℕ
+digit x k = x / 256 ^ k % 256 % modulus % 256
+
+pub split : (x : ℕ) → x < Value.modulus → digits_sum (digit x) ≡ x
+split x h =
+    ap digits_sum (λ j k. keeps_byte (x / 256 ^ k % 256) (mod-lt (x / 256 ^ k) omega) j) ∙ go value x h
+  where
+    go : (v : PointerSize) (x : ℕ)
+        → x < elim v [ bits32 ↦ 4294967296 | bits64 ↦ 18446744073709551616 ]
+        → sum v (λ k. x / 256 ^ k % 256) ≡ x
+    go bits32 x h = omega
+    go bits64 x h = omega
+
+abbrev pub pack : {n : ℕ} → Encoded n → n < Value.modulus → Packed n
+pack {n} a h = record {
+  digits = digit a.bits;
+  small = λ k. mod-lt (a.bits / 256 ^ k % 256 % modulus) omega;
+  same = ap (λ x. digits_sum (digit x)) a.same ∙ split n h;
+  fits = a.fits;
+}
+
+abbrev pub copy_pack : {n : ℕ} → Packed n → Packed n
+copy_pack a = record {
+  digits = λ k. a.digits k % modulus % 256;
+  small = λ k. mod-lt (a.digits k % modulus) omega;
+  same = ap digits_sum (λ j k. keeps_byte (a.digits k) (a.small k) j) ∙ a.same;
+  fits = a.fits;
+}
+
+abbrev pub unpack : {n : ℕ} → Packed n → Encoded n
+unpack a = record { bits = digits_sum a.digits; same = a.same; fits = a.fits }
+
+-- The addressed ABI copies an aggregate byte by byte. Keep that exact
+-- expression, and prove that loading its bytes recovers the word.
+abbrev pub byte_copy : {n : ℕ} → Encoded n → n < Value.modulus → Encoded n
+byte_copy a h = unpack (pack a h)
