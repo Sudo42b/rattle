@@ -8,6 +8,7 @@
 | 3a.3.2 | 621 | 201 | 7/7 | 59/59 |
 | 3a.3.3 | 632 | 203 | 7/7 | 안 돌림 (spec대로) |
 | 3a.3.4 | 644 | 213 | 7/7 | 안 돌림 (spec대로) |
+| 3a.3.5 | 653 | 213 | 7/7 | 59/59 |
 
 ## 3a.3.2 `Word`, `Layout`
 
@@ -29,3 +30,12 @@
 - 바이트 분해(`digits_sum`, `Packed`, `pack`, `copy_pack`, `unpack`, `byte_copy`)는 새 모듈 `Packing (value size)`으로 옮겼다. 4바이트 또는 8바이트로 나눈다.
 - `pack`과 `byte_copy`는 값이 값의 폭에 맞는다는 전제 `n < Value.modulus`를 받는다. 레지스터가 값보다 넓으면 이 전제 없이는 거짓이기 때문이다. `rv32im`에서는 두 폭이 같으므로 `Exit.pack`, `Exit.byte_copy`가 `a.fits`를 넘기고, 두 정의의 타입은 이전과 같다. 약해진 정리는 없다.
 - (값, 레지스터) = (32, 32), (32, 64), (64, 64)에서 승인된다.
+
+## 3a.3.5 `Storage`와 그 위
+
+- `Storage`, `Aggregates`, `Index`, `Trace`, `Loop`, `Main`, `Calls`, `AggregateCalls`가 `(register : PointerSize) (alignment : ℕ)`를 받는다. `rv32im`은 `bits32 4`로 가져온다.
+- `u32` 셀 `wide`는 폭과 상관없이 4바이트다. 새 셀 `usize`와 포인터 셀은 레지스터의 바이트 수를 쓴다. `Kind`에 `usize_slot`을 더했다. rv32 생성기는 아직 이 셀을 쓰지 않는다.
+- 새 정리: `cast_usize`(임의의 정수에서 `usize`로), `agree_eight`(8바이트 비교). `cast_wide`의 명제는 그대로다.
+- `Index.tags`는 variant 번호를 계속 `M.u32`로 둔다. 앞선 시험에서 `tags`가 거부된 것은 이 값까지 `u64`로 바꿨기 때문이다.
+- `Plan`: `u64` 배치에 `scalar_shape 7`을 주고, `u16`에서 `usize`로의 cast를 `size_widen`으로 구분한다. 생성기는 `from_half`와 `size_widen`을 같은 분기에서 처리하므로 rv32 결과는 같다.
+- `Main`의 입력은 폭과 상관없이 `u32`다.

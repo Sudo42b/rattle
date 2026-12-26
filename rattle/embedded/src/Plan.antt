@@ -43,6 +43,7 @@ scalar_code M.unit = scalar_shape 3
 scalar_code M.non_null = scalar_shape 4
 scalar_code M.raw_pointer = scalar_shape 5
 scalar_code (M.int M.u16) = scalar_shape 6
+scalar_code (M.int M.u64) = scalar_shape 7
 scalar_code _ = unsupported
 
 abbrev tags : ℕ → List (std.Option.Option ℕ) → List Hint
@@ -137,7 +138,7 @@ value i (M.cast (M.int M.u32) (M.int M.u8) (M.copy j)) = narrow i j
 value i (M.cast (M.int M.u16) (M.int M.u8) (M.copy j)) = narrow i j
 value i (M.cast _ (M.int M.u16) (M.copy j)) = to_half i j
 value i (M.cast (M.int M.u16) (M.int M.u32) (M.copy j)) = from_half i j
-value i (M.cast (M.int M.u16) M.usize (M.copy j)) = from_half i j
+value i (M.cast (M.int M.u16) M.usize (M.copy j)) = size_widen i j
 value i (M.cast M.bool (M.int M.u8) (M.copy j)) = predicate i j
 value i (M.cast M.bool (M.int M.u32) (M.copy j)) = widen i j
 value i (M.cast M.bool M.usize (M.copy j)) = size_widen i j

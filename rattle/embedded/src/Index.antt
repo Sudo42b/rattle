@@ -10,16 +10,16 @@ from RattleLanguage.Layout.Shapes use read_variant
 from RattleLanguage.MemoryOp use load
 from RattleLanguage.Options use bind, ◌>>=◌
 use RattleLanguage.Syntax as M
-from RattleLanguage.Target use bits32, int_align
+from RattleLanguage.Target use PointerSize, bits32, bits64, int_align, unsigned_word
 from RattleLanguage.Types use Concrete, array_of, simd_of
 from RattleLanguage.Value use Pointer, int, ptr
-from RattleEmbedded.Word bits32 use word
 from std.Option use Option, none, some
 from std.Path use refl, ◌∙◌, ◌≡◌
 
-mod Index (alignment : ℕ) where
-use RattleEmbedded.Aggregates alignment as G
-from RattleEmbedded.Storage alignment use context
+mod Index (register : PointerSize) (alignment : ℕ) where
+use RattleEmbedded.Aggregates register alignment as G
+from RattleEmbedded.Word register use word
+from RattleEmbedded.Storage register alignment use context
 
 abbrev pub place_of : M.Body → M.Place
 place_of (M.seq (M.store at _) _) = at
@@ -49,7 +49,14 @@ pub read_index : (base : Context) (locals : Locals) (j a n : ℕ)
     → locals j ≡ some (word a)
     → a ≡ n
     → bind (read (context base) locals (M.copy j)) (as_usize (context base)) ≡ some n
-read_index base locals j a n source same = rw (source, same) refl
+read_index base locals j a n source same = rw (source, same) (go register n)
+  where
+    go : (s : PointerSize) (n : ℕ)
+        → RattleDenotation.Context.as_number (unsigned_word (RattleEmbedded.Layout.target s alignment))
+            (RattleEmbedded.Word.word s n)
+          ≡ some n
+    go bits32 n = refl
+    go bits64 n = refl
 
 mod _ (base : Context) (locals : Locals) where
   abbrev pub field : (at : M.Place) (variant index : ℕ)

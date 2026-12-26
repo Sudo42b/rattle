@@ -1,6 +1,7 @@
 -- Stack-word witnesses for the single-threaded MIR machine. A state projection
--- alone is never enough: every use proves that perform succeeded.
-from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+-- alone is never enough: every use proves that perform succeeded. `register`
+-- is the width of a register and a pointer. A u32 has four bytes at either size.
+from Prim.Native.Nat use suc, zero, ℕ, ◌/◌, ◌<◌, ◌^◌
 from RattleDenotation.Context use Context, gives, has_type, performs, type_layout
 from RattleDenotation.Denotation use choose_nans, normally, run_action
 from RattleDenotation.Expressions use Locals, begin_storage, end_storage, evaluate, store_action
@@ -14,12 +15,12 @@ from RattleLanguage.Proofs.Bytes use Agree, read_written_number, read_written_pr
 from RattleLanguage.Proofs.Value use from_bits-to_bits, to_bits-lt
 use RattleLanguage.Syntax as M
 from RattleLanguage.Value use
-    Pointer, Value, bool, no_provenance, ptr, to_bits, uninit, unit
+    Pointer, Value, bool, no_provenance, ptr, to_bits, uninit, unit, width
 from RattleMachine.Machine use is_asleep
 from RattleMachine.World use World, perform
 from RattleMemory.Memory use MemoryChoice
 from RattleMemory.Result use done
-from RattleLanguage.Target use bits32
+from RattleLanguage.Target use PointerSize, bits32, bits64, word_bytes
 from RattleEmbedded.Effects use Eval, bind, effect, ready
 from RattleEmbedded.Straight use Does
 pub from RattleEmbedded.Word bits32 use byte, fits_byte, fits_word
@@ -30,9 +31,9 @@ from std.List use List
 from std.Option use some
 from std.Path use refl, ◌≡◌
 
-mod Storage (alignment : ℕ) where
-from RattleEmbedded.Layout bits32 alignment use target
-
+mod Storage (register : PointerSize) (alignment : ℕ) where
+from RattleEmbedded.Layout register alignment use target
+use RattleEmbedded.Word register as Usize
 
 abbrev pub bytes : ℕ → Bytes
 bytes x = number_bytes target.endianness 4 (to_bits M.u32 (pos x)) no_provenance
@@ -63,6 +64,42 @@ read_word x h loaded same =
         from_bits-to_bits M.u32 (pos x) (fits_word x h))
       refl
 
+abbrev pub usize_bytes : ℕ → Bytes
+usize_bytes x =
+    number_bytes target.endianness (width Usize.integer / 8) (to_bits Usize.integer (pos x)) no_provenance
+
+pub usize_small : (x : ℕ) → to_bits Usize.integer (pos x) < 256 ^ (width Usize.integer / 8)
+usize_small x = go register x
+  where
+    go : (s : PointerSize) (x : ℕ)
+        → to_bits (RattleEmbedded.Word.integer s) (pos x) < 256 ^ (width (RattleEmbedded.Word.integer s) / 8)
+    go bits32 x = to_bits-lt M.u32 (pos x)
+    go bits64 x = to_bits-lt M.u64 (pos x)
+
+-- An address fits a pointer's bytes exactly when it is below the modulus.
+pub address_fits : (a : ℕ) → a < Usize.modulus → a < 256 ^ word_bytes target
+address_fits a h = go register a h
+  where
+    go : (s : PointerSize) (a : ℕ)
+        → a < RattleEmbedded.Word.modulus s
+        → a < 256 ^ word_bytes (RattleEmbedded.Layout.target s alignment)
+    go bits32 a h = h
+    go bits64 a h = h
+
+pub agree_eight : (a b : Bytes)
+    → a 0 ≡ b 0 → a 1 ≡ b 1 → a 2 ≡ b 2 → a 3 ≡ b 3
+    → a 4 ≡ b 4 → a 5 ≡ b 5 → a 6 ≡ b 6 → a 7 ≡ b 7
+    → Agree 8 a b
+agree_eight a b p _ _ _ _ _ _ _ zero _ = p
+agree_eight a b _ p _ _ _ _ _ _ (suc zero) _ = p
+agree_eight a b _ _ p _ _ _ _ _ (suc (suc zero)) _ = p
+agree_eight a b _ _ _ p _ _ _ _ (suc (suc (suc zero))) _ = p
+agree_eight a b _ _ _ _ p _ _ _ (suc (suc (suc (suc zero)))) _ = p
+agree_eight a b _ _ _ _ _ p _ _ (suc (suc (suc (suc (suc zero))))) _ = p
+agree_eight a b _ _ _ _ _ _ p _ (suc (suc (suc (suc (suc (suc zero)))))) _ = p
+agree_eight a b _ _ _ _ _ _ _ p (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = p
+agree_eight a b _ _ _ _ _ _ _ _ (suc (suc (suc (suc (suc (suc (suc (suc n)))))))) h = absurd omega
+
 abbrev pub context : Context → Context
 context base = record base { declarations = record base.declarations { target = target } }
 
@@ -76,7 +113,7 @@ mod _ (base : Context) where
 -- The target represents every scalar by one stack word. MIR storage,
 -- on the other hand, must respect the exact size and encoding of its type.
 pub data Kind : Type 0 where
-  u32_slot u8_slot bool_slot unit_slot pointer_slot : Kind
+  u32_slot u8_slot bool_slot unit_slot pointer_slot usize_slot : Kind
 
 abbrev pub ty : Kind → M.Ty
 ty u32_slot = M.int M.u32
@@ -84,6 +121,7 @@ ty u8_slot = M.int M.u8
 ty bool_slot = M.bool
 ty unit_slot = M.unit
 ty pointer_slot = M.non_null
+ty usize_slot = M.usize
 
 abbrev pub layout : Kind → Layout
 layout u32_slot = int_layout target M.u32
@@ -91,6 +129,7 @@ layout u8_slot = int_layout target M.u8
 layout bool_slot = bool_layout target
 layout unit_slot = unit_layout
 layout pointer_slot = pointer_layout target 1
+layout usize_slot = int_layout target Usize.integer
 
 abbrev pub size : Kind → ℕ
 size k = (layout k).size
@@ -114,6 +153,22 @@ wide x h = record {
   data_bytes = bytes x;
   encodes = rw (fits_word x h) refl;
   decodes = read_word x h;
+  no_nans = refl;
+}
+
+-- The word that indexes memory. Its bytes and its bound follow the register.
+abbrev pub usize : (x : ℕ) → x < Usize.modulus → Cell
+usize x h = record {
+  kind = usize_slot;
+  v = Usize.word x;
+  data_bytes = usize_bytes x;
+  encodes = rw (Usize.same_integer, Usize.fits_word x h) refl;
+  decodes = λ loaded same.
+      rw
+        (read_written_number target.endianness (width Usize.integer / 8) (to_bits Usize.integer (pos x))
+            no_provenance loaded (usize_small x) same,
+          from_bits-to_bits Usize.integer (pos x) (Usize.fits_word x h))
+        refl;
   no_nans = refl;
 }
 
@@ -160,17 +215,25 @@ empty = record {
   no_nans = refl;
 }
 
-abbrev pub pointer : (p : Pointer) → 0 < p.address → p.address < modulus → Cell
+pub word_not_empty : 0 < word_bytes target
+word_not_empty = go register
+  where
+    go : (s : PointerSize) → 0 < word_bytes (RattleEmbedded.Layout.target s alignment)
+    go bits32 = omega
+    go bits64 = omega
+
+abbrev pub pointer : (p : Pointer) → 0 < p.address → p.address < Usize.modulus → Cell
 pointer p nonzero small = record {
   kind = pointer_slot;
   v = ptr p;
-  data_bytes = number_bytes target.endianness 4 p.address p.provenance;
+  data_bytes = number_bytes target.endianness (word_bytes target) p.address p.provenance;
   encodes =
-      let valid : native.Bool.leb 1 p.address std.Bool.&& native.Bool.ltb p.address modulus ≡ true = grind_qf in
-      rw valid refl;
+      rw ((native.Bool.leb-eq-true_iff 1 p.address).1 omega,
+          (native.Bool.ltb-eq-true_iff p.address (256 ^ word_bytes target)).1 (address_fits p.address small))
+        refl;
   decodes = λ loaded same.
-      rw (read_written_number target.endianness 4 p.address p.provenance loaded small same,
-          read_written_provenance target.endianness 4 p.address p.provenance loaded omega same,
+      rw (read_written_number target.endianness (word_bytes target) p.address p.provenance loaded (address_fits p.address small) same,
+          read_written_provenance target.endianness (word_bytes target) p.address p.provenance loaded word_not_empty same,
           (native.Bool.leb-eq-true_iff 1 p.address).1 omega)
         refl;
   no_nans = refl;
@@ -189,6 +252,7 @@ typed base c = rw (concrete c.kind, c.encodes) refl
     concrete bool_slot = refl
     concrete unit_slot = refl
     concrete pointer_slot = refl
+    concrete usize_slot = refl
 
 mod _ {program : Program} (base : Context) where
   pub alloc : (w : World) (p : Pointer) (k : Kind)
@@ -203,6 +267,7 @@ mod _ {program : Program} (base : Context) where
   alloc w p bool_slot (awake, ok) = effect (plain (request bool_slot)) p.address p awake ok ready
   alloc w p unit_slot (awake, ok) = effect (plain (request unit_slot)) p.address p awake ok ready
   alloc w p pointer_slot (awake, ok) = effect (plain (request pointer_slot)) p.address p awake ok ready
+  alloc w p usize_slot (awake, ok) = effect (plain (request usize_slot)) p.address p awake ok ready
 
   pub free : (w : World) (p : Pointer) (k : Kind)
       → OK w (free_stack p (size k)) tt tt
@@ -214,7 +279,8 @@ mod _ {program : Program} (base : Context) where
   free w p u8_slot (awake, ok) = effect (plain (free_stack p 1)) tt tt awake ok ready
   free w p bool_slot (awake, ok) = effect (plain (free_stack p 1)) tt tt awake ok ready
   free w p unit_slot (awake, ok) = effect (plain (free_stack p 0)) tt tt awake ok ready
-  free w p pointer_slot (awake, ok) = effect (plain (free_stack p 4)) tt tt awake ok ready
+  free w p pointer_slot (awake, ok) = effect (plain (free_stack p (size pointer_slot))) tt tt awake ok ready
+  free w p usize_slot (awake, ok) = effect (plain (free_stack p (size usize_slot))) tt tt awake ok ready
 
 abbrev pub place : ℕ → Kind → M.Place
 place i k = M.deref (M.copy i) (ty k)
@@ -240,6 +306,7 @@ mod _ (base : Context) (l : Locals) (i : ℕ) (p : Pointer) (address : l i ≡ s
   load_step bool_slot = rw address refl
   load_step unit_slot = rw address refl
   load_step pointer_slot = rw address refl
+  load_step usize_slot = rw address refl
 
   store_step : (k : Kind) (src : ℕ) (v : Value) (b : Bytes)
       → l src ≡ some v
@@ -251,6 +318,7 @@ mod _ (base : Context) (l : Locals) (i : ℕ) (p : Pointer) (address : l i ≡ s
   store_step bool_slot src v b source ok = rw (address, source, ok) refl
   store_step unit_slot src v b source ok = rw (address, source, ok) refl
   store_step pointer_slot src v b source ok = rw (address, source, ok) refl
+  store_step usize_slot src v b source ok = rw (address, source, ok) refl
 
 mod _ (base : Context) (l : Locals) (i : ℕ) (p : Pointer) where
   pub pointed : (k : Kind) → l i ≡ some (ptr p)
@@ -260,6 +328,7 @@ mod _ (base : Context) (l : Locals) (i : ℕ) (p : Pointer) where
   pointed bool_slot found = rw found refl
   pointed unit_slot found = rw found refl
   pointed pointer_slot found = rw found refl
+  pointed usize_slot found = rw found refl
 
 mod _ {program : Program} (base : Context) (l : Locals) (w : World) (i : ℕ) (p : Pointer) (c : Cell)
     (address : l i ≡ some (ptr p)) where

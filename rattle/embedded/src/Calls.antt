@@ -7,6 +7,7 @@ from RattleDenotation.Expressions use read, update
 from RattleDenotation.Operations use Invocation, call
 use RattleLanguage.Options as O
 use RattleLanguage.Syntax as M
+from RattleLanguage.Target use PointerSize
 from RattleLanguage.Types use Concrete, scalar
 from RattleLanguage.Value use Callee, Value
 from RattleMachine.Machine use is_asleep
@@ -20,11 +21,11 @@ from std.Logic use inr
 from std.Option use some
 from std.Path use refl, ◌≡◌
 
-mod Calls (alignment : ℕ) where
-use RattleEmbedded.Main alignment as P
-use RattleEmbedded.Storage alignment as A
-from RattleEmbedded.Storage alignment use Cell, context, typed
-from RattleEmbedded.Trace alignment use Environment, Frame, Step
+mod Calls (register : PointerSize) (alignment : ℕ) where
+use RattleEmbedded.Main register alignment as P
+use RattleEmbedded.Storage register alignment as A
+from RattleEmbedded.Storage register alignment use Cell, context, typed
+from RattleEmbedded.Trace register alignment use Environment, Frame, Step
 
 abbrev pub ty : Cell → M.Ty
 ty c = A.ty c.kind

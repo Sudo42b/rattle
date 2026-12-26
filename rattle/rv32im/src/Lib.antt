@@ -17,13 +17,13 @@ pub mod Machine
 pub use RattleEmbedded.Source
 pub use RattleEmbedded.Effects
 pub use RattleEmbedded.Straight
-pub use RattleEmbedded.Storage 4 as Storage
-pub use RattleEmbedded.Aggregates 4 as Aggregates
-pub use RattleEmbedded.Trace 4 as Trace
-pub use RattleEmbedded.Loop 4 as Loop
-pub use RattleEmbedded.Main 4 as Main
-pub use RattleEmbedded.Calls 4 as Calls
-pub use RattleEmbedded.AggregateCalls 4 as AggregateCalls
+pub use RattleEmbedded.Storage bits32 4 as Storage
+pub use RattleEmbedded.Aggregates bits32 4 as Aggregates
+pub use RattleEmbedded.Trace bits32 4 as Trace
+pub use RattleEmbedded.Loop bits32 4 as Loop
+pub use RattleEmbedded.Main bits32 4 as Main
+pub use RattleEmbedded.Calls bits32 4 as Calls
+pub use RattleEmbedded.AggregateCalls bits32 4 as AggregateCalls
 pub use RattleEmbedded.Calc bits32 as Calc
 pub mod Byte
 pub mod Half

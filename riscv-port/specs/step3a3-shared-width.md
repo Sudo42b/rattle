@@ -1,6 +1,6 @@
 # 3a.3: `rattle/embedded`를 32/64비트 겸용으로 바꾸기
 
-상태: **진행 중** (3a.3.4까지 완료). 결정(2026-12-26, 사용자): rv64용 사본을 두지 않고 `rattle/embedded`를 겸용으로 바꾼다.
+상태: **진행 중** (3a.3.5까지 완료). 결정(2026-12-26, 사용자): rv64용 사본을 두지 않고 `rattle/embedded`를 겸용으로 바꾼다.
 
 ## 목표
 
@@ -47,7 +47,7 @@
 | 3a.3.2 | `Word`에 값의 폭, `Layout`에 레지스터의 폭 `size : PointerSize` 추가. 가져오는 쪽은 그 모듈의 차례가 올 때까지 `bits32`로 고정 | `Word`, `Layout`, 가져오는 쪽 | 회귀 확인. 두 폭 모두에서 `Word`, `Layout` 승인 | 완료 (`../logs/step3a3-changes.md`) |
 | 3a.3.3 | `Calc`: shift 상한 `32`를 값의 폭으로 | `Calc`, `Invert` | 회귀 확인. 두 폭 모두에서 모든 선언 승인 | 완료 (`../logs/step3a3-changes.md`) |
 | 3a.3.4 | `Encoding`: 4바이트 분해를 값의 폭만큼으로, `modulus`를 레지스터의 폭으로 | `Encoding`, `Half`, `Byte` | 회귀 확인. (값, 레지스터) = (32, 32), (32, 64), (64, 64)에서 `pack`, `byte_copy` 승인 | 완료 (`../logs/step3a3-changes.md`) |
-| 3a.3.5 | `Storage`와 그 위의 모듈: 레지스터의 폭을 받고, `usize` 셀을 `u32` 셀과 분리. 두 폭 사이의 cast 규칙 | `Storage`, `Aggregates`, `Index`, `Trace`, `Calls`, `AggregateCalls`, `Loop`, `Main`, `Plan` | 회귀 확인. `bits64`에서 모두 승인. `u32`와 `usize` 사이의 cast 정리가 `bits64`에서 증명됨 | 계획 |
+| 3a.3.5 | `Storage`와 그 위의 모듈: 레지스터의 폭을 받고, `usize` 셀을 `u32` 셀과 분리. 두 폭 사이의 cast 규칙 | `Storage`, `Aggregates`, `Index`, `Trace`, `Calls`, `AggregateCalls`, `Loop`, `Main`, `Plan` | 회귀 확인. `bits64`에서 모두 승인. `u32`와 `usize` 사이의 cast 정리가 `bits64`에서 증명됨 | 완료 (`../logs/step3a3-changes.md`) |
 | 3a.3.6 | 코드 생성 쪽 슬롯 크기를 폭으로 | `Codegen`, `Emitter`, `Addressed` | 회귀 확인 | 계획 |
 | 3a.3.7 | ELF64와 Python 드라이버의 폭 처리 | `Elf`, `firmware.py`, `symbolic.py` | 회귀 확인. ELF64 파서가 정상 헤더를 받고 변조한 헤더를 거부 | 계획 |
 | 3a.3.8 | `bits32`, `bits64` 둘 다로 라이브러리를 구체화해 검사하는 모듈 추가 | 새 모듈 | `antt check` 종료 코드 0, 거부 0 | 계획 |
@@ -70,8 +70,8 @@ binutils 버전이 다르면 ELF 해시가 다를 수 있다. 3a.3.0에서 해�
 
 | 항목 | 확인 방법 |
 |---|---|
-| 폭이 정해지지 않은 채로 `omega`, `grind_qf`가 통과하는지, 폭마다 절을 나눠야 하는지 | 3a.3.3의 `shr`부터 시도 |
-| rv64 레지스터에서 `u32`를 어떻게 확장해 두는지(호출 규약) | RISC-V psABI의 정수 호출 규약 절을 읽고 문서 버전과 절 번호를 기록. 3a.3.5 전에 필요 |
+| 폭이 정해지지 않은 채로 `omega`, `grind_qf`가 통과하는지 | 해결 (3a.3.3). `modulus`를 모르는 수로 두고 선형인 목표는 통과한다. `modulus`의 크기나 `integer`의 계산이 필요하면 막히므로, 폭마다 절을 나눠 증명한 `Word`의 보조정리를 쓴다 |
+| rv64 레지스터에서 `u32`를 어떻게 확장해 두는지 | 규약은 확인. RISC-V ELF psABI v1.0 (2022-11-08), `riscv-cc.adoc`, "Procedure Calling Convention" 아래 "Integer Calling Convention": XLEN보다 좁은 정수는 타입의 부호에 따라 32비트까지 넓힌 뒤 XLEN까지 부호 확장한다. 그래서 2^31 이상인 `u32`는 레지스터 값이 자신과 다르다. `Encoding.Encoded.same`은 레지스터 값이 값과 같다고 하므로 0 확장에 해당한다. 내부 호출에 어느 쪽을 쓸지는 3a.4에서 정한다 (**미확인**) |
 | rv64에서 8바이트 enum 태그를 받아야 하는지 (`Addressed` 206, 275행은 4바이트까지) | 3a.3.5에서 `Index.tag_action`과 참조 프런트엔드의 태그 크기를 확인 |
-| 폭이 다른 두 구체화(`bits32`, `bits64`)를 한 증명에서 잇는 cast 규칙 | 결정 뒤 `Aggregates.cast_wide`부터 시도 |
+| 폭이 다른 두 구체화(`bits32`, `bits64`)를 한 증명에서 잇는 cast 규칙 | 해결 (3a.3.5). `usize`로는 `Aggregates.cast_usize`, `u32`로는 `cast_wide`. 레지스터 식 `Encoded`는 두 폭이 함께 쓴다 |
 | `symbolic.py`의 `WORDS = 2**32`를 바꿀 때 증명 시간과 메모리 | 3a.3.7에서 측정 |

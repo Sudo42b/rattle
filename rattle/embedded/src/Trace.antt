@@ -15,7 +15,7 @@ from RattleLanguage.Proofs.Bytes use Agree
 use RattleLanguage.Syntax as M
 from RattleLanguage.Value use Pointer, Value, bool, int, ptr, unit
 from RattleMachine.World use World
-from RattleLanguage.Target use bits32
+from RattleLanguage.Target use PointerSize, bits32
 from RattleEmbedded.Calc bits32 use is_bit
 from RattleEmbedded.Effects use Eval, bind, ready
 use RattleEmbedded.Straight as S
@@ -27,10 +27,10 @@ from std.List use List
 from std.Option use Option, none, some
 from std.Path use refl, ◌≡◌
 
-mod Trace (alignment : ℕ) where
-from RattleEmbedded.Layout bits32 alignment use target
-use RattleEmbedded.Storage alignment as A
-from RattleEmbedded.Storage alignment use OK, after, context, place, read_at
+mod Trace (register : PointerSize) (alignment : ℕ) where
+from RattleEmbedded.Layout register alignment use target
+use RattleEmbedded.Storage register alignment as A
+from RattleEmbedded.Storage register alignment use OK, after, context, place, read_at
 
 pub record Environment : Type 0 where
   pub program : Program
