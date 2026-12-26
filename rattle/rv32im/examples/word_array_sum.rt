@@ -1,0 +1,13 @@
+#[total]
+fn main(input: u32) -> u8
+    ensures { result ≡ input / 2 ^ 24 }
+{
+    let items = [(input >> 24) as u8, 0, 0];
+    let mut i = 0usize;
+    let mut sum = 0u8;
+    while i < 3 {
+        sum += items[i];
+        i += 1;
+    }
+    sum
+}

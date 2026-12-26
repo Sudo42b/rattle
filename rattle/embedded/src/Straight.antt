@@ -1,0 +1,80 @@
+-- Compositional derivation rules for finite executions of the real MIR denotation.
+from RattleDenotation.Context use Context, has_type, have_types
+from RattleDenotation.Denotation use
+    Flow, and_then, finish_with, normally, or_fault, returned_value, returning, run_action,
+    run_body, run_function, run_rvalue, run_statement, write
+from RattleDenotation.Expressions use Locals, begin_storage, end_storage, evaluate, update
+from RattleDenotation.Program use Program
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use
+    Body, Function, Local, Rvalue, Statement, Ty, assign, local_types, with_storage, ◌⨾◌
+from RattleLanguage.Value use Value, unit
+from RattleMachine.World use World
+from RattleEmbedded.Effects use Eval, bind, ready
+from RattleTrees.Tree use pure, ◌>>=◌
+from native.List use get_elem?
+from std.Bool use false, true
+from std.List use List
+from std.Option use some
+from std.Path use ◌≡◌
+
+mod _ {p : Program} (ctx : Context) (types : List Ty) where
+  abbrev pub Does : Statement → Locals → World → Locals → World → Type 0
+  Does stmt l w m z =
+      Eval p ctx.declarations.target (run_statement ctx types stmt l) w (normally m) z
+
+  abbrev pub Runs : Body → Locals → World → Flow → World → Type 0
+  Runs body l = Eval p ctx.declarations.target (run_body ctx types body l)
+
+  pub sequence : (stmt : Statement) (rest : Body) {l m : Locals} {w mid z : World} {flow : Flow}
+      → is_some (late_method stmt) ≡ false
+      → Does stmt l w m mid
+      → Runs rest m mid flow z
+      → Runs (stmt ⨾ rest) l w flow z
+  sequence stmt rest early head tail =
+      rw early (bind (and_then (run_body ctx types rest)) head tail)
+
+  pub set : (dst : Local) (r : Rvalue) {l : Locals} {w z : World} (v : Value)
+      → Eval p ctx.declarations.target
+          (run_rvalue ctx.declarations.target r (evaluate ctx l r))
+          w v z
+      → write ctx types l dst v ≡ some (update l dst v)
+      → Does (assign dst r) l w (update l dst v) z
+  set dst r {l} v rhs ok = bind (finish_with ctx types l dst) rhs (rw ok ready)
+
+  pub storage :
+      (dst : Local) (ty : Ty) (body : Body) {l : Locals} {flow : Flow} {w i j z : World}
+      (pointer : Value)
+      → Eval p ctx.declarations.target (run_action (begin_storage ctx ty)) w pointer i
+      → write ctx types l dst pointer ≡ some (update l dst pointer)
+      → Runs body (update l dst pointer) i flow j
+      → Eval p ctx.declarations.target (run_action (end_storage ctx ty pointer)) j unit z
+      → Eval p ctx.declarations.target
+          (run_statement ctx types (with_storage dst ty body) l)
+          w flow z
+  storage dst ty body {l} {flow} pointer alloc ok inner free =
+      bind
+        (λ p. or_fault (write ctx types l dst p) >>= λ changed.
+          run_body ctx types body changed >>= λ flow.
+          run_action (end_storage ctx ty p) >>= λ _. pure flow)
+        alloc
+        (bind
+          (λ changed. run_body ctx types body changed >>= λ flow.
+            run_action (end_storage ctx ty pointer) >>= λ _. pure flow)
+          (rw ok ready)
+          (bind (λ flow. run_action (end_storage ctx ty pointer) >>= λ _. pure flow) inner
+            (bind (λ _. pure flow) free ready)))
+
+pub function :
+    {p : Program} (ctx : Context) (f : Function) (args : List Value) (v : Value) {w z : World}
+    → have_types ctx args f.parameters ≡ true
+    → Runs {p = p} ctx (local_types f) f.body (get_elem? args) w (returning v) z
+    → has_type ctx v f.result ≡ true
+    → Eval p ctx.declarations.target (run_function ctx f args) w v z
+function ctx f args v accepts body returns =
+    bind
+      (λ l. run_body ctx (local_types f) f.body l >>= λ flow.
+        or_fault (returned_value ctx f.result flow))
+      (rw accepts ready)
+      (bind (λ flow. or_fault (returned_value ctx f.result flow)) body (rw returns ready))

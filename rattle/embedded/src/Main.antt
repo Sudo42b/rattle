@@ -1,0 +1,142 @@
+-- Connect an execution trace to the function entered by the linked MIR.
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleDenotation.Context use Context, has_type, have_types
+from RattleDenotation.Denotation use
+    aborting, and_then, check_result, context_of, goes_on, or_fault, prologue, returning, run_body,
+    run_function
+from RattleDenotation.Operations use Invocation
+from RattleDenotation.Program use enter
+from RattleDenotation.Tables use builds_tables
+from RattleLanguage.Options use is_some
+use RattleLanguage.Syntax as M
+from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use MayEnd, is_asleep
+from RattleMachine.World use World
+from RattleMachineTests.Run use first_memory
+from RattleMachineTests.Script use no_scripts
+from RattleMemory.Result use done
+from RattleEmbedded.Effects use Eval, TreeOf, bind, initial, possible, ready, space
+from RattleEmbedded.Frontend use App
+from RattleEmbedded.Source use permitted
+from RattleEmbedded.Source use invoke, result
+from RattleEmbedded.Straight use function, sequence
+from RattleEmbedded.Word use modulus, word
+from RattleReference.Prelude use Outcome, accepted, refused
+from RattleTrees.Tree use pure, ◌>>=◌
+from native.List use get_elem?
+from std.Bool use cond, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, sym, ◌≡◌
+
+mod Main (alignment : ℕ) where
+from RattleEmbedded.Layout alignment use target
+from RattleEmbedded.Storage alignment use byte, context, typed_byte, typed_word
+from RattleEmbedded.Trace alignment use Environment, Frame, Step
+
+pub record Main : Type 0 where
+  pub app : App
+  pub f : M.Function
+  pub base : Context
+
+abbrev pub lookup_id : App → ℕ → Option Main
+lookup_id app id = elim (app.program.functions id) [
+  | none ↦ none
+  | some f ↦ elim (context_of app.program.declarations f []) [
+    | some ctx ↦ some (record { app = app; f = f; base = ctx })
+    | none ↦ none
+  ]
+]
+
+abbrev pub lookup : Outcome (App × Unit) → Option Main
+lookup (refused _) = none
+lookup (accepted (app, _)) = lookup_id app app.entry
+
+abbrev pub extract : (found : Option Main) → is_some found ≡ true → Main
+extract (some m) _ = m
+extract none h = absurd (false≢true h)
+
+abbrev pub env : Main → Environment
+env m = record { program = m.app.program; base = m.base; types = M.local_types m.f }
+
+abbrev pub frame : List Value → World → Frame
+frame args w = record { locals = get_elem? args; world = w }
+
+abbrev pub start : ℕ → Frame
+start x = frame [ word x ] initial
+
+-- Shared by the boot entry and direct calls. Both must enter exactly the
+-- tree selected by the linked program, with the actual arguments and result.
+mod _ (m : Main) (args : List Value) (expected : Concrete) where
+  abbrev pub resume : Context → TreeOf Value
+  resume ctx =
+      cond (goes_on ctx m.f args expected)
+        (or_fault (check_result ctx m.f expected) >>= λ _. run_function ctx m.f args)
+        (aborting M.type_overflow)
+
+  abbrev pub entered : TreeOf Value
+  entered = prologue m.f (pure (context m.base) >>= resume)
+
+mod _ (m : Main) (args : List Value) (expected : Concrete) (w : World) (v : Value)
+    (t : Step (env m) (frame args w)) (r : ℕ) (i : Invocation) where
+  abbrev pub Obligations : Type 0
+  Obligations =
+      (m.app.program.declarations.target ≡ target)
+      × (enter m.app.program i ≡ entered m args expected)
+      × (builds_tables m.f ≡ true)
+      × (resume m args expected (context m.base)
+          ≡ (pure tt >>= λ _. run_function (context m.base) m.f args))
+      × (have_types (context m.base) args m.f.parameters ≡ true)
+      × (has_type (context m.base) v m.f.result ≡ true)
+      × (m.f.body ≡ M.seq t.stmt (M.seq (M.return (M.copy r)) M.skip))
+      × (t.post.locals r ≡ some v)
+      × (is_asleep w 0 ≡ false)
+
+  pub run :
+      Obligations
+      → Eval m.app.program m.app.program.declarations.target
+          (enter m.app.program i)
+          w v t.post.world
+  run (arch, tree, tables, go, accepts, typed, body, found, awake) = rw tree (
+      subst (λ a. Eval m.app.program a (entered m args expected) w v t.post.world) (sym arch)
+        (rw tables (
+          space awake (
+            space awake (
+              bind (resume m args expected) ready (
+                rw go (
+                  bind (λ _. run_function (context m.base) m.f args) ready
+                    (function (context m.base) m.f args v accepts
+                      (rw body (
+                        sequence (context m.base) (env m).types t.stmt
+                          (M.seq (M.return (M.copy r)) M.skip) t.early t.proof
+                          (bind (and_then (run_body (context m.base) (env m).types M.skip))
+                            {mid = t.post.world} {x = returning v} (rw found ready) ready)))
+                      typed))))))))
+
+pub sound : (m : Main) (x n : ℕ)
+    → x < modulus
+    → n < 256
+    → (t : Step (env m) (start x)) (r : ℕ) (loaded : Outcome (App × Unit))
+    → loaded ≡ accepted (m.app, tt)
+    → (m.app.program.declarations.target ≡ target)
+      × (enter m.app.program (invoke m.app x) ≡ entered m [ word x ] (scalar (M.int M.u8)))
+      × (builds_tables m.f ≡ true)
+      × (resume m [ word x ] (scalar (M.int M.u8)) (context m.base)
+          ≡ (pure tt >>= λ _. run_function (context m.base) m.f [ word x ]))
+      × (m.f.parameters ≡ [ M.int M.u32 ])
+      × (m.f.result ≡ M.int M.u8)
+      × (m.f.body ≡ M.seq t.stmt (M.seq (M.return (M.copy r)) M.skip))
+      × (t.post.locals r ≡ some (byte n))
+      × (first_memory m.app.program (no_scripts m.app.program) ≡ done [])
+      × (is_asleep t.post.world 0 ≡ false)
+      × (t.post.world.trace ≡ [])
+    → permitted loaded x n
+sound m x n input output t r loaded linked all =
+    let (target, tree, tables, go, args, result_ty, body, found, empty, awake, silent) = all in
+    let proof =
+      run m [ word x ] (scalar (M.int M.u8)) initial (byte n) t r (invoke m.app x) (target, tree,
+        tables, go, rw (args, typed_word m.base x input) refl,
+        rw result_ty (typed_byte m.base n output), body, found, refl) in
+    let witness = possible m.app.program (invoke m.app x) (byte n) t.post.world empty proof awake in
+    rw linked (subst (MayEnd m.app.program (invoke m.app x) (result n)) silent witness)

@@ -1,0 +1,262 @@
+-- Range certificates for integer expressions. Bounds are exclusive and are
+-- checked without enumerating the input. Every calculation also has to be
+-- defined according to the actual MIR binary operator.
+from Prim.Native.Nat use
+    bit_and, bit_or, bit_xor, min, suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use eqb_ℤ, pos, ◌-ℤ◌
+use RattleLanguage.Syntax as M
+from RattleLanguage.Value use bool
+from RattleEmbedded.Word use fits_word
+from RattleEmbedded.Word use Valid, bit, modulus, word
+from native.Bits use bit_and-le_left, bit_and-le_right, bit_or-lt-two-pow, bit_xor-lt-two-pow
+from native.Bool use eqb, leb, ltb, ltb-eq-true_iff
+from native.Nat use
+    add-zero, div-le_self, div-lt_iff_lt-mul, lt_of_lt_of_le, mod-eq_of_lt, mod-lt, mul-le-mul,
+    mul-le-mul_left, one-le-pow, pow-le-pow_right
+from std.Bool use Bool, false, not, true
+from std.Path use refl, subst, ◌≡◌
+
+pub record Number : Type 0 where
+  pub n : ℕ
+  pub cap : ℕ
+  pub below : n < cap
+  pub fits : cap ≤ modulus
+
+pub small : (a : Number) → a.n < modulus
+small a = lt_of_lt_of_le a.below a.fits
+
+pub octet : (a : Number) → a.cap ≤ 256 → a.n < 256
+octet a = lt_of_lt_of_le a.below
+
+abbrev pub input : (n : ℕ) → n < modulus → Number
+input n h = record { n = n; cap = modulus; below = h; fits = omega }
+
+abbrev pub literal : (n : ℕ) → n < modulus → Number
+literal n h = record { n = n; cap = suc n; below = omega; fits = omega }
+
+abbrev pub tighten : (a : Number) (limit : ℕ) → a.n < limit → limit ≤ modulus → Number
+tighten a limit h fits = record { n = a.n; cap = limit; below = h; fits = fits }
+
+pub record Calculation (a b : Number) : Type 0 where
+  pub op : M.BinaryOp
+  pub value : Number
+  pub correct : Valid op a.n b.n (word value.n)
+
+pub difference : (a b : ℕ) → b ≤ a → pos a -ℤ pos b ≡ pos (a - b)
+difference a b h = grind_qf
+
+pub nonzero : (n : ℕ) → 0 < n → eqb_ℤ (pos n) (pos 0) ≡ false
+nonzero n h = grind_qf
+
+pub scale : (n d limit minimum : ℕ) → minimum ≤ d → n ≤ limit * minimum → n ≤ limit * d
+scale n d limit minimum bound small_enough = omega (mul-le-mul_left limit bound)
+
+pub shift_bound :
+    (n d limit minimum : ℕ) → minimum ≤ d → n ≤ limit * 2 ^ minimum → n ≤ limit * 2 ^ d
+shift_bound n d limit minimum bound =
+    scale n (2 ^ d) limit (2 ^ minimum) (pow-le-pow_right omega bound)
+
+mod _ (a b : Number) where
+  abbrev pub mask : Calculation a b
+  mask = record {
+    op = M.bit_and;
+    value = record {
+      n = bit_and a.n b.n;
+      cap = min a.cap b.cap;
+      below = omega (a.below, b.below, bit_and-le_left a.n b.n, bit_and-le_right a.n b.n);
+      fits = omega a.fits;
+    };
+    correct =
+        rw (mod-eq_of_lt (small a), mod-eq_of_lt (small b),
+            fits_word (bit_and a.n b.n) (omega (small a, bit_and-le_left a.n b.n)))
+          refl;
+  }
+
+  abbrev pub shr :
+      (limit : ℕ) → b.n < 32 → a.cap ≤ limit * 2 ^ b.n → limit ≤ modulus → Calculation a b
+  shr limit count bound fits = record {
+    op = M.shr M.strict;
+    value = record {
+      n = a.n / 2 ^ b.n;
+      cap = limit;
+      below = (div-lt_iff_lt-mul (omega (one-le-pow b.n 2 omega))).1 (lt_of_lt_of_le a.below bound);
+      fits = fits;
+    };
+    correct = rw ((ltb-eq-true_iff b.n 32).1 count) refl;
+  }
+
+  abbrev pub combine :
+      (width : ℕ) → a.cap ≤ 2 ^ width → b.cap ≤ 2 ^ width → 2 ^ width ≤ modulus → Calculation a b
+  combine width left right fits =
+      let below =
+        bit_or-lt-two-pow width a.n b.n (lt_of_lt_of_le a.below left)
+          (lt_of_lt_of_le b.below right) in
+      record {
+        op = M.bit_or;
+        value = record { n = bit_or a.n b.n; cap = 2 ^ width; below = below; fits = fits };
+        correct =
+            rw (mod-eq_of_lt (small a), mod-eq_of_lt (small b),
+                fits_word (bit_or a.n b.n) (lt_of_lt_of_le below fits))
+              refl;
+      }
+
+  abbrev pub toggle :
+      (width : ℕ) → a.cap ≤ 2 ^ width → b.cap ≤ 2 ^ width → 2 ^ width ≤ modulus → Calculation a b
+  toggle width left right fits =
+      let below =
+        bit_xor-lt-two-pow width a.n b.n (lt_of_lt_of_le a.below left)
+          (lt_of_lt_of_le b.below right) in
+      record {
+        op = M.bit_xor;
+        value = record { n = bit_xor a.n b.n; cap = 2 ^ width; below = below; fits = fits };
+        correct =
+            rw (mod-eq_of_lt (small a), mod-eq_of_lt (small b),
+                fits_word (bit_xor a.n b.n) (lt_of_lt_of_le below fits))
+              refl;
+      }
+
+  abbrev pub shl : b.n < 32 → Calculation a b
+  shl count =
+      let n = a.n * 2 ^ b.n % modulus in
+      let h : n < modulus = mod-lt _ omega in
+      record {
+        op = M.shl M.strict;
+        value = input n h;
+        correct = rw ((ltb-eq-true_iff b.n 32).1 count, fits_word n h) refl;
+      }
+
+  abbrev pub divide :
+      (limit : ℕ) → 0 < b.n → a.cap ≤ limit * b.n → limit ≤ modulus → Calculation a b
+  divide limit positive bound fits =
+      let below = (div-lt_iff_lt-mul {y = limit} positive).1 (lt_of_lt_of_le a.below bound) in
+      record {
+        op = M.div M.strict;
+        value = record { n = a.n / b.n; cap = limit; below = below; fits = fits };
+        correct = rw (nonzero b.n positive, fits_word (a.n / b.n) (lt_of_lt_of_le below fits)) refl;
+      }
+
+  abbrev pub remainder : 0 < b.n → Calculation a b
+  remainder positive = record {
+    op = M.rem M.strict;
+    value = record {
+      n = a.n % b.n;
+      cap = b.cap - 1;
+      below = omega (mod-lt a.n positive, b.below);
+      fits = omega b.fits;
+    };
+    correct =
+        rw (nonzero b.n positive, fits_word (a.n / b.n) (omega (div-le_self a.n b.n, small a)))
+          refl;
+  }
+
+  abbrev pub plus : a.cap + b.cap - 1 ≤ modulus → Calculation a b
+  plus fits =
+      let below : a.n + b.n < a.cap + b.cap - 1 = omega (a.below, b.below) in
+      record {
+        op = M.add M.strict;
+        value = record { n = a.n + b.n; cap = a.cap + b.cap - 1; below = below; fits = fits };
+        correct = rw (fits_word (a.n + b.n) (lt_of_lt_of_le below fits)) refl;
+      }
+
+  abbrev pub minus : (minimum : ℕ) → minimum ≤ b.n → b.n ≤ a.n → Calculation a b
+  minus minimum bound ordered = record {
+    op = M.sub M.strict;
+    value = record {
+      n = a.n - b.n;
+      cap = a.cap - minimum;
+      below = omega a.below;
+      fits = omega a.fits;
+    };
+    correct = rw (difference a.n b.n ordered, fits_word (a.n - b.n) (omega (small a))) refl;
+  }
+
+  abbrev pub times : (a.cap - 1) * (b.cap - 1) < modulus → Calculation a b
+  times fits =
+      let cap = suc ((a.cap - 1) * (b.cap - 1)) in
+      let left : a.n ≤ a.cap - 1 = omega a.below in
+      let right : b.n ≤ b.cap - 1 = omega b.below in
+      let below : a.n * b.n < cap = omega (mul-le-mul left right) in
+      record {
+        op = M.mul M.strict;
+        value = record { n = a.n * b.n; cap = cap; below = below; fits = omega };
+        correct = rw (fits_word (a.n * b.n) omega) refl;
+      }
+
+-- A comparison has a boolean MIR result; its cast to u8 preserves the
+-- single bit that the target puts in the result register.
+pub record Comparison (a b : Number) : Type 0 where
+  pub op : M.BinaryOp
+  pub test : Bool
+  pub correct : Valid op a.n b.n (bool test)
+
+pub decide :
+    {a b : Number} (c : Comparison a b) (t : Bool) → c.test ≡ t → Valid c.op a.n b.n (bool t)
+decide {a} {b} c t h = subst (λ p. Valid c.op a.n b.n (bool p)) h c.correct
+
+pub is_bit : (p : Bool) → bit p < 2
+is_bit true = omega
+is_bit false = omega
+
+abbrev pub flag : Bool → Number
+flag p = record { n = bit p; cap = 2; below = is_bit p; fits = omega }
+
+abbrev pub lt : ℕ → ℕ → Bool
+lt a b = ltb a b
+
+abbrev pub le : ℕ → ℕ → Bool
+le a b = leb a b
+
+abbrev pub gt : ℕ → ℕ → Bool
+gt a b = ltb b a
+
+abbrev pub ge : ℕ → ℕ → Bool
+ge a b = leb b a
+
+abbrev pub eq : ℕ → ℕ → Bool
+eq a b = eqb a b
+
+abbrev pub ne : ℕ → ℕ → Bool
+ne a b = not (eqb a b)
+
+mod _ (a b : Number) where
+  abbrev pub compare_lt : Comparison a b
+  compare_lt = record {
+    op = M.lt;
+    test = lt a.n b.n;
+    correct = rw (add-zero a.n, add-zero b.n) refl;
+  }
+
+  abbrev pub compare_le : Comparison a b
+  compare_le = record {
+    op = M.le;
+    test = le a.n b.n;
+    correct = rw (add-zero a.n, add-zero b.n) refl;
+  }
+
+  abbrev pub compare_gt : Comparison a b
+  compare_gt = record {
+    op = M.gt;
+    test = gt a.n b.n;
+    correct = rw (add-zero a.n, add-zero b.n) refl;
+  }
+
+  abbrev pub compare_ge : Comparison a b
+  compare_ge = record {
+    op = M.ge;
+    test = ge a.n b.n;
+    correct = rw (add-zero a.n, add-zero b.n) refl;
+  }
+
+  abbrev pub compare_eq : Comparison a b
+  compare_eq = record {
+    op = M.eq;
+    test = eq a.n b.n;
+    correct = rw (add-zero a.n, add-zero b.n) refl;
+  }
+
+  abbrev pub compare_ne : Comparison a b
+  compare_ne = record {
+    op = M.ne;
+    test = ne a.n b.n;
+    correct = rw (add-zero a.n, add-zero b.n) refl;
+  }

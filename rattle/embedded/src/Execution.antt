@@ -1,0 +1,70 @@
+-- Unbounded, finite executions of the decoded instructions. Only an actual
+-- board exit can end a run. A trap or a loop admits no such witness.
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleEmbedded.Platform use Board, Initial, Report, Step, halt, next, unknown
+mod Execution (board : Board) where
+from RattleEmbedded.Runner board use execute, resume, run
+from std.Bool use Bool, cond
+from std.List use List
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub data Halts (image : List ℕ) : board.State → ℕ → Type 0 where
+  finishes : {s : board.State} {n : ℕ} → board.advance image s ≡ some (halt n) → Halts image s n
+  takes_step : {s later : board.State} {n : ℕ}
+      → board.advance image s ≡ some (next later)
+      → Halts image later n
+      → Halts image s n
+
+abbrev code : Step board.State → Option ℕ
+code (halt n) = some n
+code (next _) = none
+
+abbrev state : Step board.State → board.State
+state (next s) = s
+state (halt _) = board.start unknown
+
+same : {result : Option (Step board.State)} {a b : Step board.State} → result ≡ some a → result ≡ some b → a ≡ b
+same p q = some-injective _ _ (sym p ∙ q)
+
+pub unique : {image : List ℕ} {s : board.State} {m n : ℕ} → Halts image s m → Halts image s n → m ≡ n
+unique (finishes p) (finishes q) = some-injective _ _ (ap code (same p q))
+unique (finishes p) (takes_step q _) = absurd (none-ne-some _ (ap code (same q p)))
+unique (takes_step p _) (finishes q) = absurd (none-ne-some _ (ap code (same p q)))
+unique {image} {s} {m} {n} (takes_step p more) (takes_step q rest) =
+    unique more (subst (λ t. Halts image t n) (ap state (same q p)) rest)
+
+passed : (b : Bool) (actual : Option Report) (result : Report)
+    → cond b actual none ≡ some result
+    → actual ≡ some result
+passed Bool.true _ _ proof = proof
+passed Bool.false _ result proof = absurd (none-ne-some result proof)
+
+mod _ (image : List ℕ) (result : Report) where
+  abbrev Sound : (ℕ → ℕ → board.State → Option Report) → Type 0
+  Sound more =
+      (count peak : ℕ) (s : board.State) → more count peak s ≡ some result → Halts image s result.0
+
+  one : (more : ℕ → ℕ → board.State → Option Report)
+      → Sound more
+      → (count peak : ℕ) (s : board.State) (it : Option (Step board.State)) → board.advance image s ≡ it
+      → resume more count peak s it ≡ some result
+      → Halts image s result.0
+  one _ _ _ _ _ none _ proof = absurd (none-ne-some result proof)
+  one more sound count peak s (some (next later)) took proof =
+      takes_step took (sound _ _ later (passed _ _ result proof))
+  one _ _ count peak s (some (halt n)) stopped proof =
+      subst (Halts image s)
+        (ap (λ (r : Report). r.0)
+          (some-injective (n, suc count, peak) result (passed _ _ result proof)))
+        (finishes stopped)
+
+  pub sound : (fuel : ℕ) → Sound (execute image fuel)
+  sound zero _ _ _ proof = absurd (none-ne-some result proof)
+  sound (suc fuel) count peak s proof =
+      one (execute image fuel) (sound fuel) count peak s (board.advance image s) refl proof
+
+pub halts : (initial : Initial) (image : List ℕ) (count status peak : ℕ)
+    → run initial image count ≡ some (status, count, peak)
+    → Halts image (board.start initial) status
+halts initial image count status peak = sound image (status, count, peak) count 0 0 (board.start initial)

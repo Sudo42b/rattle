@@ -1,0 +1,35 @@
+-- Non-addressed locals need only one register-sized slot.
+from RattleEmbedded.Emitter use Ops, slot
+use RattleLanguage.Syntax as M
+from RattleLanguage.Value use unsigned_of
+from RattleReference.Prelude use Action, List, expect, get_elem?, invalid, ℕ, ◌>>=◌, ◌>>◌
+
+mod Scalar (ops : Ops) where
+abbrev Build : Type 0 → Type 0
+Build = Action ops.Image
+
+abbrev pub read : (rd : ℕ) → M.Operand → Build Unit
+read rd (M.copy x) = ops.load rd ops.sp (slot x) (M.int M.u32)
+read rd (M.constant ty n) = do ops.constant rd n; ops.extend rd ty
+
+-- Switch keys are the original bit pattern: -1i8 has key 255 even
+-- though the working register contains 0xffffffff.
+abbrev pub switch_bits : List M.Ty → M.Operand → Build Unit
+switch_bits types (M.constant ty n) = ops.scalar ty >> ops.constant ops.t0 n
+switch_bits types (M.copy x) = do
+  ty ← expect "missing switch local" (get_elem? types x)
+  read ops.t0 (M.copy x)
+  elim ty [ M.int number ↦ ops.extend ops.t0 (M.int (unsigned_of number)) | other ↦ ops.scalar other ]
+
+abbrev pub write : (rd x : ℕ) → Build Unit
+write rd x = ops.store 4 rd ops.sp (slot x)
+
+-- The source evaluator must succeed; strict overflows, invalid shifts,
+-- division by zero and out-of-range casts are rejected before publication.
+abbrev pub compute : M.Rvalue → Build Unit
+compute (M.operand source) = read ops.t0 source
+compute (M.binary how ty a b) = do ops.scalar ty; read ops.t0 a; read ops.t1 b; ops.arithmetic how ty
+compute (M.unary M.neg ty a) = do ops.scalar ty; read ops.t0 a; ops.negate
+compute (M.unary M.not ty a) = do ops.scalar ty; read ops.t0 a; ops.invert
+compute (M.cast from to a) = do ops.scalar from; ops.scalar to; read ops.t0 a
+compute _ = invalid "unsupported value, cast or intrinsic"

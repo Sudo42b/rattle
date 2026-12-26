@@ -1,0 +1,139 @@
+-- Single-interruption experiment. Interrupt A at *each* retired instruction
+-- boundary, including both endpoints. Run B on a private stack, then resume
+-- A with its saved registers and PC. RAM is shared throughout.
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌
+from CheckedFirmware use image
+from QueueProof.Harness use
+    Slots, Snapshot, base, entry, finish, in_frame, invoke, observe, output, prepare, return_pc, snap
+from QueueProof.Queue use Ring, contents, fifo, head, next_ring, pop, push
+from RattleRV32.Assembler use stack_low
+from RattleRV32.Machine use Initial, State, advance, next, register, start, unknown, write
+from RattleRV32.Parsing use parser
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, get_or, map, none, some
+from std.Path use refl, ◌≡◌
+
+-- Pop status followed by push status, head, tail, slots and output.
+abbrev pub Trial : Type 0
+Trial = Option (Option ℕ × Snapshot)
+
+abbrev other : ℕ
+other = base - 512
+
+abbrev pc : Bool → ℕ
+pc pushing = cond pushing (entry "try_push") (entry "try_pop")
+
+abbrev arg : Bool → ℕ → ℕ
+arg pushing x = cond pushing x output
+
+abbrev pub Registers : Type 0
+Registers = ℕ → Option ℕ
+
+abbrev interrupt : Registers → Bool → ℕ → State → Trial
+interrupt regs pushing x a =
+    let b = record (start (record a.initial { registers = regs })) {
+      stack = a.stack; partial = a.partial;
+    } in
+    let first = prepare b other (pc (not pushing)) (arg (not pushing) x) in
+    elim (finish 401 other first) [
+      | none ↦ none
+      | some y ↦ elim (finish 401 base (record a { stack = y.stack; partial = y.partial })) [
+        | none ↦ none
+        | some z ↦
+            let producer = cond pushing z (record z { regs = y.regs }) in
+            some (register (cond pushing y z) 10, observe producer)
+      ]
+    ]
+
+abbrev cuts : {A : Type 0} → (State → Trial → A) → ℕ → Registers → Bool → ℕ → State → List A
+cuts row zero _ _ _ s = [ row s none ]
+cuts row (suc fuel) regs pushing x s = cond (in_frame base s)
+    (row s (interrupt regs pushing x s) ∷ cond (eqb s.pc return_pc) []
+      (elim (advance image s) [
+        | some (next t) ↦ cuts row fuel regs pushing x t
+        | _ ↦ [ row s none ]
+      ])) [ row s none ]
+
+abbrev pub sweep : Bool → Initial → Registers → Slots → (x o t n : ℕ) → List Trial
+sweep pushing s regs d x o t n =
+    cuts (λ _ r. r) 401 regs pushing x (invoke s (pc pushing) (arg pushing x) (head t n) t d o)
+
+-- Keep the same RAM and private state for the whole warm-up.
+abbrev checked : ℕ → ℕ → ℕ → State → Option State
+checked pc arg expected s =
+    elim (finish 401 base (prepare s base pc arg)) [
+      | none ↦ none
+      | some t ↦ elim (register t 10) [
+        | none ↦ none
+        | some v ↦ cond (eqb v expected) (some t) none
+      ]
+    ]
+
+abbrev cycles : ℕ → Option State → Option State
+cycles zero s = s
+cycles (suc k) none = none
+cycles (suc k) (some s) = elim (checked (entry "try_push") 0xa5 1 s) [
+  | none ↦ none
+  | some t ↦ cycles k (checked (entry "try_pop") output 1 t)
+]
+
+abbrev warm : Initial → Option State
+warm initial = cycles 4 (checked (entry "create") 0 base (start initial))
+
+abbrev ready : Initial → Option State
+ready s = map (λ t. record t { partial = write t.partial (output - stack_low) 99 }) (warm s)
+
+pub reached : (s : Initial) → map observe (ready s) ≡ snap 1 0 0 (λ _. 0xa5) 99
+unfolding parser
+reached s = refl
+
+-- The interactive trace begins with real calls, not a fabricated RAM image.
+abbrev replay : {A : Type 0} → (State → Trial → A) → Initial → Registers → List A
+replay row s regs = elim (ready s) [
+  | none ↦ []
+  | some t ↦ cuts row 401 regs true 12 (prepare t base (pc true) 12)
+]
+
+-- Every result (not just the final queue) agrees with the general sweep.
+pub from_create : (s : Initial) (regs : Registers) →
+    replay (λ _ trial. trial) s regs ≡ sweep true s regs (λ _. 0xa5) 12 99 0 0
+unfolding parser
+from_create s regs = refl
+
+-- A readable trace for the driver: next PC, head and slot 0 when paused,
+-- then the two statuses, head, tail, slot 0 and output after both returns.
+abbrev Sample : Type 0
+Sample = ℕ × ℕ × ℕ × ℕ × ℕ × ℕ × ℕ × ℕ × ℕ
+
+abbrev sample : State → Trial → Sample
+sample s (some (some c, (some p, some h, some t, some a, _, _, _, some o))) =
+    let (_, head, _, byte, _, _, _, _) = observe s in
+    (s.pc, get_or head 256, get_or byte 256, p, c, h, t, a, o)
+sample _ _ = (0, 0, 0, 0, 0, 0, 0, 0, 0)
+
+-- The independent debugger also needs all three resolved entry addresses.
+abbrev pub demo : ℕ × ℕ × ℕ × List Sample
+demo = (pc true, pc false, entry "create",
+    replay sample unknown unknown.registers)
+
+abbrev pub copies : ℕ → Trial → List Trial
+copies zero _ = []
+copies (suc n) a = a ∷ copies n a
+
+abbrev pub result : (p c h t : ℕ) → Slots → ℕ → Trial
+result p c h t d o = some (some c, (some p, some h, some t, some (d 0), some (d 1),
+                              some (d 2), some (d 3), some o))
+
+-- Build both serial outcomes from the list operations and the *same*
+-- concrete post-state encoding as the sequential certificate.
+abbrev pub serial : Bool → Ring → ℕ → ℕ → Trial
+serial first q x o =
+    let a = cond first push pop in
+    let b = cond first pop push in
+    let (ra, xs, y) = fifo a (contents q) x o in
+    let (rb, _, z) = fifo b xs x y in
+    let final = next_ring b (next_ring a q x) x in
+    result (cond first ra rb) (cond first rb ra)
+      (head final.tail final.count) final.tail final.slots z

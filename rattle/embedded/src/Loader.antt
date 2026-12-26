@@ -1,0 +1,27 @@
+from RattleLanguage.Options use ◌>>=◌
+from RattleEmbedded.Platform use Initial
+from RattleEmbedded.Backend use Backend
+from RattleReference.Prelude use List, ℕ
+from std.Option use Option, some, some-injective
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+mod Loader (backend : Backend) where
+from RattleEmbedded.Execution backend.board use Halts, unique
+
+abbrev pub load : List ℕ → Option (List ℕ)
+load elf = backend.payload elf >>= backend.decode
+
+abbrev pub Boots : List ℕ → Initial → ℕ → Type 0
+Boots elf initial n = (image : List ℕ) × (load elf ≡ some image) × Halts image (backend.board.start initial) n
+
+pub boots : {image bytes elf : List ℕ} {initial : Initial} {n : ℕ}
+    → backend.payload elf ≡ some bytes
+    → backend.decode bytes ≡ some image
+    → Halts image (backend.board.start initial) n
+    → Boots elf initial n
+boots {image} packed decoded stops = (image, ap (λ it. it >>= backend.decode) packed ∙ decoded, stops)
+
+pub same_result :
+    {elf : List ℕ} {initial : Initial} {m n : ℕ} → Boots elf initial m → Boots elf initial n → m ≡ n
+same_result {elf} {initial} {m} {n} (a, pa, left) (b, pb, right) =
+    unique left (subst (λ i. Halts i (backend.board.start initial) n) (some-injective b a (sym pb ∙ pa)) right)

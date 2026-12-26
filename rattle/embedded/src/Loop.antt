@@ -1,0 +1,47 @@
+-- One finite proof per iteration, all for the same MIR body. Iterating
+-- takes the tree's silent step; leaving the loop removes one exit level.
+from Prim.Native.Nat use suc, ℕ
+from RattleDenotation.Denotation use Flow, after_iteration, run_body
+from RattleDenotation.Expressions use Locals
+use RattleLanguage.Syntax as M
+from RattleMachine.Machine use is_asleep
+from RattleEmbedded.Effects use TreeOf, bind, ready, silent
+from RattleTrees.Proofs.Tree use again, iterate_unfold
+from RattleTrees.Tree use pure, ◌>>=◌
+from std.Bool use false
+from std.Logic use inl, ◌⊎◌
+from std.Option use Option, some
+from std.Path use refl, ◌≡◌
+
+mod Loop (alignment : ℕ) where
+from RattleEmbedded.Storage alignment use context
+from RattleEmbedded.Trace alignment use Action, Environment, Frame, Trace, outcome
+
+mod _ (e : Environment) where
+  abbrev pub round : M.Body → Locals → TreeOf (Locals ⊎ Flow)
+  round body l = run_body (context e.base) e.types body l >>= λ flow. pure (after_iteration flow)
+
+mod _ (e : Environment) (s : Frame) where
+  abbrev pub done : {n : ℕ} → Trace e s (some (suc n)) → Action e s (some n)
+  done {n} t = record {
+    stmt = M.loop t.body;
+    post = t.end;
+    early = refl;
+    proof = rw (iterate_unfold (round e t.body) s.locals) (
+        bind (again (round e t.body)) (bind (λ flow. pure (after_iteration flow)) t.proof ready)
+          ready);
+  }
+
+  abbrev pub more : {d : Option ℕ} {n : ℕ} (t : Trace e s d) (next : Action e t.end (some n))
+      → after_iteration (outcome d t.end.locals) ≡ inl t.end.locals
+      → is_asleep t.end.world 0 ≡ false
+      → next.stmt ≡ M.loop t.body
+      → Action e s (some n)
+  more t next continue awake same = record {
+    stmt = M.loop t.body;
+    post = next.post;
+    early = refl;
+    proof = rw (iterate_unfold (round e t.body) s.locals) (
+        bind (again (round e t.body)) (bind (λ flow. pure (after_iteration flow)) t.proof ready)
+          (rw continue (silent awake (rw same at next.proof))));
+  }

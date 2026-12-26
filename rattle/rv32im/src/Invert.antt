@@ -1,0 +1,44 @@
+-- XORI t0,t0,-1 is followed by the result-width mask for u8 and bool.
+-- The input includes the full register expression from the last store.
+from Prim.Native.Nat use bit_and, bit_xor, ℕ, ◌%◌, ◌-◌, ◌<◌
+from RattleEmbedded.Encoding use Encoded
+pub from RattleEmbedded.Invert use flipped, octet, wide
+from RattleEmbedded.Word use bit, modulus
+from native.Bits use bit_and-two-pow-sub-one, bit_not_of_lt, bit_xor-two-pow-sub-one
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, false, not, true
+from std.Path use refl, ◌≡◌
+
+abbrev pub invert : {n : ℕ} → Encoded n → Encoded (modulus - 1 - n)
+invert {n} a = record {
+  bits = bit_xor (a.bits % modulus) (modulus - 1) % modulus;
+  same = rw (a.same, bit_xor-two-pow-sub-one 32 n, bit_not_of_lt 32 n a.fits) (mod-eq_of_lt omega);
+  fits = omega;
+}
+
+pub low : (n : ℕ) → n < 256 → (modulus - 1 - n) % 256 ≡ 255 - n
+low n h = omega
+
+abbrev pub narrow : {n : ℕ} → Encoded n → n < 256 → Encoded (255 - n)
+narrow {n} a h = record {
+  bits = bit_and (invert a).bits 255 % modulus;
+  same =
+      rw ((invert a).same, bit_and-two-pow-sub-one 8 (modulus - 1 - n), low n h)
+        (mod-eq_of_lt omega);
+  fits = omega;
+}
+
+abbrev pub flag : (b : Bool) → Encoded (bit b) → Encoded (bit (not b))
+flag b a = record {
+  bits = bit_and (invert a).bits 1 % modulus;
+  same = rw (invert a).same (fix b);
+  fits = small b;
+}
+  where
+    small : (v : Bool) → bit (not v) < modulus
+    small true = omega
+    small false = omega
+
+    fix : (v : Bool) → bit_and (modulus - 1 - bit v) 1 % modulus ≡ bit (not v)
+    fix true = refl
+    fix false = refl

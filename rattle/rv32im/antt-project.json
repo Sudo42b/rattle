@@ -1,0 +1,21 @@
+{
+  "name": "RattleRV32",
+  "mounts": {
+    "RattleEmbedded": "../embedded",
+    "RattleReference": "../reference",
+    "Rattle.syntax.specs": "../reference/mounts/syntax",
+    "Rattle.base.specs": "../reference/mounts/base",
+    "Rattle.limits.specs": "../reference/mounts/limits",
+    "RattleDenotation": "../logic/semantics/denotation",
+    "RattleLanguage": "../logic/semantics/language",
+    "RattleMemory": "../logic/semantics/memory",
+    "RattleMachine": "../logic/semantics/machine",
+    "RattleMachineTests": "../logic/semantics/machine/tests",
+    "RattleTypeCheck": "../logic/guarantees/typecheck",
+    "RattleTrees": "../logic/semantics/trees",
+    "RattleIntegers": "../logic/semantics/integers",
+    "std": "../antt/lib",
+    "native": "../antt/lib/native"
+  },
+  "native-extensions": ["nat", "char", "string"]
+}

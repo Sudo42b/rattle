@@ -1,0 +1,91 @@
+-- Factor the RV32 machine run at the selected ALU instructions.
+from Prim.Native.Nat use ℕ, ◌<◌
+use RattleLanguage.Syntax as M
+from RattleLanguage.Value use Value, bool
+from RattleRV32.Block use Loaded, Steps, done, more, selected
+from RattleRV32.Machine use Initial, State, board, register, valid_sp
+from RattleRV32.Scalar use t0, t1
+from RattleRV32.Word use Valid, after, bit, bits, code, modulus, word
+pub from RattleEmbedded.Route board use
+    Covered, Cursor, Path, begin, boot, destination, extend, follow, forward, hop, move, reset, resume, walk
+pub from RattleEmbedded.Encoding use clean, normalize, wrap
+from native.List use length
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A checked walk through a selected block must end in the same state,
+-- even when it takes several instructions to implement the operation.
+mod _ (image : List ℕ) where
+  pub destination_state : {ws : List ℕ} {s t : State}
+      → Steps image s ws t
+      → (c d : Cursor) → c.state ≡ s
+      → walk image (length ws) c ≡ some d
+      → d.state ≡ t
+  destination_state done c d at_start eq =
+      ap (λ cursor. cursor.state) (sym (some-injective _ _ eq)) ∙ at_start
+  destination_state (more {t} {rest} _ step tail) c d at_start eq =
+      let next_walk = rw (at_start, step) at eq in
+      destination_state tail (move c t) d refl (passed (valid_sp t) _ next_walk)
+    where
+      passed : (b : Bool) (final : Option Cursor)
+          → elim b [ true ↦ final | false ↦ none ] ≡ some d
+          → final ≡ some d
+      passed true _ ok = ok
+      passed false _ bad = absurd (none-ne-some _ bad)
+
+mod _ {image : List ℕ} {i : Initial} (path : Path image i) where
+  abbrev pub block : (op : M.BinaryOp) (ws : List ℕ) (a b n : ℕ) (v : Value)
+      → code op ≡ some ws
+      → Loaded image path.cursor.state.pc ws
+      → register path.cursor.state t0 ≡ some a
+      → register path.cursor.state t1 ≡ some b
+      → a < modulus
+      → b < modulus
+      → bits v ≡ some n
+      → Valid op a b v
+      → walk image (length ws) path.cursor ≡ some (destination image (length ws) path.cursor)
+      → Path image i
+  block op ws a b n v made loaded left right ha hb repr ok walked =
+      let (m, found, steps) =
+        selected image ws path.cursor.state op a b v made loaded left right ha hb ok in
+      let next_cursor = destination image (length ws) path.cursor in
+      let state_ok : next_cursor.state ≡ after path.cursor.state ws n =
+        destination_state image steps path.cursor next_cursor refl walked
+        ∙ ap (after path.cursor.state ws) (some-injective _ _ (sym found ∙ repr)) in
+      record {
+        cursor = record next_cursor { state = after path.cursor.state ws n };
+        covered =
+            subst (λ s. Covered image i (record next_cursor { state = s })) state_ok
+              (forward path (length ws) walked).covered;
+      }
+
+  abbrev pub apply : (op : M.BinaryOp) (w a b n : ℕ)
+      → code op ≡ some [ w ]
+      → RattleRV32.Machine.fetch image path.cursor.state.pc ≡ some w
+      → register path.cursor.state t0 ≡ some a
+      → register path.cursor.state t1 ≡ some b
+      → a < modulus
+      → b < modulus
+      → n < modulus
+      → Valid op a b (word n)
+      → walk image 1 path.cursor ≡ some (destination image 1 path.cursor)
+      → Path image i
+  apply op w a b n made loaded left right ha hb hn ok =
+      block op [ w ] a b n (word n) made (loaded, tt) left right ha hb (ap some (mod-eq_of_lt hn))
+        ok
+
+  abbrev pub compare : (op : M.BinaryOp) (ws : List ℕ) (a b : ℕ) (test : Bool)
+      → code op ≡ some ws
+      → Loaded image path.cursor.state.pc ws
+      → register path.cursor.state t0 ≡ some a
+      → register path.cursor.state t1 ≡ some b
+      → a < modulus
+      → b < modulus
+      → Valid op a b (bool test)
+      → walk image (length ws) path.cursor ≡ some (destination image (length ws) path.cursor)
+      → Path image i
+  compare op ws a b test made loaded left right ha hb ok =
+      block op ws a b (bit test) (bool test) made loaded left right ha hb refl ok

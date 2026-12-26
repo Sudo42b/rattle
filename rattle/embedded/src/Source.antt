@@ -1,0 +1,55 @@
+-- Reuse Rattle's executable witness for the actual MIR machine. No foreign
+-- functions and one thread. Only a normal return with an empty
+-- trace counts; a fault, abort or exhausted bound never validates an image.
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Operations use Invocation, call
+from RattleDenotation.Platform use Event
+from RattleIntegers.Integer use pos
+use RattleLanguage.Syntax as M
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Value, int
+from RattleMachine.Machine use MayEnd, Outcome, aborted, faulted, returned
+from RattleMachineTests.Run use by_running, ending_from, first_memory
+from RattleMachineTests.Script use no_scripts
+from RattleEmbedded.Frontend use App
+from RattleEmbedded.Entry use Entry, byte_input, closed, word_input
+from RattleReference.Prelude use Outcome as Loaded, Result, accepted, invalid, pure, refused
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev arguments : Entry → ℕ → List Value
+arguments closed _ = []
+arguments byte_input n = [ int M.u8 (pos n) ]
+arguments word_input n = [ int M.u32 (pos n) ]
+
+abbrev pub invoke : App → ℕ → Invocation
+invoke app n =
+    call (record { id = app.entry; generic_args = [] }) (arguments app.signature n)
+      (scalar (M.int M.u8))
+
+abbrev pub result : ℕ → Outcome
+result n = returned (int M.u8 (pos n))
+
+abbrev pub run : App → ℕ → Option (Outcome × List Event)
+run app input =
+    let program = app.program in
+    let scripts = no_scripts program in
+    ending_from program scripts (invoke app input) [] (first_memory program scripts)
+
+abbrev pub status : Option (Outcome × List Event) → Result ℕ
+status (some (returned (int M.u8 (pos n)), [])) = pure n
+status (some (faulted, _)) = invalid "MIR fault (check arithmetic, casts and initialization)"
+status (some (aborted _, _)) = invalid "MIR aborted"
+status none = invalid "no MIR run within 100 iterations per loop and 2000 machine steps"
+status _ = invalid "expected a u8 return with no external events"
+
+pub possible : (app : App) (input n : ℕ)
+    → run app input ≡ some (result n, [])
+    → MayEnd app.program (invoke app input) (result n) []
+possible app input n =
+    by_running app.program (no_scripts app.program) (invoke app input) [] (result n, [])
+
+abbrev pub permitted : Loaded (App × Unit) → ℕ → ℕ → Type 0
+permitted (refused _) _ _ = ⊥
+permitted (accepted (app, _)) i n = MayEnd app.program (invoke app i) (result n) []

@@ -1,0 +1,83 @@
+-- Deliberately faulty firmware. Each prefix would reach the finisher if
+-- the machine ignored the condition under test.
+from RattleRV32.Encode use addi, lbu, lh, li, lw, sb, sh, sw
+from RattleRV32.Machine use Initial, run, unknown
+from RattleReference.Prelude use List, [], none, some, ℕ, ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+abbrev reset : List ℕ
+reset = li 2 0x80020000
+
+abbrev frame : List ℕ
+frame = reset ++ [ addi 2 2 4080 ]
+
+abbrev finish : List ℕ
+finish = li 6 0x100000 ++ [ sw 10 6 0 ]
+
+-- This bad program uses the previous stack contents as its exit command.
+-- A test with zeroed or pre-filled RAM alone would miss that dependency.
+abbrev leak : List ℕ
+leak = frame ++ [ lw 10 2 0, addi 2 2 16 ] ++ finish
+
+abbrev filled : ℕ → Initial
+filled n = record unknown { memory = λ _. some n }
+
+pub first : run (filled 0x5555) leak 6 ≡ some (0, 6, 16)
+first = refl
+
+pub second : run (filled 0x73333) leak 6 ≡ some (7, 6, 16)
+second = refl
+
+pub uninitialized : run unknown leak 6 ≡ none
+uninitialized = refl
+
+pub uninitialized_register : run unknown (reset ++ finish) 3 ≡ none
+uninitialized_register = refl
+
+abbrev pass : List ℕ
+pass = li 10 0x5555 ++ finish
+
+pub clean : (s : Initial) → run s (reset ++ pass) 5 ≡ some (0, 5, 0)
+clean _ = refl
+
+pub too_short : run unknown (reset ++ pass) 4 ≡ none
+too_short = refl
+
+pub unrestored : run unknown (frame ++ pass) 6 ≡ none
+unrestored = refl
+
+pub misaligned : run unknown (reset ++ [ addi 2 2 4092 ] ++ reset ++ pass) 7 ≡ none
+misaligned = refl
+
+pub overflow : run unknown (li 2 0x80010000 ++ [ addi 2 2 4080 ] ++ reset ++ pass) 7 ≡ none
+overflow = refl
+
+pub below_sp : run unknown (reset ++ [ sw 0 2 4092 ] ++ pass) 6 ≡ none
+below_sp = refl
+
+pub past_top : run unknown (reset ++ [ sw 0 2 0 ] ++ pass) 6 ≡ none
+past_top = refl
+
+pub illegal : run unknown (reset ++ [ 0 ] ++ pass) 6 ≡ none
+illegal = refl
+
+-- Partial stores define precisely their own bytes. A neighbouring byte or
+-- a whole word cannot be read until all requested bytes are initialized.
+pub partial_neighbour : run unknown
+    (frame ++ li 5 128 ++ [ sb 5 2 0, lbu 10 2 1, addi 2 2 16 ] ++ pass) 100 ≡ none
+partial_neighbour = refl
+
+pub partial_word : run unknown
+    (frame ++ li 5 128 ++ [ sb 5 2 0, lw 10 2 0, addi 2 2 16 ] ++ pass) 100 ≡ none
+partial_word = refl
+
+pub unaligned_halfword : run unknown
+    (frame ++ [ sw 0 2 0, lh 10 2 1, addi 2 2 16 ] ++ pass) 100 ≡ none
+unaligned_halfword = refl
+
+pub unaligned_store : run unknown
+    (frame ++ [ sh 0 2 1, addi 2 2 16 ] ++ pass) 100 ≡ none
+unaligned_store = refl
+
+pub partial_past_top : run unknown (reset ++ [ sb 0 2 0 ] ++ pass) 100 ≡ none
+partial_past_top = refl

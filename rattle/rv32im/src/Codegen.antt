@@ -1,0 +1,52 @@
+from RattleRV32.Assembler use
+    Build, assemble, emit, function_label, go, label, layout, lookup, mark, stack_top, words
+from RattleRV32.Encode use alu, imm, li, lw, over, sw
+from RattleRV32.Frontend use App
+from RattleRV32.Emitter use ops
+from RattleEmbedded.Codegen ops use functions
+from RattleRV32.Scalar use a0, sp, t0, t1
+from RattleRV32.Target use Entry, byte_input, closed, mailbox, word_input
+from RattleReference.Prelude use List, Result, String, done, expect, find, spells, ℕ, ◌>>=◌, ◌>>◌
+
+abbrev parameters : Entry → Build Unit
+parameters closed = done
+parameters word_input = words (li t0 mailbox) >> emit (lw a0 t0 0)
+parameters byte_input = do words (li t0 mailbox); emit (imm 0x03 4 a0 t0 0)  -- lbu a0, 0(t0)
+
+-- QEMU virt's test finisher: zero is PASS; otherwise the top halfword
+-- carries the status. A separate invalid instruction traps failed assertions.
+abbrev boot : App → Build Unit
+boot app = do
+  stop ← label
+  nonzero ← label
+  finish ← label
+  words (li sp stack_top)
+  parameters app.signature
+  go 1 (function_label app.entry)
+  emit (over 0 a0 0)
+  go 0 nonzero
+  words (li t0 0x5555)
+  go 0 finish
+  mark nonzero
+  emit (imm 0x13 1 a0 a0 16)
+  words (li t0 0x3333)
+  emit (alu 0 6 t0 t0 a0)
+  mark finish
+  words (li t1 0x100000)
+  emit (sw t0 t1 0)
+  -- The finisher requests asynchronous shutdown. Park until QEMU stops.
+  emit 0x6f
+  mark stop
+  emit 0
+  functions app stop
+
+abbrev pub generate : App → Result (List ℕ)
+generate app = assemble (boot app)
+
+-- Resolve a source function by its linked ID, using the same labels and
+-- lookup as a JAL. The freestanding front end accepts one flat module.
+abbrev pub address : String → App → Result ℕ
+address name app = do
+  f ← expect "unknown function" (find (λ it. spells name (app.name it.0)) app.code)
+  image ← layout (boot app)
+  lookup image (function_label f.0)

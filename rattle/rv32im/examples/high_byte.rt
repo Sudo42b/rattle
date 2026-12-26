@@ -1,0 +1,6 @@
+#[total]
+fn main(input: u32) -> u8
+    ensures { result ≡ input / 2 ^ 24 }
+{
+    (input >> 24) as u8
+}

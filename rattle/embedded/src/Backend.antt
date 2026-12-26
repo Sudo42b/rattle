@@ -1,0 +1,14 @@
+from Prim.Native.Nat use ℕ
+from RattleEmbedded.Frontend use App
+from RattleEmbedded.Platform use Board
+from RattleLanguage.Target use Target
+from RattleReference.Prelude use Result
+from std.List use List
+from std.Option use Option
+
+pub record Backend : Type 1 where
+  pub board : Board
+  pub target : Target
+  pub generate : App → Result (List ℕ)
+  pub payload : List ℕ → Option (List ℕ)
+  pub decode : List ℕ → Option (List ℕ)

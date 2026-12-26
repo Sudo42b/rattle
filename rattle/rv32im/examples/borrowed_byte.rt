@@ -1,0 +1,13 @@
+// Update a caller's word through a mutable reference, then return its byte.
+fn update(value: &mut u32) {
+    *value = (*value >> 24) ^ 90;
+}
+
+#[total]
+fn main(input: u32) -> u8
+    ensures { result ≡ bit_xor (input / 2 ^ 24) 90 }
+{
+    let mut value = input;
+    update(&mut value);
+    value as u8
+}

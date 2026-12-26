@@ -1,0 +1,41 @@
+-- A freestanding single-hart target for the reference front end.
+
+pub mod Target
+pub mod Frontend
+pub use RattleEmbedded.Contracts
+pub mod Encode
+pub mod Assembler
+pub mod Scalar
+pub mod Word
+pub mod Block
+pub mod Route
+pub mod Exit
+pub mod Codegen
+pub mod Emitter
+pub mod Machine
+pub use RattleEmbedded.Source
+pub use RattleEmbedded.Effects
+pub use RattleEmbedded.Straight
+pub use RattleEmbedded.Storage 4 as Storage
+pub use RattleEmbedded.Aggregates 4 as Aggregates
+pub use RattleEmbedded.Trace 4 as Trace
+pub use RattleEmbedded.Loop 4 as Loop
+pub use RattleEmbedded.Main 4 as Main
+pub use RattleEmbedded.Calls 4 as Calls
+pub use RattleEmbedded.AggregateCalls 4 as AggregateCalls
+pub use RattleEmbedded.Calc
+pub mod Byte
+pub mod Half
+pub mod Index
+pub mod Invert
+pub use RattleEmbedded.Plan
+pub mod Words
+pub mod Budget
+pub mod Verify
+pub mod Inputs
+pub use RattleEmbedded.Parsing
+pub mod Execution
+pub mod Refinement
+pub mod Firmware
+pub mod Loader
+pub mod Tests

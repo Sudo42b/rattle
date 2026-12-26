@@ -1,0 +1,308 @@
+-- A trace carries the statement it justifies and the exact locals and
+-- world before and after. Composition requires the states to match.
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from RattleDenotation.Context use Context, gives, has_type
+from RattleDenotation.Denotation use
+    Flow, after_block, and_then, exiting, normally, run_body, run_rvalue, run_statement, write
+from RattleDenotation.Expressions use Locals, begin_storage, end_storage, evaluate, update
+from RattleDenotation.Program use Program
+from RattleDenotation.Tables use late_method
+from RattleIntegers.Integer use pos
+from RattleLanguage.MemoryOp use free_stack
+from RattleLanguage.Operators use binary_mode, binary_value, unary_value
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.Bytes use Agree
+use RattleLanguage.Syntax as M
+from RattleLanguage.Value use Pointer, Value, bool, int, ptr, unit
+from RattleMachine.World use World
+from RattleEmbedded.Calc use is_bit
+from RattleEmbedded.Effects use Eval, bind, ready
+use RattleEmbedded.Straight as S
+from RattleEmbedded.Word use bit, word
+from RattleTrees.Tree use pure
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+mod Trace (alignment : ℕ) where
+from RattleEmbedded.Layout alignment use target
+use RattleEmbedded.Storage alignment as A
+from RattleEmbedded.Storage alignment use OK, after, context, place, read_at
+
+pub record Environment : Type 0 where
+  pub program : Program
+  pub base : Context
+  pub types : List M.Ty
+
+pub record Frame : Type 0 where
+  pub locals : Locals
+  pub world : World
+
+abbrev pub outcome : Option ℕ → Locals → Flow
+outcome none = normally
+outcome (some n) = exiting n
+
+abbrev pub pop : Option ℕ → Option ℕ
+pop (some (suc depth)) = some depth
+pop _ = none
+
+pub popped : (d : Option ℕ) (l : Locals) → outcome (pop d) l ≡ after_block (outcome d l)
+popped none _ = refl
+popped (some zero) _ = refl
+popped (some (suc _)) _ = refl
+
+mod _ (e : Environment) (s : Frame) where
+  pub record Action (d : Option ℕ) : Type 0 where
+    pub stmt : M.Statement
+    pub post : Frame
+    pub early : is_some (late_method stmt) ≡ false
+    pub proof :
+        Eval e.program target
+          (run_statement (context e.base) e.types stmt s.locals)
+          s.world
+          (outcome d post.locals)
+          post.world
+
+  abbrev pub Step : Type 0
+  Step = Action none
+
+  pub record Trace (d : Option ℕ) : Type 0 where
+    pub body : M.Body
+    pub end : Frame
+    pub proof :
+        S.Runs {p = e.program}
+          (context e.base)
+          e.types body s.locals s.world
+          (outcome d end.locals)
+          end.world
+
+  abbrev pub empty : Trace none
+  empty = record { body = M.skip; end = s; proof = ready }
+
+abbrev pub then_do : {e : Environment} {s : Frame} {d : Option ℕ} (first : Step e s)
+    → Trace e first.post d
+    → Trace e s d
+then_do {e} head tail = record {
+  body = M.seq head.stmt tail.body;
+  end = tail.end;
+  proof = S.sequence (context e.base) e.types head.stmt tail.body head.early head.proof tail.proof;
+}
+
+-- The skipped suffix is still part of the linked body. It cannot contribute
+-- any effects to this path, even if it contains unreachable statements.
+abbrev pub stop :
+    {e : Environment} {s : Frame} {n : ℕ} → Action e s (some n) → M.Body → Trace e s (some n)
+stop {e} head rest = record {
+  body = M.seq head.stmt rest;
+  end = head.post;
+  proof = rw head.early (bind (and_then (run_body (context e.base) e.types rest)) head.proof ready);
+}
+
+abbrev pub tail : M.Body → M.Body
+tail (M.seq _ rest) = rest
+tail _ = M.skip
+
+abbrev pub inside : M.Body → M.Body
+inside (M.seq (M.block body) _) = body
+inside (M.seq (M.loop body) _) = body
+inside (M.seq (M.with_storage _ _ body) _) = body
+inside _ = M.skip
+
+abbrev pub arm : Bool → M.Body → M.Body
+arm b (M.seq (M.cond _ on_true on_false) _) = cond b on_true on_false
+arm _ _ = M.skip
+
+mod _ (e : Environment) (s : Frame) where
+  abbrev pub leave : (n : ℕ) → Action e s (some n)
+  leave n = record { stmt = M.exit n; post = s; early = refl; proof = ready }
+
+  abbrev pub branch :
+      (i : ℕ) (test : Bool) {d : Option ℕ} (t : Trace e s d) (on_true on_false : M.Body)
+      → s.locals i ≡ some (bool test)
+      → cond test on_true on_false ≡ t.body
+      → Action e s d
+  branch i test {d} t on_true on_false found same = record {
+    stmt = M.cond (M.copy i) on_true on_false;
+    post = t.end;
+    early = refl;
+    proof = rw found (
+        bind
+          (λ b.
+            cond b (run_body (context e.base) e.types on_true s.locals)
+              (run_body (context e.base) e.types on_false s.locals))
+          ready (choose test same));
+  }
+    where
+      choose : (b : Bool)
+          → cond b on_true on_false ≡ t.body
+          → Eval e.program target
+              (cond b
+                (run_body (context e.base) e.types on_true s.locals)
+                (run_body (context e.base) e.types on_false s.locals))
+              s.world
+              (outcome d t.end.locals)
+              t.end.world
+      choose true h = rw h t.proof
+      choose false h = rw h t.proof
+
+  abbrev pub block : {d : Option ℕ} → Trace e s d → Action e s (pop d)
+  block {d} t = record {
+    stmt = M.block t.body;
+    post = t.end;
+    early = refl;
+    proof = rw (popped d t.end.locals) (bind (λ flow. pure (after_block flow)) t.proof ready);
+  }
+
+  abbrev pub opened : A.Kind → ℕ → Pointer → Frame
+  opened k i p = record {
+    locals = update s.locals i (ptr p);
+    world = after s.world (A.request k) p.address;
+  }
+
+  -- The temporary of type ! around an early return must have exactly the
+  -- same allocation and release as a zero-sized unit, even on an exit.
+  abbrev pub slot :
+      (k : A.Kind) (ty : M.Ty) (i : ℕ) (p : Pointer) {d : Option ℕ} (t : Trace e (opened k i p) d)
+      → begin_storage (context e.base) ty ≡ begin_storage (context e.base) (A.ty k)
+      → end_storage (context e.base) ty (ptr p) ≡ end_storage (context e.base) (A.ty k) (ptr p)
+      → OK s.world (A.request k) p.address p
+      → write (context e.base) e.types s.locals i (ptr p) ≡ some (opened k i p).locals
+      → OK t.end.world (free_stack p (A.size k)) tt tt
+      → Action e s d
+  slot k ty i p t begin end alloc wrote free = record {
+    stmt = M.with_storage i ty t.body;
+    post = record t.end { world = after t.end.world (free_stack p (A.size k)) tt };
+    early = refl;
+    proof =
+        S.storage (context e.base) e.types i ty t.body (ptr p)
+          (rw begin (A.alloc e.base s.world p k alloc)) wrote t.proof
+          (rw end (A.free e.base t.end.world p k free));
+  }
+
+  abbrev pub save : (i j : ℕ) (p : Pointer) (c : A.Cell)
+      → s.locals i ≡ some (ptr p)
+      → s.locals j ≡ some c.v
+      → OK s.world (A.put p c) tt tt
+      → Step e s
+  save i j p c address value ok = record {
+    stmt = M.store (place i c.kind) (M.copy j);
+    post = record s { world = after s.world (A.put p c) tt };
+    early = refl;
+    proof = A.save e.base s.locals s.world i p c address e.types j value ok;
+  }
+
+  abbrev pub assign : (i : ℕ) (r : M.Rvalue) (v : Value) (w : World) (ty : M.Ty)
+      → is_some (late_method (M.assign i r)) ≡ false
+      → get_elem? e.types i ≡ some ty
+      → has_type (context e.base) v ty ≡ true
+      → Eval e.program target
+          (run_rvalue target r (evaluate (context e.base) s.locals r))
+          s.world v w
+      → Step e s
+  assign i r v w ty early found typed rhs = record {
+    stmt = M.assign i r;
+    post = record { locals = update s.locals i v; world = w };
+    early = early;
+    proof = S.set (context e.base) e.types i r v rhs (rw (found, typed) refl);
+  }
+
+  abbrev pub fetch : (i j : ℕ) (p : Pointer) (c : A.Cell)
+      → get_elem? e.types i ≡ some (A.ty c.kind)
+      → s.locals j ≡ some (ptr p)
+      → OK s.world (A.get p c.kind) tt (read_at s.world p c.kind)
+      → Agree (A.size c.kind) (read_at s.world p c.kind) c.data_bytes
+      → Step e s
+  fetch i j p c found address ok same =
+      assign i (M.load (place j c.kind)) c.v (after s.world (A.get p c.kind) tt) (A.ty c.kind) refl
+        found (A.typed e.base c) (A.fetch e.base s.locals s.world j p c address ok same)
+
+  abbrev pub address : (i j : ℕ) (p : Pointer) (k : A.Kind)
+      → get_elem? e.types i ≡ some M.non_null
+      → s.locals j ≡ some (ptr p)
+      → has_type (context e.base) (ptr p) M.non_null ≡ true
+      → Step e s
+  address i j p k found source typed =
+      assign i (M.address_of (place j k)) (ptr p) s.world M.non_null refl found typed
+        (rw (A.pointed e.base s.locals j p k source) ready)
+
+  abbrev pub widen : (i j n : ℕ)
+      → n < 256
+      → get_elem? e.types i ≡ some (M.int M.u32)
+      → s.locals j ≡ some (A.byte n)
+      → Step e s
+  widen i j n h found source =
+      assign i (M.cast (M.int M.u8) (M.int M.u32) (M.copy j)) (word n) s.world (M.int M.u32) refl
+        found (A.typed_word e.base n omega)
+        (rw (source, A.typed_byte e.base n h, A.fits_word n omega) ready)
+
+  abbrev pub copy : (i j : ℕ) (v : Value) (ty : M.Ty)
+      → get_elem? e.types i ≡ some ty
+      → s.locals j ≡ some v
+      → has_type (context e.base) v ty ≡ true
+      → Step e s
+  copy i j v ty found source typed =
+      assign i (M.operand (M.copy j)) v s.world ty refl found typed (rw source ready)
+
+  abbrev pub narrow : (i j n : ℕ)
+      → n < 256
+      → get_elem? e.types i ≡ some (M.int M.u8)
+      → s.locals j ≡ some (word n)
+      → Step e s
+  narrow i j n h found source =
+      assign i (M.cast (M.int M.u32) (M.int M.u8) (M.copy j)) (A.byte n) s.world (M.int M.u8) refl
+        found (A.typed_byte e.base n h)
+        (rw (source, A.typed_word e.base n omega, A.fits_byte n h) ready)
+
+  abbrev pub literal : (i n : ℕ) (ty : M.IntTy)
+      → get_elem? e.types i ≡ some (M.int ty)
+      → has_type (context e.base) (int ty (pos n)) (M.int ty) ≡ true
+      → evaluate (context e.base) s.locals (M.operand (M.constant (M.int ty) n))
+        ≡ gives (int ty (pos n))
+      → Step e s
+  literal i n ty found typed value =
+      assign i (M.operand (M.constant (M.int ty) n)) (int ty (pos n)) s.world (M.int ty) refl found
+        typed (rw value ready)
+
+  abbrev pub boolean : (i n : ℕ) (b : Bool)
+      → get_elem? e.types i ≡ some M.bool
+      → evaluate (context e.base) s.locals (M.operand (M.constant M.bool n)) ≡ gives (bool b)
+      → Step e s
+  boolean i n b found value =
+      assign i (M.operand (M.constant M.bool n)) (bool b) s.world M.bool refl found refl
+        (rw value ready)
+
+  abbrev pub invert : (i j : ℕ) (input result : A.Cell)
+      → get_elem? e.types i ≡ some (A.ty result.kind)
+      → s.locals j ≡ some input.v
+      → unary_value M.not input.v ≡ some result.v
+      → Step e s
+  invert i j input result found source ok =
+      assign i (M.unary M.not (A.ty input.kind) (M.copy j)) result.v s.world (A.ty result.kind) refl
+        found (A.typed e.base result) (rw (source, A.typed e.base input, ok) ready)
+
+  abbrev pub operation :
+      (i j k : ℕ) (op : M.BinaryOp) (left : A.Cell) (right : M.IntTy) (b : ℕ) (result : A.Cell)
+      → get_elem? e.types i ≡ some (A.ty result.kind)
+      → s.locals j ≡ some left.v
+      → s.locals k ≡ some (int right (pos b))
+      → binary_mode op ≡ M.strict
+      → binary_value op left.v (int right (pos b)) ≡ some result.v
+      → Step e s
+  operation i j k op left right b result found first second mode ok =
+      assign i (M.binary op (A.ty left.kind) (M.copy j) (M.copy k)) result.v s.world
+        (A.ty result.kind) refl found (A.typed e.base result)
+        (rw (first, A.typed e.base left, second, ok, mode) ready)
+
+  abbrev pub predicate : (i j : ℕ) (test : Bool)
+      → get_elem? e.types i ≡ some (M.int M.u8)
+      → s.locals j ≡ some (bool test)
+      → Step e s
+  predicate i j test found source =
+      assign i (M.cast M.bool (M.int M.u8) (M.copy j)) (A.byte (bit test)) s.world (M.int M.u8) refl
+        found (A.typed_byte e.base (bit test) (omega (is_bit test))) (rw source ready)
+
+  abbrev pub unit_literal : (i : ℕ) → get_elem? e.types i ≡ some M.unit → Step e s
+  unit_literal i found =
+      assign i (M.operand (M.constant M.unit 0)) unit s.world M.unit refl found refl ready

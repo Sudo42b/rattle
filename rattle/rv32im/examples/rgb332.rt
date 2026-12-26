@@ -1,0 +1,7 @@
+// Pack 0xXXRRGGBB into RRRGGGBB for an 8-bit display.
+fn main(rgb: u32) -> u8 {
+    let red = (rgb >> 16) & 0xe0;
+    let green = (rgb >> 11) & 0x1c;
+    let blue = (rgb >> 6) & 0x03;
+    (red | green | blue) as u8
+}

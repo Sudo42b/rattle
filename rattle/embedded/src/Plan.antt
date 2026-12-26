@@ -1,0 +1,224 @@
+-- Untrusted suggestions for the driver. The proof checks the reconstructed
+-- body against the linked function, independently of this traversal.
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Denotation use context_of
+from RattleLanguage.Layout use layout_of, shape_of
+from RattleLanguage.Layout.Shapes use Field
+use RattleLanguage.Syntax as M
+from RattleLanguage.Types use Concrete, array_of, scalar, variants_of
+from RattleEmbedded.Frontend use App
+from RattleReference.Prelude use Outcome, accepted
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+
+pub data Hint : Type 0 where
+  unsupported begin_block close repeat_loop addressable variant_shape case_arm fallback : Hint
+  entry routine argument storage byte_storage bool_storage unit_storage unit_literal finish guard
+        pointer_storage leave :
+      ℕ → Hint
+  scalar_shape array_shape field_shape at item writing reading pointing region reading_tag
+      tag_none untagged choosing key_hint : ℕ → Hint
+  known direct never_storage save fetch boolean invert widen literal octet halfword signed copy narrow predicate
+      to_half from_half :
+      ℕ → ℕ → Hint
+  mask combine toggle plus minus times divide remainder shl shr eq ne lt gt le ge address : ℕ → ℕ → ℕ → Hint
+  composite_shape member constructing repeated tagging tag_shape tag_case size_literal size_narrow size_widen : ℕ → ℕ → Hint
+  extracting : ℕ → ℕ → ℕ → ℕ → Hint
+
+abbrev plain_type : M.Ty → Bool
+plain_type (M.int M.u32) = true
+plain_type (M.int M.u8) = true
+plain_type M.bool = true
+plain_type M.unit = true
+plain_type M.non_null = true
+plain_type _ = false
+
+abbrev scalar_code : M.Ty → Hint
+scalar_code (M.int M.u32) = scalar_shape 0
+scalar_code (M.int M.u8) = scalar_shape 1
+scalar_code M.bool = scalar_shape 2
+scalar_code M.unit = scalar_shape 3
+scalar_code M.non_null = scalar_shape 4
+scalar_code M.raw_pointer = scalar_shape 5
+scalar_code (M.int M.u16) = scalar_shape 6
+scalar_code _ = unsupported
+
+abbrev tags : ℕ → List (std.Option.Option ℕ) → List Hint
+tags _ [] = []
+tags i (some n ∷ rest) = tag_case i n ∷ tags (suc i) rest
+tags i (none ∷ rest) = tag_none i ∷ tags (suc i) rest
+
+abbrev mutual
+  shape : ℕ → Context → Concrete → List Hint
+  shape zero _ _ = [ unsupported ]
+  shape (suc _) _ (scalar ty) = [ scalar_code ty ]
+  shape (suc depth) ctx (array_of element count) =
+      array_shape count ∷ (shape depth ctx element ++ [ close ])
+  shape (suc depth) ctx ty = elim (layout_of ctx.declarations ty) [
+    | some layout ↦ elim (shape_of ctx.declarations ty) [
+      | some own ↦ elim (variants_of ctx.declarations ty) [
+        | some variants ↦ composite_shape layout.size layout.align ∷
+            (tag_shape own.tag.start own.tag.size ∷
+              (tags 0 own.tags ++
+                (elim own.untagged [ some i ↦ [ untagged i ] | none ↦ [] ]) ++
+                variant_shapes depth ctx own.variants variants ++ [ close ]))
+        | none ↦ [ unsupported ]
+      ]
+      | none ↦ [ unsupported ]
+    ]
+    | none ↦ [ unsupported ]
+  ]
+
+  field_shapes : ℕ → Context → List Field → List Concrete → List Hint
+  field_shapes zero _ _ _ = [ unsupported ]
+  field_shapes (suc depth) ctx (field ∷ fields) (ty ∷ types) =
+      field_shape field.offset ∷ (shape depth ctx ty ++ [ close ] ++ field_shapes (suc depth) ctx fields types)
+  field_shapes _ _ [] [] = []
+  field_shapes _ _ _ _ = [ unsupported ]
+
+  variant_shapes : ℕ → Context → List (List Field) → List (List Concrete) → List Hint
+  variant_shapes zero _ _ _ = [ unsupported ]
+  variant_shapes (suc depth) ctx (fields ∷ rest) (types ∷ more) =
+      variant_shape ∷ (field_shapes depth ctx fields types ++ [ close ] ++
+        variant_shapes (suc depth) ctx rest more)
+  variant_shapes _ _ [] [] = []
+  variant_shapes _ _ _ _ = [ unsupported ]
+
+abbrev type_shape : Context → M.Ty → List Hint
+type_shape ctx ty = elim (concrete ctx ty) [
+  | some own ↦ shape 128 ctx own
+  | none ↦ [ unsupported ]
+]
+
+abbrev places : Context → M.Place → List Hint
+places ctx (M.deref (M.copy i) ty) = at i ∷ (type_shape ctx ty ++ [ close ])
+places ctx (M.field_of base variant index) = member variant index ∷ (places ctx base ++ [ close ])
+places ctx (M.element_of base (M.copy i)) = item i ∷ (places ctx base ++ [ close ])
+places _ _ = [ unsupported ]
+
+abbrev operation : M.BinaryOp → ℕ → ℕ → ℕ → Hint
+operation M.bit_and = mask
+operation M.bit_or = combine
+operation M.bit_xor = toggle
+operation (M.add M.strict) = plus
+operation (M.sub M.strict) = minus
+operation (M.mul M.strict) = times
+operation (M.div M.strict) = divide
+operation (M.rem M.strict) = remainder
+operation (M.shl M.strict) = shl
+operation (M.shr M.strict) = shr
+operation M.eq = eq
+operation M.ne = ne
+operation M.lt = lt
+operation M.gt = gt
+operation M.le = le
+operation M.ge = ge
+operation _ = λ _ _ _. unsupported
+
+abbrev value : ℕ → M.Rvalue → Hint
+value i (M.operand (M.constant M.unit zero)) = unit_literal i
+value i (M.operand (M.constant M.bool n)) = boolean i n
+value i (M.unary M.not _ (M.copy j)) = invert i j
+value i (M.operand (M.copy j)) = copy i j
+value i (M.operand (M.constant (M.int M.u32) n)) = literal i n
+value i (M.operand (M.constant (M.int M.u8) n)) = octet i n
+value i (M.operand (M.constant (M.int M.u16) n)) = halfword i n
+value i (M.operand (M.constant (M.int M.i32) n)) = signed i n
+value i (M.load (M.deref (M.copy j) _)) = fetch i j
+value i (M.address_of (M.deref (M.copy j) (M.int M.u32))) = address i j 0
+value i (M.address_of (M.deref (M.copy j) (M.int M.u8))) = address i j 1
+value i (M.address_of (M.deref (M.copy j) M.bool)) = address i j 2
+value i (M.address_of (M.deref (M.copy j) M.unit)) = address i j 3
+value i (M.address_of (M.deref (M.copy j) M.non_null)) = address i j 4
+value i (M.cast (M.int M.u8) (M.int M.u32) (M.copy j)) = widen i j
+value i (M.cast (M.int M.u32) (M.int M.u8) (M.copy j)) = narrow i j
+value i (M.cast (M.int M.u16) (M.int M.u8) (M.copy j)) = narrow i j
+value i (M.cast _ (M.int M.u16) (M.copy j)) = to_half i j
+value i (M.cast (M.int M.u16) (M.int M.u32) (M.copy j)) = from_half i j
+value i (M.cast (M.int M.u16) M.usize (M.copy j)) = from_half i j
+value i (M.cast M.bool (M.int M.u8) (M.copy j)) = predicate i j
+value i (M.cast M.bool (M.int M.u32) (M.copy j)) = widen i j
+value i (M.cast M.bool M.usize (M.copy j)) = size_widen i j
+value i (M.binary op (M.int M.u8) (M.copy j) (M.copy k)) = operation op i j k
+value i (M.binary op (M.int M.u32) (M.copy j) (M.copy k)) = operation op i j k
+value i (M.binary op (M.int M.u16) (M.copy j) (M.copy k)) = operation op i j k
+value i (M.binary op M.usize (M.copy j) (M.copy k)) = operation op i j k
+value i (M.cast M.usize (M.int M.u8) (M.copy j)) = size_narrow i j
+value i (M.cast M.usize (M.int M.u32) (M.copy j)) = size_widen i j
+value i (M.cast (M.int M.u32) M.usize (M.copy j)) = size_widen i j
+value i (M.cast (M.int M.u8) M.usize (M.copy j)) = size_widen i j
+value _ _ = unsupported
+
+abbrev arguments : List M.Operand → List Hint
+arguments [] = []
+arguments (M.copy i ∷ rest) = argument i ∷ arguments rest
+arguments _ = [ unsupported ]
+
+abbrev values : Context → ℕ → M.Rvalue → List Hint
+values ctx i (M.load (M.deref (M.copy j) ty)) =
+    cond (plain_type ty) [ fetch i j ] (reading i ∷ (places ctx (M.deref (M.copy j) ty) ++ [ close ]))
+values ctx i (M.load place) = reading i ∷ (places ctx place ++ [ close ])
+values ctx i (M.address_of place) = pointing i ∷ (places ctx place ++ [ close ])
+values ctx i (M.variant_at place) = reading_tag i ∷ (places ctx place ++ [ close ])
+values ctx i (M.construct _ variant sources) = constructing i variant ∷ (arguments sources ++ [ close ])
+values ctx i (M.extract (M.copy j) variant index) = [ extracting i j variant index ]
+values ctx i (M.intrinsic (M.repeat _) [ M.copy j ]) = [ repeated i j ]
+values ctx i (M.variant_of (M.copy j)) = [ tagging i j ]
+values _ i (M.operand (M.constant M.usize n)) = [ size_literal i n ]
+values _ i rhs = [ value i rhs ]
+
+abbrev keys : List ℕ → List Hint
+keys [] = []
+keys (key ∷ rest) = key_hint key ∷ keys rest
+
+abbrev mutual
+  body : Context → M.Body → List Hint
+  body _ M.skip = []
+  body ctx (M.seq stmt rest) = statement ctx stmt ++ body ctx rest
+
+  statement : Context → M.Statement → List Hint
+  statement _ (M.call dst (M.function id []) args) = direct dst id ∷ (arguments args ++ [ close ])
+  statement ctx (M.assign i r) = values ctx i r
+  statement ctx (M.store (M.deref (M.copy i) ty) (M.copy j)) =
+      cond (plain_type ty) [ save i j ] (writing j ∷ (places ctx (M.deref (M.copy i) ty) ++ [ close ]))
+  statement ctx (M.store place (M.copy j)) = writing j ∷ (places ctx place ++ [ close ])
+  statement ctx (M.with_storage i (M.int M.u8) inner) = byte_storage i ∷ (body ctx inner ++ [ close ])
+  statement ctx (M.with_storage i M.bool inner) = bool_storage i ∷ (body ctx inner ++ [ close ])
+  statement ctx (M.with_storage i M.non_null inner) = pointer_storage i ∷ (body ctx inner ++ [ close ])
+  statement ctx (M.with_storage i M.unit inner) = unit_storage i ∷ (body ctx inner ++ [ close ])
+  statement ctx (M.with_storage i (M.int M.u32) inner) = storage i ∷ (body ctx inner ++ [ close ])
+  statement ctx (M.with_storage i ty inner) =
+      region i ∷ (type_shape ctx ty ++ [ close ] ++ body ctx inner ++ [ close ])
+  statement ctx (M.cond (M.copy i) on_true on_false) =
+      guard i ∷ (body ctx on_true ++ [ close ] ++ body ctx on_false ++ [ close ])
+  statement ctx (M.switch (M.copy i) cases) = choosing i ∷ (arms ctx cases ++ [ close ])
+  statement _ (M.exit n) = [ leave n ]
+  statement ctx (M.loop inner) = repeat_loop ∷ (body ctx inner ++ [ close ])
+  statement ctx (M.block inner) = begin_block ∷ (body ctx inner ++ [ close ])
+  statement _ (M.return (M.copy i)) = [ finish i ]
+  statement _ _ = [ unsupported ]
+
+  arms : Context → M.Arms → List Hint
+  arms ctx (M.otherwise inner) = fallback ∷ (body ctx inner ++ [ close ])
+  arms ctx (M.arm own inner rest) =
+      case_arm ∷ (keys own ++ [ close ] ++ body ctx inner ++ [ close ] ++ arms ctx rest)
+
+abbrev known_types : Context → ℕ → List M.Ty → List Hint
+known_types _ _ [] = []
+known_types ctx i (ty ∷ rest) =
+    known i (cond (plain_type ty) 1 0) ∷ (type_shape ctx ty ++ [ close ] ++ known_types ctx (suc i) rest)
+
+abbrev code : App → List (ℕ × M.Function) → List Hint
+code _ [] = []
+code app ((id, f) ∷ rest) = elim (context_of app.program.declarations f []) [
+  | some ctx ↦ routine id ∷
+      (known_types ctx 0 (M.local_types f) ++ body ctx f.body ++ [ close ] ++ code app rest)
+  | none ↦ [ unsupported ]
+]
+
+abbrev pub plan : Outcome (App × Unit) → List Hint
+plan (accepted (app, _)) =
+    cond app.addressed [ addressable ] [] ++ entry app.entry ∷ code app app.code
+plan _ = [ unsupported ]

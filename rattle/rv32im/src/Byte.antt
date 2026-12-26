@@ -1,0 +1,24 @@
+-- ANDI normalizes the full register result to an octet.
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌<◌
+pub from RattleEmbedded.Byte use Valid, combine, divide, low, mask, minus, plus, remainder, shl, shr, times, toggle
+from RattleEmbedded.Encoding use Encoded
+from RattleEmbedded.Word use modulus
+from native.Bits use bit_and-two-pow-sub-one
+from native.Nat use dvd-mul_right, mod-eq_of_lt, mod-mod_of_dvd
+
+abbrev pub extend : (n : ℕ) → n < 256 → Encoded n
+extend n h = record {
+  bits = bit_and n 255 % modulus;
+  same = rw (bit_and-two-pow-sub-one 8 n, mod-eq_of_lt h) (mod-eq_of_lt omega);
+  fits = omega;
+}
+
+abbrev pub truncate : (n : ℕ) → Encoded (n % 256)
+truncate n = record {
+  bits = bit_and (n % modulus) 255 % modulus;
+  same =
+      rw
+        (bit_and-two-pow-sub-one 8 (n % modulus), mod-mod_of_dvd 256 n (dvd-mul_right 256 16777216))
+        (mod-eq_of_lt (omega (low n).below));
+  fits = omega (low n).below;
+}

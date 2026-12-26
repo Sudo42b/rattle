@@ -1,0 +1,193 @@
+-- Consequences for every execution, including prefixes and infinite runs.
+-- These are general theorems of the independent decoder; an admitted image
+-- supplies one successful checked run, and determinism excludes every
+-- competing trap, divergent run or different result.
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from RattleEmbedded.Platform use Board, Initial, Report, Step, halt, next, unknown
+mod Refinement (board : Board) where
+from RattleEmbedded.Runner board use execute, resume, run
+from RattleEmbedded.Execution board use Halts, finishes, takes_step, unique
+from native.Bool use eqb-eq-true_iff
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from std.Logic use ◌≢◌
+
+abbrev tag : Step board.State → Option ℕ
+tag (halt n) = some n
+tag (next _) = none
+
+abbrev target : Step board.State → board.State
+target (next s) = s
+target (halt _) = board.start unknown
+
+same : {it : Option (Step board.State)} {a b : Step board.State} → it ≡ some a → it ≡ some b → a ≡ b
+same a b = some-injective _ _ (sym a ∙ b)
+
+pub data Prefix (image : List ℕ) : board.State → board.State → ℕ → Type 0 where
+  here : {s : board.State} → Prefix image s s 0
+  step : {s t u : board.State} {n : ℕ}
+      → board.advance image s ≡ some (next t)
+      → Prefix image t u n
+      → Prefix image s u (suc n)
+
+abbrev pub remaining : {image : List ℕ} {s : board.State} {n : ℕ} → Halts image s n → ℕ
+remaining (finishes _) = 1
+remaining (takes_step _ rest) = suc (remaining rest)
+
+positive : {image : List ℕ} {s : board.State} {n : ℕ} (h : Halts image s n) → 0 < remaining h
+positive (finishes _) = omega
+positive (takes_step _ _) = omega
+
+next_run : {image : List ℕ} {s t : board.State} {n : ℕ}
+    → Halts image s n
+    → board.advance image s ≡ some (next t)
+    → Halts image t n
+next_run (finishes stopped) moved = absurd (none-ne-some _ (ap tag (same moved stopped)))
+next_run {image} {t} {n} (takes_step moved rest) other =
+    subst (λ s. Halts image s n) (ap target (same moved other)) rest
+
+pub suffix : {image : List ℕ} {s t : board.State} {n k : ℕ}
+    → Halts image s n
+    → Prefix image s t k
+    → Halts image t n
+suffix h here = h
+suffix h (step moved rest) = suffix (next_run h moved) rest
+
+pub no_fault : {image : List ℕ} {s t : board.State} {n k : ℕ}
+    → Halts image s n
+    → Prefix image s t k
+    → board.advance image t ≢ none
+no_fault h path = go (suffix h path)
+  where
+    go : {image : List ℕ} {s : board.State} {n : ℕ} → Halts image s n → board.advance image s ≢ none
+    go (finishes stopped) fault = none-ne-some _ (sym fault ∙ stopped)
+    go (takes_step moved _) fault = none-ne-some _ (sym fault ∙ moved)
+
+pub prefix_bound : {image : List ℕ} {s t : board.State} {n k : ℕ}
+    → (h : Halts image s n)
+    → Prefix image s t k
+    → k < remaining h
+prefix_bound h here = positive h
+prefix_bound (finishes stopped) (step moved _) = absurd (none-ne-some _ (ap tag (same moved stopped)))
+prefix_bound {image} {s} {t} {n} {k = suc k} (takes_step moved rest) (step {t = other} took path) =
+    omega (prefix_bound rest
+      (subst (λ first. Prefix image first t k) (ap target (same took moved)) path))
+
+abbrev Continues : List ℕ → board.State → ℕ → Type 0
+Continues _ _ zero = Unit
+Continues image s (suc fuel) =
+    (t : board.State) × (board.advance image s ≡ some (next t)) × Continues image t fuel
+
+cannot_continue : {image : List ℕ} {s : board.State} {n : ℕ} (h : Halts image s n)
+    → Continues image s (remaining h) → ⊥
+cannot_continue (finishes stopped) (_, moved, _) = none-ne-some _ (ap tag (same moved stopped))
+cannot_continue {image} {n} (takes_step moved rest) (t, took, more) =
+    cannot_continue rest
+      (subst (λ s. Continues image s (remaining rest)) (ap target (same took moved)) more)
+
+sequence : (image : List ℕ) (states : ℕ → board.State)
+    → ((i : ℕ) → board.advance image (states i) ≡ some (next (states (suc i))))
+    → (fuel i : ℕ) → Continues image (states i) fuel
+sequence _ _ _ zero _ = tt
+sequence image states advances (suc fuel) i =
+    (states (suc i), advances i, sequence image states advances fuel (suc i))
+
+pub no_infinite : {image : List ℕ} {s : board.State} {n : ℕ}
+    → Halts image s n
+    → (states : ℕ → board.State) → states 0 ≡ s
+    → ((i : ℕ) → board.advance image (states i) ≡ some (next (states (suc i))))
+    → ⊥
+no_infinite {image} h states begins advances =
+    cannot_continue h
+      (subst (λ s. Continues image s (remaining h)) begins
+        (sequence image states advances (remaining h) 0))
+
+-- Keep the guard that the resource-checking runner enforces at each step.
+pub data Checked (image : List ℕ) : board.State → ℕ → Type 0 where
+  ends : {s : board.State} {n : ℕ}
+      → board.advance image s ≡ some (halt n)
+      → board.sp_of s ≡ board.stack_top
+      → Checked image s n
+  moves : {s t : board.State} {n : ℕ}
+      → board.advance image s ≡ some (next t)
+      → board.valid_sp t ≡ true
+      → Checked image t n
+      → Checked image s n
+
+abbrev pub halting : {image : List ℕ} {s : board.State} {n : ℕ} → Checked image s n → Halts image s n
+halting (ends stopped _) = finishes stopped
+halting (moves took _ rest) = takes_step took (halting rest)
+
+pub aligned : {image : List ℕ} {s t : board.State} {n : ℕ}
+    → Checked image s n
+    → board.advance image s ≡ some (next t)
+    → board.valid_sp t ≡ true
+aligned (ends stopped _) took = absurd (none-ne-some _ (ap tag (same took stopped)))
+aligned (moves moved good _) took = rw (← ap target (same moved took)) good
+
+next_checked : {image : List ℕ} {s t : board.State} {n : ℕ}
+    → Checked image s n
+    → board.advance image s ≡ some (next t)
+    → Checked image t n
+next_checked (ends stopped _) moved = absurd (none-ne-some _ (ap tag (same moved stopped)))
+next_checked {image} {t} {n} (moves moved _ rest) other =
+    subst (λ s. Checked image s n) (ap target (same moved other)) rest
+
+pub after_prefix : {image : List ℕ} {s t : board.State} {n k : ℕ}
+    → Checked image s n
+    → Prefix image s t k
+    → Checked image t n
+after_prefix h here = h
+after_prefix h (step moved rest) = after_prefix (next_checked h moved) rest
+
+pub restored : {image : List ℕ} {s : board.State} {n m : ℕ}
+    → Checked image s n
+    → board.advance image s ≡ some (halt m)
+    → board.sp_of s ≡ board.stack_top
+restored (ends _ good) _ = good
+restored (moves moved _ _) stopped = absurd (none-ne-some _ (ap tag (same moved stopped)))
+
+passed : (b : Bool) (it : Option Report) (r : Report)
+    → cond b it none ≡ some r
+    → (b ≡ true) × (it ≡ some r)
+passed true _ _ p = (refl, p)
+passed false _ r p = absurd (none-ne-some r p)
+
+mod _ (image : List ℕ) (r : Report) where
+  abbrev Sound : (ℕ → ℕ → board.State → Option Report) → ℕ → Type 0
+  Sound more fuel = (count peak : ℕ) (s : board.State)
+      → more count peak s ≡ some r
+      → (h : Checked image s r.0) × (remaining (halting h) ≤ fuel)
+
+  one : (more : ℕ → ℕ → board.State → Option Report) (fuel : ℕ)
+      → Sound more fuel
+      → (count peak : ℕ) (s : board.State) (it : Option (Step board.State)) → board.advance image s ≡ it
+      → resume more count peak s it ≡ some r
+      → (h : Checked image s r.0) × (remaining (halting h) ≤ suc fuel)
+  one _ _ _ _ _ _ none _ p = absurd (none-ne-some r p)
+  one more fuel recurse count peak s (some (next t)) took p =
+      let (good, completed) = passed (board.valid_sp t) _ r p in
+      let (rest, bounded) = recurse _ _ t completed in
+      (moves took good rest, omega bounded)
+  one _ fuel _ count peak s (some (halt n)) stopped p =
+      let (restored, completed) = passed _ _ r p in
+      let equal = ap (λ (result : Report). result.0) (some-injective _ _ completed) in
+      subst (λ status. (h : Checked image s status) × (remaining (halting h) ≤ suc fuel)) equal
+        (ends stopped ((eqb-eq-true_iff _ _).0 restored), omega)
+
+  pub sound : (fuel : ℕ) → Sound (execute image fuel) fuel
+  sound zero _ _ _ p = absurd (none-ne-some r p)
+  sound (suc fuel) count peak s p =
+      one (execute image fuel) fuel (sound fuel) count peak s (board.advance image s) refl p
+
+pub checked_run : (initial : Initial) (image : List ℕ) (r : Report)
+    → run initial image r.1 ≡ some r
+    → (h : Checked image (board.start initial) r.0) × (remaining (halting h) ≤ r.1)
+checked_run initial image r = sound image r r.1 0 0 (board.start initial)
+
+pub preserves : {image : List ℕ} {s : board.State} {n : ℕ} {P : ℕ → Type 0}
+    → Halts image s n → P n
+    → (m : ℕ) → Halts image s m → P m
+preserves {P} h claim m other = subst P (unique h other) claim

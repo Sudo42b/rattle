@@ -1,0 +1,18 @@
+-- RV32IM, little-endian ILP32. No supervisor, MMU, threads or interrupts.
+from Prim.Native.Nat use ℕ
+pub from RattleEmbedded.Entry use Entry, byte_input, closed, word_input
+from RattleLanguage.Target use Target
+use RattleEmbedded.Layout as Layout
+from native.Bool use eqb
+from std.Bool use cond
+
+-- The bytes at this address come from the board, never from the ELF.
+abbrev pub mailbox : ℕ
+mailbox = 0x80020000
+
+abbrev pub rv32im : Target
+rv32im = Layout.target 4
+
+-- The finisher has distinct success and failure paths.
+abbrev pub cost : ℕ → ℕ
+cost n = cond (eqb n 0) 6 8

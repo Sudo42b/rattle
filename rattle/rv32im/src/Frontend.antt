@@ -1,0 +1,10 @@
+pub from RattleEmbedded.Frontend use App
+use RattleEmbedded.Frontend as Shared
+from RattleRV32.Target use Entry, closed, rv32im
+from RattleReference.Prelude use Result, Text
+
+abbrev pub lower_for : Entry → Text → Result App
+lower_for = Shared.lower_for rv32im
+
+abbrev pub lower : Text → Result App
+lower = lower_for closed

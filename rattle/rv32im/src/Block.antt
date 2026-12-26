@@ -1,0 +1,85 @@
+-- Move a straight-line proof into a loaded image. Fetches are checked at
+-- consecutive PCs, including the bounds and alignment of each instruction.
+from Prim.Native.Nat use ℕ, ◌<◌
+use RattleLanguage.Syntax as M
+from RattleLanguage.Value use Value
+from RattleRV32.Execution use Halts, takes_step
+from RattleRV32.Machine use State, Step, advance, fetch, halt, next, register, step
+from RattleRV32.Scalar use t0, t1
+from RattleRV32.Word use Valid, after, bits, code, correct, execute, inc, modulus
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use refl, subst, sym, ◌≡◌
+
+abbrev pub Loaded : List ℕ → ℕ → List ℕ → Type 0
+Loaded _ _ [] = Unit
+Loaded image pc (w ∷ rest) = (fetch image pc ≡ some w) × Loaded image (inc pc) rest
+
+pub data Steps (image : List ℕ) : State → List ℕ → State → Type 0 where
+  done : {s : State} → Steps image s [] s
+  more : {s t u : State} {w : ℕ} {rest : List ℕ}
+      → fetch image s.pc ≡ some w
+      → advance image s ≡ some (next t)
+      → Steps image t rest u
+      → Steps image s (w ∷ rest) u
+
+pub finish : {image words : List ℕ} {s t : State} {n : ℕ}
+    → Steps image s words t
+    → Halts image t n
+    → Halts image s n
+finish done tail = tail
+finish (more _ moved rest) tail = takes_step moved (finish rest tail)
+
+pub join : {image xs ys : List ℕ} {s t u : State}
+    → Steps image s xs t
+    → Steps image t ys u
+    → Steps image s (xs ++ ys) u
+join done right = right
+join (more at_pc moved rest) right = more at_pc moved (join rest right)
+
+passed : (test : Bool) (it : Option State) (t : State)
+    → cond test it none ≡ some t
+    → (test ≡ true) × (it ≡ some t)
+passed true _ _ ok = (refl, ok)
+passed false _ _ ok = absurd (none-ne-some _ ok)
+
+pub execute_loaded : (image words : List ℕ) (s u : State)
+    → Loaded image s.pc words
+    → execute s words ≡ some u
+    → Steps image s words u
+execute_loaded image [] s u _ eq = subst (Steps image s []) (some-injective s u eq) done
+execute_loaded image (w ∷ rest) s u (loaded, more_words) eq =
+    move (execute_loaded image rest) (step s w) refl eq
+  where
+    move :
+        ((t z : State) → Loaded image t.pc rest → execute t rest ≡ some z → Steps image t rest z)
+        → (result : Option Step) → step s w ≡ result
+        → elim result [
+          | some (next t) ↦ cond (eqb t.pc (inc s.pc)) (execute t rest) none
+          | _ ↦ none
+        ]
+          ≡ some u
+        → Steps image s (w ∷ rest) u
+    move _ none _ impossible = absurd (none-ne-some _ impossible)
+    move _ (some (halt _)) _ impossible = absurd (none-ne-some _ impossible)
+    move recurse (some (next t)) took completed =
+        let (at_end, finished) = passed (eqb t.pc (inc s.pc)) (execute t rest) u completed in
+        let pc = (eqb-eq-true_iff _ _).0 at_end in
+        more loaded (rw loaded took)
+          (recurse t u (subst (λ p. Loaded image p rest) (sym pc) more_words) finished)
+
+-- The code emitted for any supported u32 operation, at any valid location.
+pub selected : (image words : List ℕ) (s : State) (op : M.BinaryOp) (a b : ℕ) (v : Value)
+    → code op ≡ some words
+    → Loaded image s.pc words
+    → register s t0 ≡ some a
+    → register s t1 ≡ some b
+    → a < modulus
+    → b < modulus
+    → Valid op a b v
+    → (n : ℕ) × (bits v ≡ some n) × Steps image s words (after s words n)
+selected image words s op a b v made loaded left right ha hb ok =
+    let (n, repr, ran) = correct s a b left right ha hb op words v made ok in
+    (n, repr, execute_loaded image words s _ loaded ran)

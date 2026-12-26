@@ -1,0 +1,71 @@
+-- The whole image fits below the fixed 64 KiB stack. PC-relative JAL can
+-- therefore reach every label, including backwards calls and loop exits.
+from RattleRV32.Encode use jal
+from RattleReference.Prelude use
+    Action, List, Result, [], expect, find, for_each, get, modify, pure, require, starting_from,
+    try_map, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌∷◌
+from std.List use reverse
+
+abbrev pub base : ℕ
+base = 0x80000000
+
+abbrev pub stack_low : ℕ
+stack_low = base + 65536
+
+abbrev pub stack_top : ℕ
+stack_top = stack_low + 65536
+
+-- Disjoint ranges: odd labels name functions, even labels name control flow.
+abbrev pub function_label : ℕ → ℕ
+function_label id = 2 * id + 1
+
+pub data Part : Type 0 where
+  word : ℕ → Part
+  jump : (rd pc label : ℕ) → Part
+
+pub record Image : Type 0 where
+  pub pc : ℕ
+  pub parts : List Part
+  pub labels : List (ℕ × ℕ)
+  pub fresh : ℕ
+
+abbrev pub Build : Type 0 → Type 0
+Build = Action Image
+
+abbrev pub label : Build ℕ
+label = do n ← get; modify λ state. record state { fresh = state.fresh + 2 }; pure n.fresh
+
+abbrev pub mark : ℕ → Build Unit
+mark id = modify λ state. record state { labels = (id, state.pc) ∷ state.labels }
+
+abbrev put : Part → Build Unit
+put part = modify λ state. record state { pc = state.pc + 4; parts = part ∷ state.parts }
+
+abbrev pub emit : ℕ → Build Unit
+emit n = put (word n)
+
+abbrev pub words : List ℕ → Build Unit
+words ns = for_each ns emit
+
+abbrev pub go : (rd destination : ℕ) → Build Unit
+go rd id = do state ← get; put (jump rd state.pc id)
+
+abbrev pub lookup : Image → ℕ → Result ℕ
+lookup image id = do
+  address ← expect "undefined RV32 jump target" (find (λ it. it.0 == id) image.labels)
+  pure address.1
+
+abbrev resolve : Image → Part → Result ℕ
+resolve _ (word n) = do require (n < 4294967296) "RV32 instruction exceeds one word"; pure n
+resolve image (jump rd pc id) = do address ← lookup image id; pure (jal rd pc address)
+
+abbrev pub layout : Build Unit → Result Image
+layout build = do
+  (_, image) ← starting_from (record { pc = base; parts = []; labels = []; fresh = 0 }) build
+  require (image.pc < stack_low + 1) "firmware exceeds the 64 KiB code region"
+  pure image
+
+abbrev pub assemble : Build Unit → Result (List ℕ)
+assemble build = do
+  image ← layout build
+  try_map (reverse image.parts) (resolve image)

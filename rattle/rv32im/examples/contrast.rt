@@ -1,0 +1,12 @@
+// Stretch the 8-bit sensor range [black, white] to [0, 255].
+// The upper byte of the input is the sample. Clip before scaling.
+fn scale(pixel: u8, black: u32, white: u32) -> u8 {
+    let sample = pixel as u32;
+    if sample <= black { return 0; }
+    if sample >= white { return 255; }
+    ((sample - black) * 255 / (white - black)) as u8
+}
+
+fn main(input: u32) -> u8 {
+    scale((input >> 24) as u8, 16, 235)
+}
