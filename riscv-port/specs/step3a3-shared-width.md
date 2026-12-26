@@ -1,6 +1,6 @@
 # 3a.3: `rattle/embedded`를 32/64비트 겸용으로 바꾸기
 
-상태: **진행 중** (3a.3.1까지 완료, 3a.3.2 전에 아래 "결정 필요"를 정해야 함). 결정(2026-12-26, 사용자): rv64용 사본을 두지 않고 `rattle/embedded`를 겸용으로 바꾼다.
+상태: **진행 중** (3a.3.1까지 완료). 결정(2026-12-26, 사용자): rv64용 사본을 두지 않고 `rattle/embedded`를 겸용으로 바꾼다.
 
 ## 목표
 
@@ -18,6 +18,18 @@
 | `Word`를 직접 가져오는 모듈: `embedded`의 `Aggregates`, `Byte`, `Calc`, `Encoding`, `Half`, `Index`, `Invert`, `Main`, `Storage`, `Trace`, `Words`와 `rv32im`의 `Byte`, `Half`, `Invert`, `Machine`, `Word`, `Words` | `grep -l Embedded.Word` |
 | `Codegen.frame_size`, `Emitter.slot`, `Addressed.pad`는 4바이트 슬롯을 가정한다 | `Codegen.antt` 19행, `Emitter.antt` 43행, `Addressed.antt` 26, 347, 391행 |
 
+## 결정: 값의 폭과 레지스터의 폭을 따로 받는다
+
+2026-12-26, 사용자. 3a.3.1에서 `u32`와 `usize`를 함께 맡는 줄 34개를 찾았다 (`../logs/step3a3-classification.md`). 폭 하나로 바꾸면 rv64의 `u32` 연산에 쓸 규칙이 남지 않으므로, 두 폭을 구분한다.
+
+| 폭 | 받는 모듈 | rv32 | rv64 |
+|---|---|---|---|
+| 값의 폭 (정수 타입) | `Word`, `Calc`, `Invert` | `bits32` | `u32`는 `bits32`, `usize`는 `bits64`로 두 번 구체화 |
+| 레지스터의 폭 (포인터, 슬롯) | `Layout`, `Storage`와 그 위의 모듈, 코드 생성 | `bits32` | `bits64` |
+| 둘 다 | `Encoding`: 값은 값의 폭만큼의 바이트로 나누고, 레지스터 식은 레지스터 폭으로 줄인다 | `bits32`, `bits32` | 값마다 다름, `bits64` |
+
+기각한 방법: 레지스터 폭만 매개변수로 두고 `u32` 규칙을 3a.4에서 따로 만드는 것.
+
 ## 설계 제약
 
 1. **기계 워드와 `u32`를 구분한다.** 지금은 둘이 같아서 `word`, `M.u32`, `4`가 섞여 있다. rv64에서는 다르다. 바꿀 때마다 그 자리가 "레지스터 폭"인지 "`u32` 값"인지 정하고, `u32`인 것은 그대로 둔다. 예: `Index.tags`의 enum 태그는 `u32`다.
@@ -32,17 +44,13 @@
 |---|---|---|---|---|
 | 3a.3.0 | 작업 장비에서 회귀 기준 재현 | - | 아래 "회귀 확인" 통과 | 완료 (`../logs/step3a3-baseline-repro.md`) |
 | 3a.3.1 | 4와 `M.u32`가 나오는 자리를 "기계 워드 / `u32` / 무관"으로 분류한 표 작성 | `../logs/step3a3-classification.md` | `embedded`와 `rv32im`의 모든 해당 줄이 표에 있음 | 완료 |
-| 3a.3.2 | `Word`, `Layout`에 `size : PointerSize` 추가. `rv32im`은 `bits32`로 연결 | `Word`, `Layout`, 가져오는 쪽 | 회귀 확인 | 계획 |
-| 3a.3.3 | `Calc`: shift 상한 `32`를 폭으로 | `Calc`, `Invert` | 회귀 확인. `bits64`에서 `shr`, `shl` 승인 | 계획 |
-| 3a.3.4 | `Encoding`: 4바이트 분해를 폭만큼으로 | `Encoding`, `Half`, `Byte` | 회귀 확인. `bits64`에서 `pack`, `byte_copy` 승인 | 계획 |
-| 3a.3.5 | `Storage`와 그 위의 모듈: 워드 셀과 `u32` 셀 분리 | `Storage`, `Aggregates`, `Index`, `Trace`, `Calls`, `AggregateCalls`, `Loop`, `Main`, `Plan` | 회귀 확인. `bits64`에서 모두 승인 | 계획 |
+| 3a.3.2 | `Word`에 값의 폭, `Layout`에 레지스터의 폭 `size : PointerSize` 추가. 가져오는 쪽은 그 모듈의 차례가 올 때까지 `bits32`로 고정 | `Word`, `Layout`, 가져오는 쪽 | 회귀 확인. 두 폭 모두에서 `Word`, `Layout` 승인 | 계획 |
+| 3a.3.3 | `Calc`: shift 상한 `32`를 값의 폭으로 | `Calc`, `Invert` | 회귀 확인. 두 폭 모두에서 모든 선언 승인 | 계획 |
+| 3a.3.4 | `Encoding`: 4바이트 분해를 값의 폭만큼으로, `modulus`를 레지스터의 폭으로 | `Encoding`, `Half`, `Byte` | 회귀 확인. (값, 레지스터) = (32, 32), (32, 64), (64, 64)에서 `pack`, `byte_copy` 승인 | 계획 |
+| 3a.3.5 | `Storage`와 그 위의 모듈: 레지스터의 폭을 받고, `usize` 셀을 `u32` 셀과 분리. 두 폭 사이의 cast 규칙 | `Storage`, `Aggregates`, `Index`, `Trace`, `Calls`, `AggregateCalls`, `Loop`, `Main`, `Plan` | 회귀 확인. `bits64`에서 모두 승인. `u32`와 `usize` 사이의 cast 정리가 `bits64`에서 증명됨 | 계획 |
 | 3a.3.6 | 코드 생성 쪽 슬롯 크기를 폭으로 | `Codegen`, `Emitter`, `Addressed` | 회귀 확인 | 계획 |
 | 3a.3.7 | ELF64와 Python 드라이버의 폭 처리 | `Elf`, `firmware.py`, `symbolic.py` | 회귀 확인. ELF64 파서가 정상 헤더를 받고 변조한 헤더를 거부 | 계획 |
 | 3a.3.8 | `bits32`, `bits64` 둘 다로 라이브러리를 구체화해 검사하는 모듈 추가 | 새 모듈 | `antt check` 종료 코드 0, 거부 0 | 계획 |
-
-## 결정 필요
-
-3a.3.1에서 `u32`와 `usize`를 함께 맡는 줄 34개를 찾았다. 3a.3.2~3a.3.5를 레지스터 폭 하나로 매개변수화하면 rv64의 `u32` 연산에 쓸 규칙이 남지 않는다. 근거와 두 방법은 `../logs/step3a3-classification.md`에 있다. **미정.**
 
 ## 회귀 확인
 
