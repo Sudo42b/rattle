@@ -189,9 +189,12 @@ mod _ (app : App) (ctx : Context) (types : List M.Ty) (slots : List ℕ)
       | _ ↦ invalid "aggregate arithmetic is unsupported"
     ]
   compute (M.cast from to value) = do
-    require (is_scalar (← kind ctx from)) "aggregate cast is unsupported"
+    own ← kind ctx from
     require (is_scalar (← kind ctx to)) "aggregate cast is unsupported"
-    read ops.t0 value
+    elim own [
+      | scalar ty ↦ read ops.t0 value >> ops.number ops.t0 ty
+      | _ ↦ invalid "aggregate cast is unsupported"
+    ]
   compute (M.unary op ty value) = do
     read ops.t0 value
     elim op [
@@ -326,7 +329,10 @@ mod _ (app : App) (ctx : Context) (types : List M.Ty) (slots : List ℕ)
       ]
       own ← kind ctx ty
       elim own [
-        | scalar (M.int number) ↦ ops.extend ops.t0 (M.int (RattleLanguage.Value.unsigned_of number))
+        | scalar (M.int number) ↦ do
+          let ty = M.int (RattleLanguage.Value.unsigned_of number)
+          ops.extend ops.t0 ty
+          ops.number ops.t0 ty
         | scalar _ ↦ done
         | _ ↦ invalid "switch requires a scalar"
       ]

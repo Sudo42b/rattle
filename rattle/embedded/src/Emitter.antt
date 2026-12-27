@@ -28,6 +28,9 @@ pub record Ops : Type 1 where
   pub constant : (rd n : ℕ) → Action Image Unit
   pub scalar : M.Ty → Action Image Unit
   pub extend : ℕ → M.Ty → Action Image Unit
+  -- From the register form of a value to its number modulo the register. They
+  -- differ only for a u32 that a 64-bit register holds sign-extended.
+  pub number : ℕ → M.Ty → Action Image Unit
   pub arithmetic : M.BinaryOp → M.Ty → Action Image Unit
   pub negate : Action Image Unit
   pub invert : Action Image Unit

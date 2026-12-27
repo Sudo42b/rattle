@@ -143,6 +143,7 @@ recorder register = record {
   constant = λ _ _. done;
   scalar = λ _. done;
   extend = λ _ _. done;
+  number = λ _ _. done;
   arithmetic = λ _ _. done;
   negate = done;
   invert = done;

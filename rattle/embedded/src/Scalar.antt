@@ -30,7 +30,8 @@ switch_bits types (M.constant ty n) = ops.scalar ty >> ops.constant ops.t0 n
 switch_bits types (M.copy x) = do
   ty ← expect "missing switch local" (get_elem? types x)
   read ops.t0 (M.copy x)
-  elim ty [ M.int number ↦ ops.extend ops.t0 (M.int (unsigned_of number)) | other ↦ ops.scalar other ]
+  let unsigned = λ (own : M.Ty). ops.extend ops.t0 own >> ops.number ops.t0 own
+  elim ty [ M.int number ↦ unsigned (M.int (unsigned_of number)) | other ↦ ops.scalar other ]
 
 abbrev pub write : (rd x : ℕ) → Build Unit
 write rd x = ops.store bytes rd ops.sp (slot x)
@@ -42,5 +43,5 @@ compute (M.operand source) = read ops.t0 source
 compute (M.binary how ty a b) = do ops.scalar ty; read ops.t0 a; read ops.t1 b; ops.arithmetic how ty
 compute (M.unary M.neg ty a) = do ops.scalar ty; read ops.t0 a; ops.negate
 compute (M.unary M.not ty a) = do ops.scalar ty; read ops.t0 a; ops.invert
-compute (M.cast from to a) = do ops.scalar from; ops.scalar to; read ops.t0 a
+compute (M.cast from to a) = do ops.scalar from; ops.scalar to; read ops.t0 a; ops.number ops.t0 from
 compute _ = invalid "unsupported value, cast or intrinsic"
