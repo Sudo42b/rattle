@@ -5,12 +5,13 @@ from RattleRV32.Frontend use App
 from RattleRV32.Emitter use ops
 from RattleEmbedded.Codegen ops use functions
 from RattleRV32.Scalar use a0, sp, t0, t1
-from RattleRV32.Target use Entry, byte_input, closed, mailbox, word_input
-from RattleReference.Prelude use List, Result, String, done, expect, find, spells, ℕ, ◌>>=◌, ◌>>◌
+from RattleRV32.Target use Entry, byte_input, closed, long_input, mailbox, word_input
+from RattleReference.Prelude use List, Result, String, done, expect, find, invalid, spells, ℕ, ◌>>=◌, ◌>>◌
 
 abbrev parameters : Entry → Build Unit
 parameters closed = done
 parameters word_input = words (li t0 mailbox) >> emit (lw a0 t0 0)
+parameters long_input = invalid "a u64 input is wider than RV32"
 parameters byte_input = do words (li t0 mailbox); emit (imm 0x03 4 a0 t0 0)  -- lbu a0, 0(t0)
 
 -- QEMU virt's test finisher: zero is PASS; otherwise the top halfword

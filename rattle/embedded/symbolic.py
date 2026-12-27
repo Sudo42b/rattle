@@ -32,7 +32,7 @@ use {library}.Route as R
 use {library}.Storage as A
 use {library}.Trace as T
 from {library}.Word use bit, modulus, word
-from {library}.Words use Certified, agrees, generated, lower, refines, split, validate
+from {library}.{entry} use Certified, agrees, generated, lower, refines, split, validate
 from native.Bits use bit_and_comm, bit_and-two-pow-sub-one
 from std.Bool use Bool, cond, false, not, true
 """
@@ -435,6 +435,9 @@ class Walk:
     register = 4  # Bytes, also of a pointer.
     value = Value
     imports = ""
+    entry = "Words"  # The module of the certificates for the input's type.
+    limit = "modulus"  # The exclusive bound of the input, by its name in a proof.
+    main = ""  # Suffix of the lemmas of `Main` for that type.
 
     def __init__(self, words):
         self.words = words
@@ -478,12 +481,12 @@ class Builder:
         self.executed = 0
         self.path = "(R.boot image (supply s x))"
         self.route = []
-        self.math = ["  abbrev v0 : C.Number", "  v0 = C.input x hx"]
+        self.math = [f"  abbrev v0 : {self.values[0].calc}.Number", f"  v0 = {self.values[0].calc}.input x hx"]
         self.contract_lemmas = []
         self.indices = 0
         self.answer = ["    let v0 = x in"]
         self.steps = ["    let m = P.extract (P.lookup (lower source tt)) found in",
-                      "    let e = P.env m in", "    let initial = P.start x in"]
+                      "    let e = P.env m in", f"    let initial = P.start{walk.main} x in"]
         self.state = "initial"
         self.serial = 0
 
@@ -1291,7 +1294,7 @@ class Builder:
         count, peak = self.walk.count, self.walk.peak
         self.zero = v.constant == 0
         self.steps.extend([
-            f"    P.sound m x {v.name}.n hx (C.octet {v.name} omega) {trace} {local}",
+            f"    P.sound{self.walk.main} m x {v.name}.n hx (C.octet {v.name} omega) {trace} {local}",
             "      (lower source tt) refl (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)",
         ])
         returned = f"(Exit.read {v.representation()}).same"
@@ -1315,7 +1318,7 @@ answer x =
 abbrev pub profile : ℕ → Report
 profile x = Exit.report {count} {peak} (answer x)
 
-mod _ (x : ℕ) (hx : x < modulus){requires} where
+mod _ (x : ℕ) (hx : x < {self.walk.limit}){requires} where
 {math}
 
   mir : permitted (lower source tt) x (answer x)
@@ -1392,12 +1395,12 @@ found = refl
         parts.append(f"""abbrev pub {profile} : ℕ → Report
 {profile} x = cond ({guard} x) ({left} x) ({right} x)
 
-{proof} : (x : ℕ) → x < modulus → {requires}Certified source image x ({profile} x)
+{proof} : (x : ℕ) → x < {walker.limit} → {requires}Certified source image x ({profile} x)
 {proof} x hx{args} =
     split {{P = Certified source image x}} ({guard} x) ({left} x) ({right} x)
       ({left_proof} x hx{args}) ({right_proof} x hx{args})
 
-pub {contract} : (x : ℕ) → x < modulus → {requires}
+pub {contract} : (x : ℕ) → x < {walker.limit} → {requires}
     K.Requires source x → K.Ensures source x ({profile} x).0
 {contract} x hx{args} given =
     split {{P = λ r. K.Ensures source x r.0}} ({guard} x) ({left} x) ({right} x)
@@ -1411,26 +1414,26 @@ pub {contract} : (x : ℕ) → x < modulus → {requires}
         return profile, proof, bound, contract
 
     _, _, bound, _ = explore([])
-    parts.append("""pub valid : agrees source image binary elf profile
+    parts.append(f"""pub valid : agrees source image binary elf profile
 valid = validate source image binary elf profile emitted segment decoded certified
 
-pub correct_answer : (s : Initial) (x : ℕ) → x < modulus
+pub correct_answer : (s : Initial) (x : ℕ) → x < {walker.limit}
     → permitted (lower source tt) x (answer x) × Boots elf (supply s x) (answer x)
 correct_answer s x h = ((valid.3 s x h).0, (valid.3 s x h).2)
 
-pub refinement : (s : Initial) (x : ℕ) → x < modulus
+pub refinement : (s : Initial) (x : ℕ) → x < {walker.limit}
     → (n : ℕ) → Boots elf (supply s x) n → permitted (lower source tt) x n
 refinement = refines source image binary elf profile valid
 
-pub satisfies : (s : Initial) (x : ℕ) → x < modulus
+pub satisfies : (s : Initial) (x : ℕ) → x < {walker.limit}
     → (n : ℕ) → K.Requires source x → Boots elf (supply s x) n → K.Ensures source x n
 satisfies s x h n given other =
     subst (K.Ensures source x)
-      (same_result {elf = elf} {initial = supply s x} (valid.3 s x h).2 other) (contract x h given)
+      (same_result {{elf = elf}} {{initial = supply s x}} (valid.3 s x h).2 other) (contract x h given)
 """)
-    parts.append(f"""pub resources : (s : Initial) (x : ℕ) → x < modulus
+    parts.append(f"""pub resources : (s : Initial) (x : ℕ) → x < {walker.limit}
     → B.Ran instructions stack (supply s x) image (profile x)
 resources s x h = ((valid.3 s x h).1,
     {bound})
 """)
-    return Proof((IMPORTS + walker.imports).format(library=library), "\n".join(parts), max(c for c, _ in limits), max(p for _, p in limits))
+    return Proof((IMPORTS + walker.imports).format(library=library, entry=walker.entry), "\n".join(parts), max(c for c, _ in limits), max(p for _, p in limits))

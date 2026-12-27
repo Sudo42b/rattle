@@ -1,23 +1,24 @@
--- A universal, per-image word-input certificate, without a table of inputs.
+-- A universal, per-image certificate for one integer input of the width
+-- `value`, without a table of inputs.
 from Prim.Native.Nat use ◌<◌
-from RattleLanguage.Target use bits32
+from RattleLanguage.Target use PointerSize
 from RattleEmbedded.Backend use Backend
-from RattleEmbedded.Entry use word_input
+from RattleEmbedded.Entry use integer_input
 from RattleEmbedded.Frontend use App, lower_for
 from RattleEmbedded.Platform use Initial, Report, supply
 from RattleEmbedded.Source use permitted
-from RattleEmbedded.Word bits32 use modulus
 from RattleReference.Prelude use List, Outcome, Result, Text, accepted, some, ℕ, ◌>>=◌
 from std.Bool use Bool, cond, false, true
 from std.Path use refl, subst, ◌≡◌
 
-mod Words (backend : Backend) where
+mod Words (backend : Backend) (value : PointerSize) where
+from RattleEmbedded.Word value use modulus
 from RattleEmbedded.Execution backend.board use halts
 from RattleEmbedded.Loader backend use Boots, boots, same_result
 from RattleEmbedded.Runner backend.board use run
 
 abbrev pub lower : Text → Result App
-lower = lower_for backend.target word_input
+lower = lower_for backend.target (integer_input value)
 
 abbrev pub generated : Text → Outcome (List ℕ × Unit)
 generated source = (lower source >>= backend.generate) tt

@@ -6,7 +6,7 @@ from RattleEmbedded.Frontend use App
 use RattleEmbedded.Frontend as Frontend
 use RattleEmbedded.Platform as Machine
 use RattleEmbedded.Source as Source
-from RattleEmbedded.Entry use Entry, byte_input, closed, word_input
+from RattleEmbedded.Entry use Entry, byte_input, closed, long_input, word_input
 from RattleReference.Prelude use
     List, Outcome, Result, Text, [], accepted, count_from, expect, map, pure, refused, require,
     some, ℕ, ◌==◌, ◌>>=◌, ◌>>◌, ◌∷◌
@@ -45,6 +45,7 @@ survey signature source limit sample = do
     | closed ↦ [ 0 ]
     | byte_input ↦ count_from 0 256
     | word_input ↦ [ sample ]
+    | long_input ↦ [ sample ]
   ]
   pure (image, map (λ i. measure app image limit i tt) samples)
 

@@ -105,3 +105,14 @@ class RV64(RV32):
 
     def input(self):
         return self.value("v0", WORDS, encoded="(Exit.input v0.n (C.small v0))")
+
+
+class RV64Long(RV64):
+    """The proofs for a u64 input."""
+    imports = RV64.imports + "from {library}.Word use registers\n"
+    entry = "Longs"
+    limit = "registers"
+    main = "_long"
+
+    def input(self):
+        return self.value("v0", USIZES, kind="usize", encoded="(Exit.input_long v0.n (U.small v0))")

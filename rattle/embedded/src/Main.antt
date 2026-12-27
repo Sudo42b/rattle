@@ -16,13 +16,14 @@ from RattleMachine.World use World
 from RattleMachineTests.Run use first_memory
 from RattleMachineTests.Script use no_scripts
 from RattleMemory.Result use done
-from RattleLanguage.Target use PointerSize, bits32
+from RattleLanguage.Target use PointerSize, bits32, bits64
 from RattleEmbedded.Effects use Eval, TreeOf, bind, initial, possible, ready, space
 from RattleEmbedded.Frontend use App
 from RattleEmbedded.Source use permitted
 from RattleEmbedded.Source use invoke, result
 from RattleEmbedded.Straight use function, sequence
 from RattleEmbedded.Word bits32 use modulus, word
+use RattleEmbedded.Word bits64 as Long
 from RattleReference.Prelude use Outcome, accepted, refused
 from RattleTrees.Tree use pure, ◌>>=◌
 from native.List use get_elem?
@@ -33,7 +34,7 @@ from std.Path use refl, subst, sym, ◌≡◌
 
 mod Main (register : PointerSize) (alignment : ℕ) where
 from RattleEmbedded.Layout register alignment use target
-from RattleEmbedded.Storage register alignment use byte, context, typed_byte, typed_word
+from RattleEmbedded.Storage register alignment use byte, context, typed_byte, typed_long, typed_word
 from RattleEmbedded.Trace register alignment use Environment, Frame, Step
 
 pub record Main : Type 0 where
@@ -66,6 +67,9 @@ frame args w = record { locals = get_elem? args; world = w }
 
 abbrev pub start : ℕ → Frame
 start x = frame [ word x ] initial
+
+abbrev pub start_long : ℕ → Frame
+start_long x = frame [ Long.word x ] initial
 
 -- Shared by the boot entry and direct calls. Both must enter exactly the
 -- tree selected by the linked program, with the actual arguments and result.
@@ -115,29 +119,54 @@ mod _ (m : Main) (args : List Value) (expected : Concrete) (w : World) (v : Valu
                             {mid = t.post.world} {x = returning v} (rw found ready) ready)))
                       typed))))))))
 
-pub sound : (m : Main) (x n : ℕ)
-    → x < modulus
-    → n < 256
-    → (t : Step (env m) (start x)) (r : ℕ) (loaded : Outcome (App × Unit))
-    → loaded ≡ accepted (m.app, tt)
-    → (m.app.program.declarations.target ≡ target)
-      × (enter m.app.program (invoke m.app x) ≡ entered m [ word x ] (scalar (M.int M.u8)))
+-- What the certificate of an image checks by computation, for an entry whose
+-- only parameter has the type `ty` and here the value `argument`.
+abbrev pub Entered : (m : Main) (x n : ℕ) (argument : Value) (ty : M.Ty)
+    → Step (env m) (frame [ argument ] initial) → ℕ → Type 0
+Entered m x n argument ty t r =
+    (m.app.program.declarations.target ≡ target)
+      × (enter m.app.program (invoke m.app x) ≡ entered m [ argument ] (scalar (M.int M.u8)))
       × (builds_tables m.f ≡ true)
-      × (resume m [ word x ] (scalar (M.int M.u8)) (context m.base)
-          ≡ (pure tt >>= λ _. run_function (context m.base) m.f [ word x ]))
-      × (m.f.parameters ≡ [ M.int M.u32 ])
+      × (resume m [ argument ] (scalar (M.int M.u8)) (context m.base)
+          ≡ (pure tt >>= λ _. run_function (context m.base) m.f [ argument ]))
+      × (m.f.parameters ≡ [ ty ])
       × (m.f.result ≡ M.int M.u8)
       × (m.f.body ≡ M.seq t.stmt (M.seq (M.return (M.copy r)) M.skip))
       × (t.post.locals r ≡ some (byte n))
       × (first_memory m.app.program (no_scripts m.app.program) ≡ done [])
       × (is_asleep t.post.world 0 ≡ false)
       × (t.post.world.trace ≡ [])
+
+entry_sound : (m : Main) (x n : ℕ) (argument : Value) (ty : M.Ty)
+    → has_type (context m.base) argument ty ≡ true
+    → n < 256
+    → (t : Step (env m) (frame [ argument ] initial)) (r : ℕ) (loaded : Outcome (App × Unit))
+    → loaded ≡ accepted (m.app, tt)
+    → Entered m x n argument ty t r
     → permitted loaded x n
-sound m x n input output t r loaded linked all =
+entry_sound m x n argument ty typed output t r loaded linked all =
     let (target, tree, tables, go, args, result_ty, body, found, empty, awake, silent) = all in
     let proof =
-      run m [ word x ] (scalar (M.int M.u8)) initial (byte n) t r (invoke m.app x) (target, tree,
-        tables, go, rw (args, typed_word m.base x input) refl,
+      run m [ argument ] (scalar (M.int M.u8)) initial (byte n) t r (invoke m.app x) (target, tree,
+        tables, go, rw (args, typed) refl,
         rw result_ty (typed_byte m.base n output), body, found, refl) in
     let witness = possible m.app.program (invoke m.app x) (byte n) t.post.world empty proof awake in
     rw linked (subst (MayEnd m.app.program (invoke m.app x) (result n)) silent witness)
+
+pub sound : (m : Main) (x n : ℕ)
+    → x < modulus
+    → n < 256
+    → (t : Step (env m) (start x)) (r : ℕ) (loaded : Outcome (App × Unit))
+    → loaded ≡ accepted (m.app, tt)
+    → Entered m x n (word x) (M.int M.u32) t r
+    → permitted loaded x n
+sound m x n input = entry_sound m x n (word x) (M.int M.u32) (typed_word m.base x input)
+
+pub sound_long : (m : Main) (x n : ℕ)
+    → x < Long.modulus
+    → n < 256
+    → (t : Step (env m) (start_long x)) (r : ℕ) (loaded : Outcome (App × Unit))
+    → loaded ≡ accepted (m.app, tt)
+    → Entered m x n (Long.word x) (M.int M.u64) t r
+    → permitted loaded x n
+sound_long m x n input = entry_sound m x n (Long.word x) (M.int M.u64) (typed_long m.base x input)

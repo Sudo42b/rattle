@@ -7,7 +7,7 @@ from RattleDenotation.Program use Program
 use RattleLanguage.Syntax as M
 from RattleLanguage.Syntax use Function
 from RattleLanguage.Target use Target
-from RattleEmbedded.Entry use Entry, byte_input, closed, word_input
+from RattleEmbedded.Entry use Entry, byte_input, closed, long_input, word_input
 use RattleEmbedded.Contracts as Contracts
 from RattleReference.Encoding.BuiltIn use Definition, of_code
 from RattleReference.Names.Crates use main_of
@@ -149,7 +149,9 @@ standalone _ = invalid "expected plain functions or data types without unsupport
 abbrev check_entry : Entry → Function → Result Unit
 check_entry byte_input record { parameters = [ M.int M.u8 ]; result = M.int M.u8; .. } = pure tt
 check_entry word_input record { parameters = [ M.int M.u32 ]; result = M.int M.u8; .. } = pure tt
+check_entry long_input record { parameters = [ M.int M.u64 ]; result = M.int M.u8; .. } = pure tt
 check_entry byte_input _ = invalid "expected fn main(input: u8) -> u8"
+check_entry long_input _ = invalid "expected fn main(input: u64) -> u8"
 check_entry _ _ = invalid "expected fn main(input: u32) -> u8"
 
 abbrev pub lower_for : Target → Entry → Text → Result App

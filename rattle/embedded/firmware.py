@@ -37,6 +37,7 @@ class Target:
     emulate: Callable
     vectors: bytes = b""
     word_walker: type[symbolic.Walk] | None = None
+    long_walker: type[symbolic.Walk] | None = None
     bits: int = 32
 
 
@@ -146,16 +147,16 @@ def candidate(target, work, source, signature, sample):
     return words, reports
 
 
-def word_derivation(target, work, source, words):
+def word_derivation(target, work, source, words, walker):
     (work / MODULE).write_text(
         f"from {target.library}.Plan use Hint, plan\n"
-        f"from {target.library}.Words use lower\n" + inputs(source) +
+        f"from {target.library}.{walker.entry} use lower\n" + inputs(source) +
         "\nabbrev pub outline : List Hint\n"
         "outline = plan (lower source tt)\n", encoding="utf-8",
     )
     outline = antt(target, work, "nf", "--whole", MODULE, "outline")
     try:
-        return symbolic.derivation(outline, words, target.library, target.word_walker)
+        return symbolic.derivation(outline, words, target.library, walker)
     except symbolic.Unsupported as exc:
         raise Error(str(exc)) from exc
 
@@ -195,7 +196,7 @@ termination {arguments} = F.no_infinite (F.halting (execution {arguments}).0)
 """
 
 
-def certificate(target, source, words, raw, elf, status, count, peak, reports=None, word_proof=None):
+def certificate(target, source, words, raw, elf, status, count, peak, reports=None, word_proof=None, limit="modulus"):
     instructions, stack = bounds(reports or [(status, count, peak)], word_proof)
     imports = f"""from {target.library}.Frontend use lower
 from {target.library}.Verify use agrees, generated, observed, permitted, refines, validate
@@ -248,7 +249,7 @@ decoded = refl
     )
     if word_proof is not None:
         return common + word_proof.source + execution_certificate(
-            "(s : Initial) (x : ℕ) → x < modulus", "s x hx", "(supply s x)",
+            f"(s : Initial) (x : ℕ) → x < {limit}", "s x hx", "(supply s x)",
             "(profile x)", "((valid.3 s x hx).1)")
 
     if reports is not None:
@@ -386,19 +387,24 @@ def execute(target, args):
         work = Path(tmp)
         (work / "src").mkdir()
         byte_input = args.input is not None
-        word_input = args.input32 is not None
+        walker = (target.long_walker if args.input64 is not None else
+                  target.word_walker if args.input32 is not None else None)
+        word_input = walker is not None
+        size = 8 if args.input64 is not None else 4
+        word = args.input64 if args.input64 is not None else args.input32
         (work / "antt-project.json").write_text(project(target, work, word_input), encoding="utf-8")
-        signature = "byte_input" if byte_input else "word_input" if word_input else "closed"
-        words, reports = candidate(target, work, source, signature, args.input32 or 0)
+        signature = "byte_input" if byte_input else "closed" if walker is None else "word_input" if size == 4 else "long_input"
+        words, reports = candidate(target, work, source, signature, word or 0)
         status, count, peak = reports[args.input if byte_input else 0]
         if args.expect is not None and status != args.expect:
             raise Error(f"expected main to return {args.expect}, MIR returned {status}")
         raw = target.vectors + struct.pack(f"<{len(words)}{target.unit}", *words)
         elf = executable(target, raw)
-        word_proof = word_derivation(target, work, source, words) if word_input else None
+        word_proof = word_derivation(target, work, source, words, walker) if word_input else None
         instructions, stack = bounds(reports, word_proof)
         proof = certificate(target, source, words, raw, elf, status, count, peak,
-                            reports if byte_input else None, word_proof)
+                            reports if byte_input else None, word_proof,
+                            walker.limit if walker else "modulus")
         (work / MODULE).write_text(proof, encoding="utf-8")
         antt(target, work, "check", MODULE, cold=args.no_cache)
         if args.max_stack is not None and stack > args.max_stack:
@@ -422,12 +428,12 @@ def execute(target, args):
                 if (output / name).read_bytes() != contents:
                     raise Error(f"{name} differs from the checked build")
         if args.run:
-            target.emulate(work, status, args.input32 if word_input else args.input, 4 if word_input else 1)
+            target.emulate(work, status, word if word_input else args.input, size if word_input else 1)
         if not args.verify:
             publish(output, files, args.source)
         mode = f"all 256 inputs certified, input {args.input}, " if byte_input else ""
         if word_input:
-            mode = f"all 2^32 inputs certified, input {args.input32:#010x}, "
+            mode = f"all 2^{8 * size} inputs certified, input {word:#0{2 * size + 2}x}, "
         if word_input or byte_input:
             mode += f"bounds: {stack} stack bytes / {instructions} instructions; selected run: "
         print(f"{args.source}: {target.name}, {mode}{len(raw)} bytes, {peak} bytes of stack, "
@@ -456,6 +462,13 @@ def input_word(value):
     return n
 
 
+def input_long(value):
+    n = int(value, 0)
+    if not 0 <= n < 2**64:
+        raise argparse.ArgumentTypeError("expected a u64 in 0..18446744073709551615")
+    return n
+
+
 def main(target, description):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("source", type=Path, help="single .rt file with main returning u8")
@@ -463,10 +476,13 @@ def main(target, description):
     entry = parser.add_mutually_exclusive_group()
     entry.add_argument("--input", type=expected_status, metavar="U8",
                        help="certify every u8 input and select this byte for --expect and --run")
-    parser.set_defaults(input32=None)
+    parser.set_defaults(input32=None, input64=None)
     if target.word_walker:
         entry.add_argument("--input32", type=input_word, metavar="U32",
                            help="prove a word program for every u32; select this word to run")
+    if target.long_walker:
+        entry.add_argument("--input64", type=input_long, metavar="U64",
+                           help="prove a word program for every u64; select this value to run")
     parser.add_argument("--max-stack", type=budget_limit, metavar="BYTES",
                         help="require a certified stack bound for all inputs at or below this size")
     parser.add_argument("--max-instructions", type=budget_limit, metavar="COUNT",

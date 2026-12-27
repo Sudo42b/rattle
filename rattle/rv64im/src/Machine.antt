@@ -276,13 +276,13 @@ step s w =
     else if eqb opcode 0x13 then (do immediate g (← a) n >>= put)
     else if eqb opcode 0x3b then (do operation32 f g (← a) (← b) >>= put)
     else if eqb opcode 0x1b then (do immediate32 f g (← a) n >>= put)
-    -- LBU and LW also read the input; the other loads reach only the stack.
+    -- LBU, LW and LD also read the input; the other loads reach only the stack.
     else if eqb opcode 0x03 && not (eqb g 7)
     then (do
       let addr = reduce ((← a) + sext 12 n)
       let size = 2 ^ (g % 4)
       let extend = λ (v : ℕ). cond (leb 3 g) v (sext (size * 8) v)
-      if eqb addr mailbox && (eqb g 4 || eqb g 2)
+      if eqb addr mailbox && (eqb g 4 || eqb g 2 || eqb g 3)
           then (do put (extend ((← s.initial.input) % 2 ^ (size * 8))))
           else if not (stack_access s addr size size) then none
           else if eqb g 3 then load_word s (addr - stack_low) >>= put

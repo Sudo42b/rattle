@@ -1,0 +1,4 @@
+-- The certificates of `Words`, for a u64 input.
+from RattleLanguage.Target use bits64
+from RattleRV64.Loader use backend
+pub from RattleEmbedded.Words backend bits64 use Certified, agrees, generated, lower, refines, split, validate

@@ -34,6 +34,7 @@ from std.Path use refl, ◌≡◌
 mod Storage (register : PointerSize) (alignment : ℕ) where
 from RattleEmbedded.Layout register alignment use target
 use RattleEmbedded.Word register as Usize
+use RattleEmbedded.Word bits64 as Long
 
 abbrev pub bytes : ℕ → Bytes
 bytes x = number_bytes target.endianness 4 (to_bits M.u32 (pos x)) no_provenance
@@ -106,6 +107,9 @@ context base = record base { declarations = record base.declarations { target = 
 mod _ (base : Context) where
   pub typed_word : (x : ℕ) → x < modulus → has_type (context base) (word x) (M.int M.u32) ≡ true
   typed_word x h = rw (fits_word x h) refl
+
+  pub typed_long : (x : ℕ) → x < Long.modulus → has_type (context base) (Long.word x) (M.int M.u64) ≡ true
+  typed_long x h = rw (Long.fits_word x h) refl
 
   pub typed_byte : (x : ℕ) → x < 256 → has_type (context base) (byte x) (M.int M.u8) ≡ true
   typed_byte x h = rw (fits_byte x h) refl

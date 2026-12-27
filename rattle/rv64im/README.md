@@ -12,6 +12,7 @@ python3 rv64.py examples/crc8.rt -o ../build/rv64im/crc8 --expect 0xf4 --run
 python3 rv64.py examples/array_sum.rt -o ../build/rv64im/array_sum --expect 16 --run
 python3 rv64.py examples/gray.rt -o ../build/rv64im/gray --input 0x80 --expect 0xc0 --run
 python3 rv64.py ../rv32im/examples/high_byte.rt -o ../build/rv64im/high_byte --input32 0x89abcdef --expect 137 --run
+python3 rv64.py examples/high_long.rt -o ../build/rv64im/high_long --input64 0x89abcdef01234567 --expect 137 --run
 python3 -B -m unittest -v test_rv64
 ```
 
@@ -19,8 +20,9 @@ The tools are those of `rv32im`, with `qemu-system-riscv64`. The tests were run 
 
 ## Scope
 
-- `main` takes no input, one `u8` with all 256 inputs certified, or one `u32`
-  with all 2^32 inputs certified (`--input32`, as in `rv32im`). The word
+- `main` takes no input, one `u8` with all 256 inputs certified, one `u32` with
+  all 2^32 inputs certified (`--input32`, as in `rv32im`), or one `u64` with all
+  2^64 inputs certified (`--input64`). The word
   proofs cover the programs that they cover there.
 - In a word proof, `u64` and `usize` arithmetic share 64-bit range certificates,
   checked by AnTT against the 64-bit instructions. `rv32im` refuses `u64`.

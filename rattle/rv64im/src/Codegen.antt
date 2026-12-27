@@ -1,16 +1,17 @@
 from RattleRV64.Assembler use
     Build, assemble, base, emit, function_label, go, label, layout, lookup, mark, stack_top, words
-from RattleRV64.Encode use alu, auipc, imm, li, lw, over, slli, sw
+from RattleRV64.Encode use alu, auipc, imm, ld, li, lw, over, slli, sw
 from RattleRV64.Frontend use App
 from RattleRV64.Emitter use ops
 from RattleEmbedded.Codegen ops use functions
 from RattleRV64.Scalar use a0, sp, t0, t1
-from RattleRV64.Target use Entry, byte_input, closed, mailbox, word_input
+from RattleRV64.Target use Entry, byte_input, closed, long_input, mailbox, word_input
 from RattleReference.Prelude use List, Result, String, done, expect, find, spells, ℕ, ◌-◌, ◌/◌, ◌>>=◌, ◌>>◌
 
 abbrev parameters : Entry → Build Unit
 parameters closed = done
 parameters word_input = words (li t0 mailbox) >> emit (lw a0 t0 0)
+parameters long_input = words (li t0 mailbox) >> emit (ld a0 t0 0)
 parameters byte_input = do words (li t0 mailbox); emit (imm 0x03 4 a0 t0 0)  -- lbu a0, 0(t0)
 
 -- QEMU virt's test finisher: zero is PASS; otherwise the top halfword

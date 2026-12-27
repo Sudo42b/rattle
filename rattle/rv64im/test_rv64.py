@@ -45,11 +45,11 @@ class FirmwareTests(WordCases, unittest.TestCase):
                 peak, count = self.check((rv64.HERE / f"examples/{name}.rt").read_text(), expected)
                 self.check_raw_boot(expected, peak, count)
 
-    def check_raw_boot(self, expected, peak, count, word=None):
+    def check_raw_boot(self, expected, peak, count, word=None, size=4):
         # Bypass the ELF loader, one instruction per translation block. QEMU
         # may still retire parking jumps while the finisher shuts it down.
         cmd = [
-            *rv64.QEMU, *rv64.boot_input(word, 4), "-accel", "tcg,one-insn-per-tb=on",
+            *rv64.QEMU, *rv64.boot_input(word, size), "-accel", "tcg,one-insn-per-tb=on",
             "-device", "loader,file=firmware.bin,addr=0x80000000,force-raw=on,cpu-num=0",
             "-d", "cpu,nochain", "-D", "trace.log",
         ]
@@ -279,15 +279,15 @@ class FirmwareTests(WordCases, unittest.TestCase):
         self.build(gray, "--input", "0", "--max-stack", str(stack - 1), error=f"stack bound {stack}")
         self.build(gray, "--input", "0", "--max-instructions", str(count - 1), error=f"instruction bound {count}")
 
-    def certify(self, source, expected, samples):
-        """Prove a program for every u32, then compare samples with a Python function."""
+    def certify(self, source, expected, samples, size=4):
+        """Prove a program for every u32 or u64, then compare samples with a Python function."""
         for i, x in enumerate(samples):
             if i == 0:
-                message = self.build(source, "--input32", str(x), "--expect", str(expected(x)), "--run")
+                message = self.build(source, f"--input{size * 8}", str(x), "--expect", str(expected(x)), "--run")
                 stats = re.search(r"(\d+) bytes of stack, (\d+) instructions", message)
-                self.check_raw_boot(expected(x), *map(int, stats.groups()), x)
+                self.check_raw_boot(expected(x), *map(int, stats.groups()), x, size)
             else:
-                rv64.emulate(self.out, expected(x), x, 4)
+                rv64.emulate(self.out, expected(x), x, size)
 
     def test_word_image_and_proof_are_independent_of_the_sample(self):
         source = (EXAMPLES / "high_byte.rt").read_text()
@@ -421,6 +421,69 @@ class FirmwareTests(WordCases, unittest.TestCase):
         module.write_text(changed)
         with self.assertRaisesRegex(rv64.Error, "in `mir`|in `machine`"):
             rv64.antt(proof, "check", rv64.MODULE)
+
+    LONGS = [0x89abcdef01234567, 0, 1, 255, 2**32 - 1, 2**32, 2**63 - 1, 2**63, 2**64 - 1]
+
+    def test_long_input_covers_every_u64(self):
+        for body, expected in [
+            ("(x >> 56) as u8", lambda x: x >> 56),
+            ("((!x) >> 56) as u8", lambda x: 255 - (x >> 56)),
+            ("(x / 0x8000000000000000) as u8", lambda x: x >> 63),
+            ("(x % 251) as u8", lambda x: x % 251),
+            ("((x << 32) >> 56) as u8", lambda x: x >> 24 & 255),
+            ("((x >> 32) as u32 >> 24) as u8", lambda x: x >> 56),
+            ("(x as usize >> 56) as u8", lambda x: x >> 56),
+            ("if x < 100 { x as u8 } else { 100 }", lambda x: min(x, 100)),
+            ("if x >= 0x8000000000000000 { ((x - 0x8000000000000000) >> 56) as u8 } else { 7 }",
+             lambda x: x - 2**63 >> 56 if x >> 63 else 7),
+            ("if x == 0x100000000 { 1 } else { 0 }", lambda x: int(x == 2**32)),
+        ]:
+            with self.subTest(body=body):
+                self.certify("fn main(x: u64) -> u8 { " + body + " }", expected, self.LONGS, 8)
+
+    def test_long_input_in_memory_calls_and_contracts(self):
+        for source, expected in [
+            ("""fn top(n: &u64) -> u8 { (*n >> 56) as u8 }
+                fn main(x: u64) -> u8 { top(&x) }""", lambda x: x >> 56),
+            ("""struct Pair { a: u32, b: u64 }
+                fn swap(p: Pair) -> Pair { Pair { a: (p.b >> 32) as u32, b: p.a as u64 } }
+                fn main(x: u64) -> u8 { let p = swap(Pair { a: (x & 255) as u32, b: x }); (p.a >> 24) as u8 ^ p.b as u8 }""",
+             lambda x: x >> 56 ^ x & 255),
+            ("""fn main(x: u64) -> u8 { let a = [10u8, 20, 30, 40]; a[(x >> 62) as usize] }""",
+             lambda x: 10 * (x >> 62) + 10),
+            ("""fn main(x: u64) -> u8 ensures { result ≡ min x 255 } { if x > 255 { 255 } else { x as u8 } }""",
+             lambda x: min(x, 255)),
+        ]:
+            with self.subTest(source=source):
+                self.certify(source, expected, self.LONGS, 8)
+
+    def test_long_input_refusals_and_changed_certificates(self):
+        for source, flag, error in [
+            ("fn main(x: u32) -> u8 { 0 }", "--input64", "expected fn main(input: u64)"),
+            ("fn main(x: u64) -> u8 { 0 }", "--input32", "expected fn main(input: u32)"),
+            ("fn main(x: u64) -> u8 { (x + 1 >> 63) as u8 }", "--input64", "plus without overflow"),
+            ("fn main(x: u64) -> u8 { (x >> 55 & 511) as u8 }", "--input64", "cannot prove u8 cast"),
+            ("fn main(x: u64) -> u8 { (x as u32 >> 31) as u8 }", "--input64", "cannot prove u32 cast"),
+            ("fn main(x: u64) -> u8 ensures { result ≡ 0 } { (x >> 63) as u8 }", "--input64", "in `contract`"),
+        ]:
+            with self.subTest(source=source):
+                self.build(source, flag, "0", error=error)
+        self.build("fn main(x: u64) -> u8 { (x >> 63) as u8 }", "--input64", "0", "--expect", "0")
+        module = self.out / "proof" / rv64.MODULE
+        original = module.read_text()
+        # Zero agrees with the program below 2^63. A proof for fewer inputs
+        # than all of them must not pass for one of all.
+        for pattern, changed, failed in [
+            (r"answer x =.*?\n\n", "answer x = 0\n\n", "in `mir`|in `machine`"),
+            (r"v0 = U\.input x hx", "v0 = U.literal 0 omega", "Lib.antt"),
+            (r"\(hx : x < registers\)", "(hx : x < modulus)", "Lib.antt"),
+        ]:
+            with self.subTest(changed=changed):
+                text = re.sub(pattern, lambda _: changed, original, flags=re.S)
+                self.assertNotEqual(text, original)
+                module.write_text(text)
+                with self.assertRaisesRegex(rv64.Error, failed):
+                    rv64.antt(self.out / "proof", "check", rv64.MODULE)
 
     def test_word_certificate_checks_each_path_and_bound(self):
         self.build((EXAMPLES / "clamp.rt").read_text(), "--input32", "0", "--expect", "0")

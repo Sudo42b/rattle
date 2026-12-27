@@ -1,6 +1,6 @@
 -- RV32IM, little-endian ILP32. No supervisor, MMU, threads or interrupts.
 from Prim.Native.Nat use ℕ
-pub from RattleEmbedded.Entry use Entry, byte_input, closed, word_input
+pub from RattleEmbedded.Entry use Entry, byte_input, closed, long_input, word_input
 from RattleLanguage.Target use Target, bits32
 use RattleEmbedded.Layout as Layout
 from native.Bool use eqb

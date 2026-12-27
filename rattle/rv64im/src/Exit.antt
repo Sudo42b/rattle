@@ -31,6 +31,10 @@ wider h = omega
 abbrev pub input : (n : ℕ) → n < modulus → Encoded (held n)
 input n h = record { bits = sext 32 (n % modulus) % registers; same = omega; fits = omega }
 
+-- LD of a u64 input at boot.
+abbrev pub input_long : (n : ℕ) → n < registers → Encoded n
+input_long n h = record { bits = n % registers % registers; same = omega; fits = h }
+
 -- ADDIW after an instruction that left the form of `n` in t0.
 abbrev pub result : (n : ℕ) → n < modulus → Encoded (held n)
 result n h = record {

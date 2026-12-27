@@ -1,2 +1,9 @@
+from RattleLanguage.Target use PointerSize, bits32, bits64
+
 pub data Entry : Type 0 where
-  closed byte_input word_input : Entry
+  closed byte_input word_input long_input : Entry
+
+-- The entry that takes one integer of the given width, for every value of it.
+abbrev pub integer_input : PointerSize → Entry
+integer_input bits32 = word_input
+integer_input bits64 = long_input

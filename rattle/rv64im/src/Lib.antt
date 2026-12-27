@@ -34,6 +34,7 @@ pub mod Usize
 pub mod Invert
 pub use RattleEmbedded.Plan
 pub mod Words
+pub mod Longs
 pub mod Budget
 pub mod Verify
 pub mod Inputs
