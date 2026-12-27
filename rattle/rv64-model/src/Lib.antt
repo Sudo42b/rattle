@@ -1,0 +1,14 @@
+-- The RV64IM instructions that Rattle's bare-metal backend emits, after the
+-- official Sail model. `README.md` gives the revision and what is left out.
+pub mod Bits
+pub mod Syntax
+pub mod Encode
+pub mod Decode
+pub mod Program
+pub mod Execute
+pub mod Run
+pub mod Unfold
+pub mod Subset
+pub mod Fields
+pub mod RoundTrip
+pub mod Complete

@@ -1,0 +1,48 @@
+-- Which instructions the theorems are about: every one whose operands fit
+-- their fields, except the few words that Sail reads as something else.
+from Prim.Native.Nat use ℕ, ◌%◌
+from SailRV64.Decode use elsewhere
+from SailRV64.Syntax use
+    ADDIW, BTYPE, DIV, DIVW, FENCE, ITYPE, Instruction, JAL, JALR, LOAD, MUL, MULW, REM, REMW,
+    RTYPE, RTYPEW, SHIFTIOP, SHIFTIWOP, STORE, UTYPE, Width, double
+from native.Bool use eqb, ltb
+from std.Bool use Bool, false, not, true, ◌&&◌
+
+abbrev reg : ℕ → Bool
+reg r = ltb r 32
+
+abbrev regs3 : (a b c : ℕ) → Bool
+regs3 a b c = reg a && reg b && reg c
+
+abbrev imm12 : (imm rs1 rd : ℕ) → Bool
+imm12 imm rs1 rd = ltb imm 4096 && reg rs1 && reg rd
+
+-- `valid_load_encdec`
+abbrev loads : Bool → Width → Bool
+loads true double = false
+loads _ _ = true
+
+-- The types of the operands in Sail. The offset of a jump has no bit 0 there.
+abbrev pub in_range : Instruction → Bool
+in_range (UTYPE imm rd _) = ltb imm 1048576 && reg rd
+in_range (JAL imm rd) = ltb imm 2097152 && eqb (imm % 2) 0 && reg rd
+in_range (JALR imm rs1 rd) = imm12 imm rs1 rd
+in_range (BTYPE imm rs2 rs1 _) = ltb imm 8192 && eqb (imm % 2) 0 && reg rs2 && reg rs1
+in_range (ITYPE imm rs1 rd _) = imm12 imm rs1 rd
+in_range (SHIFTIOP shamt rs1 rd _) = ltb shamt 64 && reg rs1 && reg rd
+in_range (RTYPE rs2 rs1 rd _) = regs3 rs2 rs1 rd
+in_range (LOAD imm rs1 rd is_unsigned width) = imm12 imm rs1 rd && loads is_unsigned width
+in_range (STORE imm rs2 rs1 _) = imm12 imm rs2 rs1
+in_range (ADDIW imm rs1 rd) = imm12 imm rs1 rd
+in_range (RTYPEW rs2 rs1 rd _) = regs3 rs2 rs1 rd
+in_range (SHIFTIWOP shamt rs1 rd _) = regs3 shamt rs1 rd
+in_range (FENCE fm pred succ rs rd) = ltb fm 16 && ltb pred 16 && ltb succ 16 && reg rs && reg rd
+in_range (MUL rs2 rs1 rd _) = regs3 rs2 rs1 rd
+in_range (DIV rs2 rs1 rd _) = regs3 rs2 rs1 rd
+in_range (REM rs2 rs1 rd _) = regs3 rs2 rs1 rd
+in_range (MULW rs2 rs1 rd) = regs3 rs2 rs1 rd
+in_range (DIVW rs2 rs1 rd _) = regs3 rs2 rs1 rd
+in_range (REMW rs2 rs1 rd _) = regs3 rs2 rs1 rd
+
+abbrev pub supported : Instruction → Bool
+supported i = in_range i && not (elsewhere i)

@@ -1,0 +1,60 @@
+-- What the decoder accepts, the encoder gives back. So no two words mean the
+-- same instruction, and `supported` is exactly what the decoder can return.
+from Prim.Native.Nat use ℕ, ◌<◌
+from SailRV64.Decode use decode, decode_fields, elsewhere, keep, when
+from SailRV64.Encode use Fields, encode, fields, join, split
+from SailRV64.Fields use Fit, join_split, split_fits
+from SailRV64.Subset use in_range, supported
+from SailRV64.Syntax use Instruction
+from std.Bool use Bool, false, not, true
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ (p : Fields) (fit : Fit p) (i : Instruction) (h : decode_fields p ≡ some i) where
+  opcode : (fields i).opcode ≡ p.opcode
+  opcode = grind_qf
+
+  rd : (fields i).rd ≡ p.rd
+  rd = grind_qf fit.rd
+
+  f3 : (fields i).f3 ≡ p.f3
+  f3 = grind_qf fit.f3
+
+  rs1 : (fields i).rs1 ≡ p.rs1
+  rs1 = grind_qf (fit.rs1, fit.f3)
+
+  rs2 : (fields i).rs2 ≡ p.rs2
+  rs2 = grind_qf (fit.rs2, fit.rs1, fit.f3)
+
+  f7 : (fields i).f7 ≡ p.f7
+  f7 = grind_qf only (fit.f7, fit.rs2, fit.rs1, fit.f3, fit.rd, h) steps 12800000
+
+  range : in_range i ≡ true
+  range = grind_qf (fit.f7, fit.rs2, fit.rs1, fit.f3, fit.rd)
+
+  same : fields i ≡ p
+  same =
+      λ j. record { f7 = f7 j; rs2 = rs2 j; rs1 = rs1 j; f3 = f3 j; rd = rd j; opcode = opcode j }
+
+unkeep : (m : Option Instruction) (i : Instruction)
+    → keep m ≡ some i
+    → (m ≡ some i) × (elsewhere i ≡ false)
+unkeep none i h = absurd grind
+unkeep (some k) i h = go (elsewhere k) refl h
+  where
+    go : (b : Bool)
+        → elsewhere k ≡ b
+        → when (not b) k ≡ some i
+        → (some k ≡ some i) × (elsewhere i ≡ false)
+    go true _ e = absurd grind
+    go false kept e = (e, let same : k ≡ i = cc in rw (sym same) kept)
+
+pub encode_decode : (w : ℕ)
+    → w < 4294967296
+    → (i : Instruction) → decode w ≡ some i
+    → (encode i ≡ w) × (supported i ≡ true)
+unfolding decode encode
+encode_decode w small i h =
+    let r = unkeep (decode_fields (split w)) i h in
+    let q = range (split w) (split_fits w) i r.0 in
+    (ap join (same (split w) (split_fits w) i r.0) ∙ join_split w small, rw (q, r.1) refl)

@@ -1,0 +1,620 @@
+-- The decoder and the encoder are inverse to each other on `supported`.
+from Prim.Native.Nat use ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌
+from SailRV64.Decode use apply, decode, decode_fields, elsewhere, keep, sop_of
+from SailRV64.Encode use encode, fields
+from SailRV64.Fields use Fit, join_fits, split_join
+from SailRV64.Subset use in_range, supported
+from SailRV64.Syntax use
+    ADD, ADDI, ADDIW, ADDW, AND, ANDI, AUIPC, BEQ, BGE, BGEU, BLT, BLTU, BNE, BTYPE, DIV, DIVW,
+    FENCE, ITYPE, Instruction, JAL, JALR, LOAD, LUI, MUL, MULW, OR, ORI, REM, REMW, RTYPE, RTYPEW,
+    SHIFTIOP, SHIFTIWOP, SLL, SLLI, SLLIW, SLLW, SLT, SLTI, SLTIU, SLTU, SRA, SRAI, SRAIW, SRAW,
+    SRL, SRLI, SRLIW, SRLW, STORE, SUB, SUBW, UTYPE, XOR, XORI, byte, double, half, high_mixed,
+    high_signed, high_unsigned, low_signed, word
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+both : (a b : Bool) → (a && not b) ≡ true → (a ≡ true) × (b ≡ false)
+both true false h = (refl, refl)
+both true true h = (refl, grind)
+both false b h = (h, grind)
+
+pub fits : (i : Instruction) → in_range i ≡ true → Fit (fields i)
+fits (UTYPE imm rd LUI) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (UTYPE imm rd AUIPC) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (JAL imm rd) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (JALR imm rs1 rd) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (BTYPE imm rs2 rs1 BEQ) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (BTYPE imm rs2 rs1 BNE) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (BTYPE imm rs2 rs1 BLT) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (BTYPE imm rs2 rs1 BGE) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (BTYPE imm rs2 rs1 BLTU) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (BTYPE imm rs2 rs1 BGEU) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (ITYPE imm rs1 rd ADDI) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (ITYPE imm rs1 rd SLTI) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (ITYPE imm rs1 rd SLTIU) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (ITYPE imm rs1 rd XORI) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (ITYPE imm rs1 rd ORI) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (ITYPE imm rs1 rd ANDI) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (SHIFTIOP shamt rs1 rd SLLI) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (SHIFTIOP shamt rs1 rd SRLI) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (SHIFTIOP shamt rs1 rd SRAI) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (RTYPE rs2 rs1 rd ADD) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (RTYPE rs2 rs1 rd SUB) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (RTYPE rs2 rs1 rd SLL) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (RTYPE rs2 rs1 rd SLT) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (RTYPE rs2 rs1 rd SLTU) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (RTYPE rs2 rs1 rd XOR) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (RTYPE rs2 rs1 rd SRL) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (RTYPE rs2 rs1 rd SRA) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (RTYPE rs2 rs1 rd OR) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (RTYPE rs2 rs1 rd AND) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (LOAD imm rs1 rd false byte) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (LOAD imm rs1 rd true byte) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (LOAD imm rs1 rd false half) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (LOAD imm rs1 rd true half) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (LOAD imm rs1 rd false word) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (LOAD imm rs1 rd true word) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (LOAD imm rs1 rd false double) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (LOAD imm rs1 rd true double) r = absurd grind
+fits (STORE imm rs2 rs1 byte) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (STORE imm rs2 rs1 half) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (STORE imm rs2 rs1 word) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (STORE imm rs2 rs1 double) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (ADDIW imm rs1 rd) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (RTYPEW rs2 rs1 rd ADDW) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (RTYPEW rs2 rs1 rd SUBW) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (RTYPEW rs2 rs1 rd SLLW) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (RTYPEW rs2 rs1 rd SRLW) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (RTYPEW rs2 rs1 rd SRAW) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (SHIFTIWOP shamt rs1 rd SLLIW) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (SHIFTIWOP shamt rs1 rd SRLIW) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (SHIFTIWOP shamt rs1 rd SRAIW) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (FENCE fm pred succ rs rd) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (MUL rs2 rs1 rd low_signed) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (MUL rs2 rs1 rd high_signed) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (MUL rs2 rs1 rd high_mixed) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (MUL rs2 rs1 rd high_unsigned) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (DIV rs2 rs1 rd false) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (DIV rs2 rs1 rd true) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (REM rs2 rs1 rd false) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (REM rs2 rs1 rd true) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (DIVW rs2 rs1 rd false) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (DIVW rs2 rs1 rd true) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (REMW rs2 rs1 rd false) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (REMW rs2 rs1 rd true) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+fits (MULW rs2 rs1 rd) r = record {
+  f7 = grind;
+  rs2 = grind;
+  rs1 = grind;
+  f3 = grind;
+  rd = grind;
+  opcode = grind;
+}
+
+pub reads : (i : Instruction) → in_range i ≡ true → decode_fields (fields i) ≡ some i
+reads (UTYPE imm rd LUI) r = ap (λ n. some (UTYPE n rd LUI)) omega
+reads (UTYPE imm rd AUIPC) r = ap (λ n. some (UTYPE n rd AUIPC)) omega
+reads (JAL imm rd) r = ap (λ n. some (JAL n rd)) grind
+reads (JALR imm rs1 rd) r = ap (λ n. some (JALR n rs1 rd)) omega
+reads (BTYPE imm rs2 rs1 BEQ) r = ap (λ n. some (BTYPE n rs2 rs1 BEQ)) grind
+reads (BTYPE imm rs2 rs1 BNE) r = ap (λ n. some (BTYPE n rs2 rs1 BNE)) grind
+reads (BTYPE imm rs2 rs1 BLT) r = ap (λ n. some (BTYPE n rs2 rs1 BLT)) grind
+reads (BTYPE imm rs2 rs1 BGE) r = ap (λ n. some (BTYPE n rs2 rs1 BGE)) grind
+reads (BTYPE imm rs2 rs1 BLTU) r = ap (λ n. some (BTYPE n rs2 rs1 BLTU)) grind
+reads (BTYPE imm rs2 rs1 BGEU) r = ap (λ n. some (BTYPE n rs2 rs1 BGEU)) grind
+reads (ITYPE imm rs1 rd ADDI) r = ap (λ n. some (ITYPE n rs1 rd ADDI)) omega
+reads (ITYPE imm rs1 rd SLTI) r = ap (λ n. some (ITYPE n rs1 rd SLTI)) omega
+reads (ITYPE imm rs1 rd SLTIU) r = ap (λ n. some (ITYPE n rs1 rd SLTIU)) omega
+reads (ITYPE imm rs1 rd XORI) r = ap (λ n. some (ITYPE n rs1 rd XORI)) omega
+reads (ITYPE imm rs1 rd ORI) r = ap (λ n. some (ITYPE n rs1 rd ORI)) omega
+reads (ITYPE imm rs1 rd ANDI) r = ap (λ n. some (ITYPE n rs1 rd ANDI)) omega
+reads (SHIFTIOP shamt rs1 rd SLLI) r =
+    let high : (0 + shamt / 32) / 2 ≡ 0 = grind in
+    let low : (0 + shamt / 32) % 2 * 32 + shamt % 32 ≡ shamt = grind in
+    ap (λ n. apply (SHIFTIOP ((0 + shamt / 32) % 2 * 32 + shamt % 32) rs1 rd) (sop_of n 1)) high
+    ∙ ap (λ n. some (SHIFTIOP n rs1 rd SLLI)) low
+reads (SHIFTIOP shamt rs1 rd SRLI) r =
+    let high : (0 + shamt / 32) / 2 ≡ 0 = grind in
+    let low : (0 + shamt / 32) % 2 * 32 + shamt % 32 ≡ shamt = grind in
+    ap (λ n. apply (SHIFTIOP ((0 + shamt / 32) % 2 * 32 + shamt % 32) rs1 rd) (sop_of n 5)) high
+    ∙ ap (λ n. some (SHIFTIOP n rs1 rd SRLI)) low
+reads (SHIFTIOP shamt rs1 rd SRAI) r =
+    let high : (32 + shamt / 32) / 2 ≡ 16 = grind in
+    let low : (32 + shamt / 32) % 2 * 32 + shamt % 32 ≡ shamt = grind in
+    ap (λ n. apply (SHIFTIOP ((32 + shamt / 32) % 2 * 32 + shamt % 32) rs1 rd) (sop_of n 5)) high
+    ∙ ap (λ n. some (SHIFTIOP n rs1 rd SRAI)) low
+reads (RTYPE rs2 rs1 rd ADD) r = refl
+reads (RTYPE rs2 rs1 rd SUB) r = refl
+reads (RTYPE rs2 rs1 rd SLL) r = refl
+reads (RTYPE rs2 rs1 rd SLT) r = refl
+reads (RTYPE rs2 rs1 rd SLTU) r = refl
+reads (RTYPE rs2 rs1 rd XOR) r = refl
+reads (RTYPE rs2 rs1 rd SRL) r = refl
+reads (RTYPE rs2 rs1 rd SRA) r = refl
+reads (RTYPE rs2 rs1 rd OR) r = refl
+reads (RTYPE rs2 rs1 rd AND) r = refl
+reads (LOAD imm rs1 rd false byte) r = ap (λ n. some (LOAD n rs1 rd false byte)) omega
+reads (LOAD imm rs1 rd true byte) r = ap (λ n. some (LOAD n rs1 rd true byte)) omega
+reads (LOAD imm rs1 rd false half) r = ap (λ n. some (LOAD n rs1 rd false half)) omega
+reads (LOAD imm rs1 rd true half) r = ap (λ n. some (LOAD n rs1 rd true half)) omega
+reads (LOAD imm rs1 rd false word) r = ap (λ n. some (LOAD n rs1 rd false word)) omega
+reads (LOAD imm rs1 rd true word) r = ap (λ n. some (LOAD n rs1 rd true word)) omega
+reads (LOAD imm rs1 rd false double) r = ap (λ n. some (LOAD n rs1 rd false double)) omega
+reads (LOAD imm rs1 rd true double) r = absurd grind
+reads (STORE imm rs2 rs1 byte) r = ap (λ n. some (STORE n rs2 rs1 byte)) omega
+reads (STORE imm rs2 rs1 half) r = ap (λ n. some (STORE n rs2 rs1 half)) omega
+reads (STORE imm rs2 rs1 word) r = ap (λ n. some (STORE n rs2 rs1 word)) omega
+reads (STORE imm rs2 rs1 double) r = ap (λ n. some (STORE n rs2 rs1 double)) omega
+reads (ADDIW imm rs1 rd) r = ap (λ n. some (ADDIW n rs1 rd)) omega
+reads (RTYPEW rs2 rs1 rd ADDW) r = refl
+reads (RTYPEW rs2 rs1 rd SUBW) r = refl
+reads (RTYPEW rs2 rs1 rd SLLW) r = refl
+reads (RTYPEW rs2 rs1 rd SRLW) r = refl
+reads (RTYPEW rs2 rs1 rd SRAW) r = refl
+reads (SHIFTIWOP shamt rs1 rd SLLIW) r = refl
+reads (SHIFTIWOP shamt rs1 rd SRLIW) r = refl
+reads (SHIFTIWOP shamt rs1 rd SRAIW) r = refl
+reads (FENCE fm pred succ rs rd) r =
+    let a : (fm * 8 + pred / 2) / 8 ≡ fm = grind in
+    let b : (fm * 8 + pred / 2) % 8 * 2 + (pred % 2 * 16 + succ) / 16 ≡ pred = grind in
+    let c : (pred % 2 * 16 + succ) % 16 ≡ succ = grind in λ i. some (FENCE (a i) (b i) (c i) rs rd)
+reads (MUL rs2 rs1 rd low_signed) r = refl
+reads (MUL rs2 rs1 rd high_signed) r = refl
+reads (MUL rs2 rs1 rd high_mixed) r = refl
+reads (MUL rs2 rs1 rd high_unsigned) r = refl
+reads (DIV rs2 rs1 rd false) r = refl
+reads (DIV rs2 rs1 rd true) r = refl
+reads (REM rs2 rs1 rd false) r = refl
+reads (REM rs2 rs1 rd true) r = refl
+reads (DIVW rs2 rs1 rd false) r = refl
+reads (DIVW rs2 rs1 rd true) r = refl
+reads (REMW rs2 rs1 rd false) r = refl
+reads (REMW rs2 rs1 rd true) r = refl
+reads (MULW rs2 rs1 rd) r = refl
+
+pub decode_encode : (i : Instruction) → supported i ≡ true → decode (encode i) ≡ some i
+unfolding decode encode
+decode_encode i h =
+    let p = both (in_range i) (elsewhere i) h in
+    ap (λ q. keep (decode_fields q)) (split_join (fields i) (fits i p.0))
+    ∙ ap keep (reads i p.0)
+    ∙ rw p.1 refl
+
+pub encode_fits : (i : Instruction) → supported i ≡ true → encode i < 4294967296
+unfolding encode
+encode_fits i h = join_fits (fields i) (fits i (both (in_range i) (elsewhere i) h).0)

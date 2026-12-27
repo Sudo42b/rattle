@@ -10,7 +10,7 @@
 | 생성 모듈 수 | 130개 `.lean` 파일, 156,233줄, 16 MB | `ls`, `wc -l`, `du -sh` |
 | Lean 버전 | `leanprover/lean4:v4.29.0` | 생성된 `lean-toolchain` |
 | 의존 패키지 | `Sail`, `git = "https://github.com/rems-project/lean-sail"`, `rev = "v6"` | 생성된 `lakefile.toml` |
-| `v6`가 가리키는 커밋 | `9339819b05c539edf6fcf8f05829239759550ecb` | `lake update` 출력 |
+| `v6` 태그 객체 (커밋은 `c816ea7ad03cce98d51acee252540fd4215fede8`) | `9339819b05c539edf6fcf8f05829239759550ecb` | `lake update` 출력 |
 | 빌드 옵션 | `moreLeanArgs = ["--tstack=400000"]`, `moreLeancArgs = ["-fbracket-depth=500"]` | 생성된 `lakefile.toml` |
 
 ## 효과(monad)

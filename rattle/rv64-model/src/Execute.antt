@@ -1,0 +1,188 @@
+-- `execute`, clause by clause, and one turn of `run_hart_active`.
+-- `zca` is `currentlyEnabled(Ext_Zca)`.
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌-◌, ◌/◌, ◌^◌
+from SailRV64.Bits use
+    add_bits, bool_to_bits, quot_round_zero, rem_round_zero, shift_left, shift_right,
+    shift_right_arith, sign_extend, signed, signed_less, slice, sub_bits, to_bits, truncate, xlen
+from SailRV64.Decode use decode
+from SailRV64.Program use
+    Program, Stop, X, barrier, fault, fetch, misaligned, read_memory, read_next_pc, read_pc,
+    request, ret, set_X, stop, undecoded, write_memory, write_next_pc, write_pc, ◌>>=◌, ◌>>◌
+from SailRV64.Syntax use
+    ADD, ADDI, ADDIW, ADDW, AND, ANDI, AUIPC, BEQ, BGE, BGEU, BLT, BLTU, BNE, BTYPE, Bop, DIV, DIVW,
+    FENCE, ITYPE, Instruction, Iop, JAL, JALR, LOAD, LUI, MUL, MULW, MulOp, OR, ORI, REM, REMW,
+    RTYPE, RTYPEW, Rop, Ropw, SHIFTIOP, SHIFTIWOP, SLL, SLLI, SLLIW, SLLW, SLT, SLTI, SLTIU, SLTU,
+    SRA, SRAI, SRAIW, SRAW, SRL, SRLI, SRLIW, SRLW, STORE, SUB, SUBW, Sop, Sopw, UTYPE, Width, XOR,
+    XORI, byte, double, half, high_mixed, high_signed, high_unsigned, low_signed, word
+from native.Bool use eqb, leb, ltb
+use native.Int as Z
+from native.Int use of_nat, ℤ
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+
+abbrev sext12 : ℕ → ℕ
+sext12 = sign_extend 12 xlen
+
+abbrev sext32 : ℕ → ℕ
+sext32 = sign_extend 32 xlen
+
+abbrev pub bytes : Width → ℕ
+bytes byte = 1
+bytes half = 2
+bytes word = 4
+bytes double = 8
+
+unfoldable pub jump_to : (zca : Bool) (target : ℕ) → Program Unit
+jump_to zca target =
+    cond (eqb (slice target 1 1) 1 && not zca) (stop (misaligned target))
+      (request (write_next_pc target))
+
+unfoldable pub iop_value : Iop → (a immext : ℕ) → ℕ
+iop_value ADDI a b = add_bits xlen a b
+iop_value SLTI a b = bool_to_bits (signed_less xlen a b)
+iop_value SLTIU a b = bool_to_bits (ltb a b)
+iop_value ANDI a b = bit_and a b
+iop_value ORI a b = bit_or a b
+iop_value XORI a b = bit_xor a b
+
+unfoldable pub sop_value : Sop → (a shamt : ℕ) → ℕ
+sop_value SLLI a k = shift_left xlen a k
+sop_value SRLI a k = shift_right a k
+sop_value SRAI a k = shift_right_arith xlen a k
+
+unfoldable pub rop_value : Rop → (a b : ℕ) → ℕ
+rop_value ADD a b = add_bits xlen a b
+rop_value SLT a b = bool_to_bits (signed_less xlen a b)
+rop_value SLTU a b = bool_to_bits (ltb a b)
+rop_value AND a b = bit_and a b
+rop_value OR a b = bit_or a b
+rop_value XOR a b = bit_xor a b
+rop_value SLL a b = shift_left xlen a (slice b 0 6)
+rop_value SRL a b = shift_right a (slice b 0 6)
+rop_value SUB a b = sub_bits xlen a b
+rop_value SRA a b = shift_right_arith xlen a (slice b 0 6)
+
+unfoldable pub ropw_value : Ropw → (a b : ℕ) → ℕ
+ropw_value ADDW a b = add_bits 32 a b
+ropw_value SUBW a b = sub_bits 32 a b
+ropw_value SLLW a b = shift_left 32 a (slice b 0 5)
+ropw_value SRLW a b = shift_right a (slice b 0 5)
+ropw_value SRAW a b = shift_right_arith 32 a (slice b 0 5)
+
+unfoldable pub sopw_value : Sopw → (a shamt : ℕ) → ℕ
+sopw_value SLLIW a k = shift_left 32 a k
+sopw_value SRLIW a k = shift_right a k
+sopw_value SRAIW a k = shift_right_arith 32 a k
+
+unfoldable pub taken : Bop → (a b : ℕ) → Bool
+taken BEQ a b = eqb a b
+taken BNE a b = not (eqb a b)
+taken BLT a b = signed_less xlen a b
+taken BGE a b = not (signed_less xlen a b)
+taken BLTU a b = ltb a b
+taken BGEU a b = leb b a
+
+-- `mult_to_bits_half`
+unfoldable pub mul_value : MulOp → (a b : ℕ) → ℕ
+mul_value low_signed a b = slice (to_bits 128 (signed xlen a Z.* signed xlen b)) 0 64
+mul_value high_signed a b = slice (to_bits 128 (signed xlen a Z.* signed xlen b)) 64 64
+mul_value high_mixed a b = slice (to_bits 128 (signed xlen a Z.* of_nat b)) 64 64
+mul_value high_unsigned a b = slice (to_bits 128 (of_nat a Z.* of_nat b)) 64 64
+
+abbrev integer : (width : ℕ) (is_unsigned : Bool) → ℕ → ℤ
+integer width is_unsigned n = cond is_unsigned (of_nat n) (signed width n)
+
+unfoldable pub div_value : (width : ℕ) (is_unsigned : Bool) (a b : ℕ) → ℕ
+div_value width is_unsigned a b =
+    let x = integer width is_unsigned a in
+    let y = integer width is_unsigned b in
+    let limit = of_nat (2 ^ (width - 1)) in
+    let quotient = cond (Z.eqb y (of_nat 0)) (Z.neg (of_nat 1)) (quot_round_zero x y) in
+    -- signed overflow
+    to_bits width (cond (not is_unsigned && Z.leb limit quotient) (Z.neg limit) quotient)
+
+unfoldable pub rem_value : (width : ℕ) (is_unsigned : Bool) (a b : ℕ) → ℕ
+rem_value width is_unsigned a b =
+    let x = integer width is_unsigned a in
+    let y = integer width is_unsigned b in
+    to_bits width (cond (Z.eqb y (of_nat 0)) x (rem_round_zero x y))
+
+unfoldable pub mulw_value : (a b : ℕ) → ℕ
+mulw_value a b = to_bits 32 (signed 32 a Z.* signed 32 b)
+
+-- `X(rd) = f(X(rs1))` and `X(rd) = f(X(rs1), X(rs2))`
+abbrev unary : (rs1 rd : ℕ) → (ℕ → ℕ) → Program Unit
+unary rs1 rd f = do a ← X rs1; set_X rd (f a)
+
+abbrev binary : (rs2 rs1 rd : ℕ) → (ℕ → ℕ → ℕ) → Program Unit
+binary rs2 rs1 rd f = do a ← X rs1; b ← X rs2; set_X rd (f a b)
+
+-- The same on the low words, with the result sign-extended
+abbrev binary_word : (rs2 rs1 rd : ℕ) → (ℕ → ℕ → ℕ) → Program Unit
+binary_word rs2 rs1 rd f = binary rs2 rs1 rd λ a b. sext32 (f (truncate 32 a) (truncate 32 b))
+
+abbrev extend_value : (is_unsigned : Bool) (width : Width) → ℕ → ℕ
+extend_value is_unsigned width n = cond is_unsigned n (sign_extend (bytes width * 8) xlen n)
+
+abbrev pub or_stop : {A : Type 0} → Stop → Option A → (A → Program Unit) → Program Unit
+or_stop reason none _ = stop reason
+or_stop _ (some x) k = k x
+
+unfoldable pub execute : (zca : Bool) → Instruction → Program Unit
+execute _ (UTYPE imm rd LUI) = set_X rd (sext32 (imm * 4096))
+execute _ (UTYPE imm rd AUIPC) = do
+  pc ← request read_pc
+  set_X rd (add_bits xlen pc (sext32 (imm * 4096)))
+execute zca (JAL imm rd) = do
+  link ← request read_next_pc
+  pc ← request read_pc
+  jump_to zca (add_bits xlen pc (sign_extend 21 xlen imm))
+  set_X rd link
+execute zca (JALR imm rs1 rd) = do
+  link ← request read_next_pc
+  a ← X rs1
+  jump_to zca (add_bits xlen a (sext12 imm) / 2 * 2)
+  set_X rd link
+execute zca (BTYPE imm rs2 rs1 op) = do
+  a ← X rs1
+  b ← X rs2
+  cond (taken op a b)
+      (do pc ← request read_pc; jump_to zca (add_bits xlen pc (sign_extend 13 xlen imm))) (ret tt)
+execute _ (ITYPE imm rs1 rd op) = unary rs1 rd λ a. iop_value op a (sext12 imm)
+execute _ (SHIFTIOP shamt rs1 rd op) = unary rs1 rd λ a. sop_value op a shamt
+execute _ (RTYPE rs2 rs1 rd op) = binary rs2 rs1 rd (rop_value op)
+execute _ (LOAD imm rs1 rd is_unsigned width) = do
+  a ← X rs1
+  v ← request (read_memory (add_bits xlen a (sext12 imm)) (bytes width))
+  or_stop fault v λ v. set_X rd (extend_value is_unsigned width v)
+execute _ (STORE imm rs2 rs1 width) = do
+  v ← X rs2
+  a ← X rs1
+  ok ←
+      request
+        (write_memory (add_bits xlen a (sext12 imm)) (bytes width) (truncate (bytes width * 8) v))
+  cond ok (ret tt) (stop fault)
+execute _ (ADDIW imm rs1 rd) = unary rs1 rd λ a. sext32 (truncate 32 (add_bits xlen a (sext12 imm)))
+execute _ (RTYPEW rs2 rs1 rd op) = binary_word rs2 rs1 rd (ropw_value op)
+execute _ (SHIFTIWOP shamt rs1 rd op) =
+    unary rs1 rd λ a. sext32 (sopw_value op (truncate 32 a) shamt)
+-- FIOM is zero in Machine mode, so the sets are taken as they are.
+execute _ (FENCE _ pred succ _ _) =
+    cond (eqb (pred % 4) 0 || eqb (succ % 4) 0) (ret tt) (request (barrier (pred % 4) (succ % 4)))
+execute _ (MUL rs2 rs1 rd op) = binary rs2 rs1 rd (mul_value op)
+execute _ (DIV rs2 rs1 rd is_unsigned) = binary rs2 rs1 rd (div_value xlen is_unsigned)
+execute _ (REM rs2 rs1 rd is_unsigned) = binary rs2 rs1 rd (rem_value xlen is_unsigned)
+execute _ (MULW rs2 rs1 rd) = binary_word rs2 rs1 rd mulw_value
+execute _ (DIVW rs2 rs1 rd is_unsigned) = binary_word rs2 rs1 rd (div_value 32 is_unsigned)
+execute _ (REMW rs2 rs1 rd is_unsigned) = binary_word rs2 rs1 rd (rem_value 32 is_unsigned)
+
+-- One instruction with no interrupt pending, up to and with `tick_pc`.
+unfoldable pub step : (zca : Bool) → Program Unit
+step zca = do
+  pc ← request read_pc
+  fetched ← request (fetch pc)
+  or_stop fault fetched λ w. or_stop (undecoded w) (decode w) λ i. do
+    request (write_next_pc (add_bits xlen pc 4))
+    execute zca i
+    next ← request read_next_pc
+    request (write_pc next)

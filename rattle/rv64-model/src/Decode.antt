@@ -1,0 +1,154 @@
+-- `encdec` from a word to its instruction. Sail tries one bit pattern after
+-- another; here the six fields are cut out once and then compared.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌
+from SailRV64.Encode use Fields, split
+from SailRV64.Syntax use
+    ADD, ADDI, ADDIW, ADDW, AND, ANDI, AUIPC, BEQ, BGE, BGEU, BLT, BLTU, BNE, BTYPE, Bop, DIV, DIVW,
+    FENCE, ITYPE, Instruction, Iop, JAL, JALR, LOAD, LUI, MUL, MULW, OR, ORI, REM, REMW, RTYPE,
+    RTYPEW, Rop, Ropw, SHIFTIOP, SHIFTIWOP, SLL, SLLI, SLLIW, SLLW, SLT, SLTI, SLTIU, SLTU, SRA,
+    SRAI, SRAIW, SRAW, SRL, SRLI, SRLIW, SRLW, STORE, SUB, SUBW, Sop, Sopw, UTYPE, Width, XOR, XORI,
+    byte, double, half, high_mixed, high_signed, high_unsigned, low_signed, word
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Option use Option, none, some
+
+abbrev pub when : {A : Type 0} → Bool → A → Option A
+when b x = cond b (some x) none
+
+abbrev pub apply : {A B : Type 0} → (A → B) → Option A → Option B
+apply f none = none
+apply f (some x) = some (f x)
+
+abbrev pub or_else : {A : Type 0} → Option A → Option A → Option A
+or_else none y = y
+or_else (some x) _ = some x
+
+abbrev pub bop_of : ℕ → Option Bop
+bop_of f3 = cond (eqb f3 0b000) (some BEQ) (
+    cond (eqb f3 0b001) (some BNE) (
+      cond (eqb f3 0b100) (some BLT) (
+        cond (eqb f3 0b101) (some BGE)
+          (cond (eqb f3 0b110) (some BLTU) (when (eqb f3 0b111) BGEU)))))
+
+-- The other two values belong to shifts.
+abbrev pub iop_of : ℕ → Option Iop
+iop_of f3 = cond (eqb f3 0b000) (some ADDI) (
+    cond (eqb f3 0b010) (some SLTI) (
+      cond (eqb f3 0b011) (some SLTIU) (
+        cond (eqb f3 0b100) (some XORI)
+          (cond (eqb f3 0b110) (some ORI) (when (eqb f3 0b111) ANDI)))))
+
+-- `f6` is the function field above a six-bit shift amount.
+abbrev pub sop_of : (f6 f3 : ℕ) → Option Sop
+sop_of f6 f3 =
+    cond (eqb f6 0b000000) (cond (eqb f3 0b001) (some SLLI) (when (eqb f3 0b101) SRLI))
+      (when (eqb f6 0b010000 && eqb f3 0b101) SRAI)
+
+abbrev pub rop_of : (f7 f3 : ℕ) → Option Rop
+rop_of f7 f3 =
+    cond (eqb f7 0b0000000)
+      (cond (eqb f3 0b000) (some ADD) (
+        cond (eqb f3 0b001) (some SLL) (
+          cond (eqb f3 0b010) (some SLT) (
+            cond (eqb f3 0b011) (some SLTU) (
+              cond (eqb f3 0b100) (some XOR) (
+                cond (eqb f3 0b101) (some SRL)
+                  (cond (eqb f3 0b110) (some OR) (when (eqb f3 0b111) AND))))))))
+      (cond (eqb f7 0b0100000) (cond (eqb f3 0b000) (some SUB) (when (eqb f3 0b101) SRA)) none)
+
+abbrev pub ropw_of : (f7 f3 : ℕ) → Option Ropw
+ropw_of f7 f3 =
+    cond (eqb f7 0b0000000)
+      (cond (eqb f3 0b000) (some ADDW) (cond (eqb f3 0b001) (some SLLW) (when (eqb f3 0b101) SRLW)))
+      (cond (eqb f7 0b0100000) (cond (eqb f3 0b000) (some SUBW) (when (eqb f3 0b101) SRAW)) none)
+
+abbrev pub sopw_of : (f7 f3 : ℕ) → Option Sopw
+sopw_of f7 f3 =
+    cond (eqb f7 0b0000000) (cond (eqb f3 0b001) (some SLLIW) (when (eqb f3 0b101) SRLIW))
+      (when (eqb f7 0b0100000 && eqb f3 0b101) SRAIW)
+
+abbrev pub width_of : ℕ → Width
+width_of n = cond (eqb n 0) byte (cond (eqb n 1) half (cond (eqb n 2) word double))
+
+-- `funct7 = 1` of OP
+abbrev pub muldiv : (rs2 rs1 rd f3 : ℕ) → Instruction
+muldiv rs2 rs1 rd f3 = cond (eqb f3 0) (MUL rs2 rs1 rd low_signed) (
+    cond (eqb f3 1) (MUL rs2 rs1 rd high_signed) (
+      cond (eqb f3 2) (MUL rs2 rs1 rd high_mixed) (
+        cond (eqb f3 3) (MUL rs2 rs1 rd high_unsigned) (
+          cond (eqb f3 4) (DIV rs2 rs1 rd false) (
+            cond (eqb f3 5) (DIV rs2 rs1 rd true)
+              (cond (eqb f3 6) (REM rs2 rs1 rd false) (REM rs2 rs1 rd true)))))))
+
+-- `funct7 = 1` of OP-32
+abbrev pub muldivw : (rs2 rs1 rd f3 : ℕ) → Option Instruction
+muldivw rs2 rs1 rd f3 = cond (eqb f3 0) (some (MULW rs2 rs1 rd)) (
+    cond (eqb f3 4) (some (DIVW rs2 rs1 rd false)) (
+      cond (eqb f3 5) (some (DIVW rs2 rs1 rd true))
+        (cond (eqb f3 6) (some (REMW rs2 rs1 rd false)) (when (eqb f3 7) (REMW rs2 rs1 rd true)))))
+
+abbrev pub decode_fields : Fields → Option Instruction
+decode_fields p =
+    let f7 = p.f7 in
+    let rs2 = p.rs2 in
+    let rs1 = p.rs1 in
+    let f3 = p.f3 in
+    let rd = p.rd in
+    let opcode = p.opcode in
+    let imm = f7 * 32 + rs2 in
+    let upper = f7 * 8192 + rs2 * 256 + rs1 * 8 + f3 in
+    cond (eqb opcode 0b0110111) (some (UTYPE upper rd LUI)) (
+      cond (eqb opcode 0b0010111) (some (UTYPE upper rd AUIPC)) (
+        cond (eqb opcode 0b1101111)
+          (some (
+            JAL
+              (f7 / 64 * 1048576
+                + rs1 * 32768
+                + f3 * 4096
+                + rs2 % 2 * 2048
+                + f7 % 64 * 32
+                + rs2 / 2 * 2)
+              rd))
+          (cond (eqb opcode 0b1100111) (when (eqb f3 0) (JALR imm rs1 rd)) (
+            cond (eqb opcode 0b1100011)
+              (apply (BTYPE (f7 / 64 * 4096 + rd % 2 * 2048 + f7 % 64 * 32 + rd / 2 * 2) rs2 rs1)
+                (bop_of f3))
+              (cond (eqb opcode 0b0010011)
+                (or_else (apply (ITYPE imm rs1 rd) (iop_of f3))
+                  (apply (SHIFTIOP (f7 % 2 * 32 + rs2) rs1 rd) (sop_of (f7 / 2) f3)))
+                (cond (eqb opcode 0b0110011)
+                  (cond (eqb f7 1) (some (muldiv rs2 rs1 rd f3))
+                    (apply (RTYPE rs2 rs1 rd) (rop_of f7 f3)))
+                  (cond (eqb opcode 0b0000011)
+                    (when (not (eqb f3 7)) (LOAD imm rs1 rd (eqb (f3 / 4) 1) (width_of (f3 % 4))))
+                    (cond (eqb opcode 0b0100011)
+                      (when (ltb f3 4) (STORE (f7 * 32 + rd) rs2 rs1 (width_of f3)))
+                      (cond (eqb opcode 0b0011011)
+                        (cond (eqb f3 0) (some (ADDIW imm rs1 rd))
+                          (apply (SHIFTIWOP rs2 rs1 rd) (sopw_of f7 f3)))
+                        (cond (eqb opcode 0b0111011)
+                          (cond (eqb f7 1) (muldivw rs2 rs1 rd f3)
+                            (apply (RTYPEW rs2 rs1 rd) (ropw_of f7 f3)))
+                          (when (eqb opcode 0b0001111 && eqb f3 0)
+                            (FENCE (f7 / 8) (f7 % 8 * 2 + rs2 / 16) (rs2 % 16) rs1 rd))))))))))))
+
+-- Sail gives these words to another instruction, which it tries first:
+-- `lpad`, `prefetch.*`, `ntl.*`, `fence.tso` and `pause`. The first three
+-- depend on the configuration. The backend emits none of them.
+abbrev pub elsewhere : Instruction → Bool
+elsewhere (UTYPE _ rd AUIPC) = eqb rd 0
+elsewhere (ITYPE imm _ rd ORI) =
+    eqb rd 0 && (eqb (imm % 32) 0 || eqb (imm % 32) 1 || eqb (imm % 32) 3)
+elsewhere (RTYPE rs2 rs1 rd ADD) = eqb rd 0 && eqb rs1 0 && ltb 1 rs2 && ltb rs2 6
+elsewhere (FENCE fm pred succ rs rd) =
+    eqb rs 0
+    && eqb rd 0
+    && (eqb fm 8 && eqb pred 3 && eqb succ 3 || eqb fm 0 && eqb pred 1 && eqb succ 0)
+elsewhere _ = false
+
+abbrev pub keep : Option Instruction → Option Instruction
+keep none = none
+keep (some i) = when (not (elsewhere i)) i
+
+unfoldable pub decode : ℕ → Option Instruction
+decode w = keep (decode_fields (split w))

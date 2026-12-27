@@ -1,0 +1,54 @@
+-- `union instruction`, restricted to RV64I without system instructions and to M.
+-- Constructors and the order of their arguments are Sail's
+-- (`extensions/I/base_types.sail`, `base_insts.sail`, `extensions/M/`).
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool
+
+pub data Uop : Type 0 where
+  LUI AUIPC : Uop
+
+pub data Bop : Type 0 where
+  BEQ BNE BLT BGE BLTU BGEU : Bop
+
+pub data Iop : Type 0 where
+  ADDI SLTI SLTIU XORI ORI ANDI : Iop
+
+pub data Sop : Type 0 where
+  SLLI SRLI SRAI : Sop
+
+pub data Rop : Type 0 where
+  ADD SUB SLL SLT SLTU XOR SRL SRA OR AND : Rop
+
+pub data Ropw : Type 0 where
+  ADDW SUBW SLLW SRLW SRAW : Ropw
+
+pub data Sopw : Type 0 where
+  SLLIW SRLIW SRAIW : Sopw
+
+-- Sail has a record of a half and two signs here, and encodes four of them.
+pub data MulOp : Type 0 where
+  low_signed high_signed high_mixed high_unsigned : MulOp
+
+pub data Width : Type 0 where
+  byte half word double : Width
+
+pub data Instruction : Type 0 where
+  UTYPE : (imm rd : ℕ) (op : Uop) → Instruction
+  JAL : (imm rd : ℕ) → Instruction
+  JALR : (imm rs1 rd : ℕ) → Instruction
+  BTYPE : (imm rs2 rs1 : ℕ) (op : Bop) → Instruction
+  ITYPE : (imm rs1 rd : ℕ) (op : Iop) → Instruction
+  SHIFTIOP : (shamt rs1 rd : ℕ) (op : Sop) → Instruction
+  RTYPE : (rs2 rs1 rd : ℕ) (op : Rop) → Instruction
+  LOAD : (imm rs1 rd : ℕ) (is_unsigned : Bool) (width : Width) → Instruction
+  STORE : (imm rs2 rs1 : ℕ) (width : Width) → Instruction
+  ADDIW : (imm rs1 rd : ℕ) → Instruction
+  RTYPEW : (rs2 rs1 rd : ℕ) (op : Ropw) → Instruction
+  SHIFTIWOP : (shamt rs1 rd : ℕ) (op : Sopw) → Instruction
+  FENCE : (fm pred succ rs rd : ℕ) → Instruction
+  MUL : (rs2 rs1 rd : ℕ) (op : MulOp) → Instruction
+  DIV : (rs2 rs1 rd : ℕ) (is_unsigned : Bool) → Instruction
+  REM : (rs2 rs1 rd : ℕ) (is_unsigned : Bool) → Instruction
+  MULW : (rs2 rs1 rd : ℕ) → Instruction
+  DIVW : (rs2 rs1 rd : ℕ) (is_unsigned : Bool) → Instruction
+  REMW : (rs2 rs1 rd : ℕ) (is_unsigned : Bool) → Instruction

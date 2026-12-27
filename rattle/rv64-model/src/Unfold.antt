@@ -1,0 +1,20 @@
+-- `unfolding SailRV64.Unfold.computes` evaluates the model.
+use SailRV64.Bits
+use SailRV64.Decode
+use SailRV64.Encode
+use SailRV64.Execute
+use SailRV64.Program
+use SailRV64.Run
+use native.Int
+
+unfoldable pub computes : Unit {0}
+unfolding native.Int.computes SailRV64.Bits.signed SailRV64.Bits.to_bits SailRV64.Bits.sign_extend
+    SailRV64.Bits.add_bits SailRV64.Bits.sub_bits SailRV64.Bits.shift_left SailRV64.Bits.shift_right
+    SailRV64.Bits.shift_right_arith SailRV64.Bits.quot_round_zero SailRV64.Bits.rem_round_zero
+    SailRV64.Decode.decode SailRV64.Encode.encode SailRV64.Execute.jump_to
+    SailRV64.Execute.iop_value SailRV64.Execute.sop_value SailRV64.Execute.rop_value
+    SailRV64.Execute.ropw_value SailRV64.Execute.sopw_value SailRV64.Execute.taken
+    SailRV64.Execute.mul_value SailRV64.Execute.div_value SailRV64.Execute.rem_value
+    SailRV64.Execute.mulw_value SailRV64.Execute.execute SailRV64.Execute.step
+    SailRV64.Program.◌>>=◌ SailRV64.Run.run
+computes = tt

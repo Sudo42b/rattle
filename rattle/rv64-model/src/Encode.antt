@@ -1,0 +1,154 @@
+-- `encdec` from an instruction to its word, clause by clause.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌
+from SailRV64.Bits use slice
+from SailRV64.Syntax use
+    ADD, ADDI, ADDIW, ADDW, AND, ANDI, AUIPC, BEQ, BGE, BGEU, BLT, BLTU, BNE, BTYPE, Bop, DIV, DIVW,
+    FENCE, ITYPE, Instruction, Iop, JAL, JALR, LOAD, LUI, MUL, MULW, MulOp, OR, ORI, REM, REMW,
+    RTYPE, RTYPEW, Rop, Ropw, SHIFTIOP, SHIFTIWOP, SLL, SLLI, SLLIW, SLLW, SLT, SLTI, SLTIU, SLTU,
+    SRA, SRAI, SRAIW, SRAW, SRL, SRLI, SRLIW, SRLW, STORE, SUB, SUBW, Sop, Sopw, UTYPE, Uop, Width,
+    XOR, XORI, byte, double, half, high_mixed, high_signed, high_unsigned, low_signed, word
+from std.Bool use Bool, cond
+
+-- `f7 @ rs2 @ rs1 @ f3 @ rd @ opcode`
+pub record Fields : Type 0 where
+  pub f7 : ℕ
+  pub rs2 : ℕ
+  pub rs1 : ℕ
+  pub f3 : ℕ
+  pub rd : ℕ
+  pub opcode : ℕ
+
+abbrev pub pack : (f7 rs2 rs1 f3 rd opcode : ℕ) → Fields
+pack f7 rs2 rs1 f3 rd opcode = record {
+  f7 = f7;
+  rs2 = rs2;
+  rs1 = rs1;
+  f3 = f3;
+  rd = rd;
+  opcode = opcode;
+}
+
+-- A 12-bit immediate stands in the place of `f7 @ rs2`.
+abbrev pub pack_imm : (imm rs1 f3 rd opcode : ℕ) → Fields
+pack_imm imm rs1 f3 rd opcode = pack (imm / 32) (imm % 32) rs1 f3 rd opcode
+
+abbrev pub join : Fields → ℕ
+join p = p.f7 * 33554432 + p.rs2 * 1048576 + p.rs1 * 32768 + p.f3 * 4096 + p.rd * 128 + p.opcode
+
+abbrev pub split : ℕ → Fields
+split w =
+    pack (slice w 25 7) (slice w 20 5) (slice w 15 5) (slice w 12 3) (slice w 7 5) (slice w 0 7)
+
+abbrev pub encdec_uop : Uop → ℕ
+encdec_uop LUI = 0b0110111
+encdec_uop AUIPC = 0b0010111
+
+abbrev pub encdec_bop : Bop → ℕ
+encdec_bop BEQ = 0b000
+encdec_bop BNE = 0b001
+encdec_bop BLT = 0b100
+encdec_bop BGE = 0b101
+encdec_bop BLTU = 0b110
+encdec_bop BGEU = 0b111
+
+abbrev pub encdec_iop : Iop → ℕ
+encdec_iop ADDI = 0b000
+encdec_iop SLTI = 0b010
+encdec_iop SLTIU = 0b011
+encdec_iop ANDI = 0b111
+encdec_iop ORI = 0b110
+encdec_iop XORI = 0b100
+
+abbrev pub encdec_sop : Sop → ℕ
+encdec_sop SLLI = 0b001
+encdec_sop SRLI = 0b101
+encdec_sop SRAI = 0b101
+
+abbrev pub sop_f7 : Sop → ℕ
+sop_f7 SRAI = 0b0100000
+sop_f7 _ = 0
+
+abbrev pub rop_f3 : Rop → ℕ
+rop_f3 ADD = 0b000
+rop_f3 SLT = 0b010
+rop_f3 SLTU = 0b011
+rop_f3 AND = 0b111
+rop_f3 OR = 0b110
+rop_f3 XOR = 0b100
+rop_f3 SLL = 0b001
+rop_f3 SRL = 0b101
+rop_f3 SUB = 0b000
+rop_f3 SRA = 0b101
+
+abbrev pub rop_f7 : Rop → ℕ
+rop_f7 SUB = 0b0100000
+rop_f7 SRA = 0b0100000
+rop_f7 _ = 0
+
+abbrev pub ropw_f3 : Ropw → ℕ
+ropw_f3 ADDW = 0b000
+ropw_f3 SUBW = 0b000
+ropw_f3 SLLW = 0b001
+ropw_f3 SRLW = 0b101
+ropw_f3 SRAW = 0b101
+
+abbrev pub ropw_f7 : Ropw → ℕ
+ropw_f7 SUBW = 0b0100000
+ropw_f7 SRAW = 0b0100000
+ropw_f7 _ = 0
+
+abbrev pub sopw_f3 : Sopw → ℕ
+sopw_f3 SLLIW = 0b001
+sopw_f3 SRLIW = 0b101
+sopw_f3 SRAIW = 0b101
+
+abbrev pub sopw_f7 : Sopw → ℕ
+sopw_f7 SRAIW = 0b0100000
+sopw_f7 _ = 0
+
+abbrev pub encdec_mul_op : MulOp → ℕ
+encdec_mul_op low_signed = 0b000
+encdec_mul_op high_signed = 0b001
+encdec_mul_op high_mixed = 0b010
+encdec_mul_op high_unsigned = 0b011
+
+abbrev pub width_enc : Width → ℕ
+width_enc byte = 0b00
+width_enc half = 0b01
+width_enc word = 0b10
+width_enc double = 0b11
+
+abbrev pub bool_bit : Bool → ℕ
+bool_bit b = cond b 1 0
+
+abbrev pub fields : Instruction → Fields
+fields (UTYPE imm rd op) =
+    pack (imm / 8192) (imm / 256 % 32) (imm / 8 % 32) (imm % 8) rd (encdec_uop op)
+fields (JAL imm rd) =
+    pack (slice imm 20 1 * 64 + slice imm 5 6) (slice imm 1 4 * 2 + slice imm 11 1) (slice imm 15 5)
+      (slice imm 12 3) rd 0b1101111
+fields (JALR imm rs1 rd) = pack_imm imm rs1 0b000 rd 0b1100111
+fields (BTYPE imm rs2 rs1 op) =
+    pack (slice imm 12 1 * 64 + slice imm 5 6) rs2 rs1 (encdec_bop op)
+      (slice imm 1 4 * 2 + slice imm 11 1) 0b1100011
+fields (ITYPE imm rs1 rd op) = pack_imm imm rs1 (encdec_iop op) rd 0b0010011
+fields (SHIFTIOP shamt rs1 rd op) =
+    pack (sop_f7 op + shamt / 32) (shamt % 32) rs1 (encdec_sop op) rd 0b0010011
+fields (RTYPE rs2 rs1 rd op) = pack (rop_f7 op) rs2 rs1 (rop_f3 op) rd 0b0110011
+fields (LOAD imm rs1 rd is_unsigned width) =
+    pack_imm imm rs1 (bool_bit is_unsigned * 4 + width_enc width) rd 0b0000011
+fields (STORE imm rs2 rs1 width) = pack (imm / 32) rs2 rs1 (width_enc width) (imm % 32) 0b0100011
+fields (ADDIW imm rs1 rd) = pack_imm imm rs1 0b000 rd 0b0011011
+fields (RTYPEW rs2 rs1 rd op) = pack (ropw_f7 op) rs2 rs1 (ropw_f3 op) rd 0b0111011
+fields (SHIFTIWOP shamt rs1 rd op) = pack (sopw_f7 op) shamt rs1 (sopw_f3 op) rd 0b0011011
+fields (FENCE fm pred succ rs rd) =
+    pack (fm * 8 + pred / 2) (pred % 2 * 16 + succ) rs 0b000 rd 0b0001111
+fields (MUL rs2 rs1 rd op) = pack 1 rs2 rs1 (encdec_mul_op op) rd 0b0110011
+fields (DIV rs2 rs1 rd is_unsigned) = pack 1 rs2 rs1 (4 + bool_bit is_unsigned) rd 0b0110011
+fields (REM rs2 rs1 rd is_unsigned) = pack 1 rs2 rs1 (6 + bool_bit is_unsigned) rd 0b0110011
+fields (MULW rs2 rs1 rd) = pack 1 rs2 rs1 0b000 rd 0b0111011
+fields (DIVW rs2 rs1 rd is_unsigned) = pack 1 rs2 rs1 (4 + bool_bit is_unsigned) rd 0b0111011
+fields (REMW rs2 rs1 rd is_unsigned) = pack 1 rs2 rs1 (6 + bool_bit is_unsigned) rd 0b0111011
+
+unfoldable pub encode : Instruction → ℕ
+encode i = join (fields i)

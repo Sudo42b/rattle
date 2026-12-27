@@ -1,0 +1,65 @@
+-- The part of Sail's effects (`SailM` in its Lean output) that the
+-- instructions here have. Sail reads and writes registers through effects, and
+-- so does this model, so that both can be compared effect by effect.
+from Prim.Native.Nat use suc, zero, ℕ
+from std.Bool use Bool
+from std.Option use Option
+
+pub data Effect : Type 0 where
+  -- x1 to x31; x0 has no effect
+  read_reg : (r : ℕ) → Effect
+  write_reg : (r value : ℕ) → Effect
+  read_pc read_next_pc : Effect
+  write_pc write_next_pc : (value : ℕ) → Effect
+  -- `fetch`, `vmem_read` and `vmem_write` as a whole: translation, protection
+  -- and alignment lie with the machine. `none` and `false` are a trap.
+  fetch : (address : ℕ) → Effect
+  read_memory : (address bytes : ℕ) → Effect
+  write_memory : (address bytes value : ℕ) → Effect
+  -- The low two bits of the sets, for reads and writes of memory
+  barrier : (before after : ℕ) → Effect
+
+abbrev pub Answer : Effect → Type 0
+Answer (write_reg _ _) = Unit
+Answer (write_pc _) = Unit
+Answer (write_next_pc _) = Unit
+Answer (barrier _ _) = Unit
+Answer (fetch _) = Option ℕ
+Answer (read_memory _ _) = Option ℕ
+Answer (write_memory _ _ _) = Bool
+Answer _ = ℕ
+
+-- Where the model says nothing about what comes next.
+pub data Stop : Type 0 where
+  -- The access or the fetch trapped.
+  fault : Stop
+  -- `E_Fetch_Addr_Align`, where the C extension is absent
+  misaligned : (target : ℕ) → Stop
+  -- The word is no instruction of `Decode`: another extension's, or illegal.
+  undecoded : (word : ℕ) → Stop
+
+pub data Program (A : Type 0) : Type 0 where
+  ret : A → Program A
+  stop : Stop → Program A
+  ask : (q : Effect) (k : Answer q → Program A) → Program A
+
+infixl 20 ◌>>=◌ ◌>>◌
+unfoldable pub ◌>>=◌ : {A B : Type 0} → Program A → (A → Program B) → Program B
+ret a >>= f = f a
+stop s >>= _ = stop s
+ask q k >>= f = ask q λ a. k a >>= f
+
+abbrev pub ◌>>◌ : {B : Type 0} → Program Unit → Program B → Program B
+m >> k = m >>= λ _. k
+
+abbrev pub request : (q : Effect) → Program (Answer q)
+request q = ask q ret
+
+-- `rX` and `wX`
+abbrev pub X : ℕ → Program ℕ
+X zero = ret 0
+X (suc r) = request (read_reg (suc r))
+
+abbrev pub set_X : (r value : ℕ) → Program Unit
+set_X zero _ = ret tt
+set_X (suc r) value = request (write_reg (suc r) value)

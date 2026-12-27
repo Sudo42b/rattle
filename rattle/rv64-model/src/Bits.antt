@@ -1,0 +1,56 @@
+-- Sail's bit vectors as numbers below a power of two, and the operations of
+-- its prelude and `core/arithmetic.sail` that the instructions use.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from native.Bool use ltb
+use native.Int as Z
+from native.Int use of_nat, up, ℤ
+from std.Bool use Bool, cond
+
+abbrev pub xlen : ℕ
+xlen = 64
+
+-- `n[start + count - 1 .. start]`
+abbrev pub slice : (n start count : ℕ) → ℕ
+slice n start count = n / 2 ^ start % 2 ^ count
+
+abbrev pub truncate : (width n : ℕ) → ℕ
+truncate width n = n % 2 ^ width
+
+-- `signed`, of a vector of `width` bits. `unsigned` is `of_nat`.
+unfoldable pub signed : (width n : ℕ) → ℤ
+signed width n = cond (ltb n (2 ^ (width - 1))) (of_nat n) (of_nat n Z.- of_nat (2 ^ width))
+
+-- `to_bits_truncate`. The remainder is never negative.
+unfoldable pub to_bits : (width : ℕ) → ℤ → ℕ
+to_bits width z = up (z Z.% of_nat (2 ^ width))
+
+unfoldable pub sign_extend : (from to n : ℕ) → ℕ
+sign_extend from to n = cond (ltb n (2 ^ (from - 1))) n (2 ^ to - 2 ^ from + n)
+
+unfoldable pub add_bits : (width a b : ℕ) → ℕ
+add_bits width a b = (a + b) % 2 ^ width
+
+unfoldable pub sub_bits : (width a b : ℕ) → ℕ
+sub_bits width a b = (2 ^ width + a - b) % 2 ^ width
+
+unfoldable pub shift_left : (width a shift : ℕ) → ℕ
+shift_left width a shift = a * 2 ^ shift % 2 ^ width
+
+unfoldable pub shift_right : (a shift : ℕ) → ℕ
+shift_right a shift = a / 2 ^ shift
+
+unfoldable pub shift_right_arith : (width a shift : ℕ) → ℕ
+shift_right_arith width a shift = to_bits width (signed width a Z./ of_nat (2 ^ shift))
+
+abbrev pub signed_less : (width a b : ℕ) → Bool
+signed_less width a b = Z.ltb (signed width a) (signed width b)
+
+abbrev pub bool_to_bits : Bool → ℕ
+bool_to_bits b = cond b 1 0
+
+-- Sail's Lean backend maps these two to `Int.tdiv` and `Int.tmod`.
+unfoldable pub quot_round_zero : ℤ → ℤ → ℤ
+quot_round_zero a b = Z.sign a Z.* Z.sign b Z.* of_nat (Z.nat_abs a / Z.nat_abs b)
+
+unfoldable pub rem_round_zero : ℤ → ℤ → ℤ
+rem_round_zero a b = Z.sign a Z.* of_nat (Z.nat_abs a % Z.nat_abs b)

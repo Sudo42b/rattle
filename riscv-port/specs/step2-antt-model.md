@@ -1,6 +1,6 @@
 # 2단계: rv64 모델을 AnTT로 옮기고 디코더·인코더 정리 재증명
 
-상태: **계획**. 1단계의 1.5~1.7 결과가 나온 뒤 이 spec을 갱신하고 착수한다.
+상태: **완료** (2026-12-27). 모델은 `rattle/rv64-model`에 있다. 실행 기록: `logs/step2-antt-model.md`.
 
 ## 목표
 
@@ -49,17 +49,33 @@
 - 2.4 `Subset`의 출발점은 1단계에서 실행이 확인된 RV64I(`fence_i` 제외) + M + AMO다. F, D, LR/SC는 sail 출력에 의미가 없다.
 - 2.5는 레지스터를 값으로 다루는 x86 `Isa` 형태와, 요청으로 다루는 sail 형태 중 하나를 골라야 한다 (`logs/step1-interface-map.md`).
 
-## 하위 작업 (계획)
+## 결정 (2026-12-27)
 
-| ID | 작업 | 완료 조건 |
+| 결정 | 내용 | 근거 |
 |---|---|---|
-| 2.1 | AnTT 검사기 빌드, `x86-model/x86/antt`에 `antt check X86` 실행해 기준 동작 확인 | 종료 코드 0, 선언 수 기록 |
-| 2.2 | 위 미확인 항목 5개를 확인하고 이 spec 갱신 | 각 항목이 사실 또는 "불가 + 근거"로 바뀜 |
-| 2.3 | 옮기는 방법 결정: (a) `tools/port` 번역, (b) 손으로 작성, (c) Sail에 AnTT 출력 추가 중 2.2의 사실로 가능한 것 선택 | 선택 근거가 2.2 결과에 연결돼 있음 |
-| 2.4 | rv64 범위 고정: 백엔드가 낼 명령어 집합(`Subset`에 해당)을 정한다. x86의 `refinement/x86/specs/Subset.antt`를 형식 참고 | `Subset` 초안과, 포함한 확장마다 sail 모듈 이름 |
-| 2.5 | AnTT rv64 모델: 상태, 명령어 의미, 요청 인터페이스 | `antt check` 통과 |
-| 2.6 | 디코더·인코더 정리: 인코딩한 바이트를 디코딩하면 원래 명령어가 된다 (2.4 범위 안에서) | 정리가 증명되고 `antt check` 통과 |
-| 2.7 | Lean 모델과 AnTT 모델의 일치 테스트 (x86과 같은 수준: 테스트) | 테스트 방법과 결과 기록 |
+| 2.3 옮기는 방법 | (b) 손으로 작성하고 Lean 출력과 비교 | (a)는 Lean 4.35.0이 필요한데 sail 출력은 4.29.0에서만 빌드된다 (`logs/step1-lean-version.md`, `logs/prep-tools.md` A). (c)는 Sail에 새 백엔드를 만드는 일이고, 그 백엔드도 같은 비교가 필요하다. x86 모델도 손으로 쓴 두 벌을 테스트로만 맞춘다 (`rattle/compiler/backend/refinement/README.md` 21행) |
+| 2.4 범위 | RV64I 중 시스템 명령어를 뺀 것과 M. 백엔드가 쓰는 `rattle/rv64im/src/Machine.antt`가 받는 명령어 종류와 같다. AMO는 1 hart 범위에서 쓰지 않아 뺐다 | `Machine.antt`의 `step` |
+| 2.5 레지스터 | sail처럼 요청(효과)으로 다룬다 | sail 출력과 요청 단위로 비교할 수 있다 |
+| 2.5 메모리 | `fetch`, `vmem_read`, `vmem_write`를 요청 하나로 본다. 주소 변환, PMP, PMA, 정렬은 기계 쪽에 둔다 | 페이징은 범위 밖이고, PE Core의 메모리 맵은 아직 모른다 |
+
+`Subset`에 넣은 것과 sail 모듈:
+
+| sail 모듈 | 명령어 |
+|---|---|
+| `I_insts` | `UTYPE` `JAL` `JALR` `BTYPE` `ITYPE` `SHIFTIOP` `RTYPE` `LOAD` `STORE` `ADDIW` `RTYPEW` `SHIFTIWOP` `FENCE` |
+| `M_insts` | `MUL` `DIV` `REM` `MULW` `DIVW` `REMW` |
+
+## 하위 작업
+
+| ID | 작업 | 완료 조건 | 상태 |
+|---|---|---|---|
+| 2.1 | AnTT 검사기 빌드, x86 모델로 기준 동작 확인 | 종료 코드 0, 선언 수 기록 | 완료 (`logs/prep-tools.md` B, C) |
+| 2.2 | 미확인 항목 확인 | 각 항목이 사실 또는 "불가 + 근거"로 바뀜 | 완료. Open Rattle ARM64 항목만 미확인으로 남고, 위 결정에 쓰이지 않는다 |
+| 2.3 | 옮기는 방법 결정 | 선택 근거가 2.2 결과에 연결됨 | 완료 (위 표) |
+| 2.4 | rv64 범위 고정 | `Subset`과 sail 모듈 이름 | 완료 (`rattle/rv64-model/src/Subset.antt`) |
+| 2.5 | AnTT rv64 모델 | `antt check` 통과 | 완료 (`rattle/rv64-model`) |
+| 2.6 | 디코더·인코더 정리 | 증명되고 `antt check` 통과 | 완료 (`RoundTrip.antt`, `Complete.antt`) |
+| 2.7 | Lean 모델과 일치 테스트 | 방법과 결과 기록 | 완료. 거부 0 (`logs/step2-antt-model.md`). 증명이 아니라 시험이다 |
 
 ## 범위 밖
 

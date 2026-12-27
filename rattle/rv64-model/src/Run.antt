@@ -1,0 +1,63 @@
+-- One way to answer a program's requests: registers and sparse bytes of
+-- memory held as lists. An access to a byte that is not there traps. It also keeps the requests, latest first.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌
+from SailRV64.Program use
+    Answer, Effect, Program, Stop, ask, barrier, fetch, read_memory, read_next_pc, read_pc,
+    read_reg, ret, stop, write_memory, write_next_pc, write_pc, write_reg
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+
+pub record State : Type 0 where
+  pub pc : ℕ
+  pub next_pc : ℕ
+  pub regs : List (ℕ × ℕ)
+  pub memory : List (ℕ × ℕ)
+  pub trace : List Effect
+
+pub data Result (A : Type 0) : Type 0 where
+  done : A → State → Result A
+  stopped : Stop → State → Result A
+
+abbrev pub find : List (ℕ × ℕ) → ℕ → Option ℕ
+find [] _ = none
+find (entry ∷ rest) key = cond (eqb entry.0 key) (some entry.1) (find rest key)
+
+abbrev value : Option ℕ → ℕ
+value none = 0
+value (some n) = n
+
+-- Little-endian; every byte must be there.
+abbrev pub load : List (ℕ × ℕ) → (address bytes : ℕ) → Option ℕ
+load _ _ zero = some 0
+load memory address (suc bytes) = join (find memory address) (load memory (suc address) bytes)
+  where
+    join : Option ℕ → Option ℕ → Option ℕ
+    join (some low) (some high) = some (low + 256 * high)
+    join _ _ = none
+
+abbrev pub store : List (ℕ × ℕ) → (address bytes value : ℕ) → List (ℕ × ℕ)
+store memory _ zero _ = memory
+store memory address (suc bytes) n = (address, n % 256) ∷ store memory (suc address) bytes (n / 256)
+
+abbrev pub answer : (q : Effect) → State → Answer q × State
+answer (read_reg r) s = (value (find s.regs r), s)
+answer (write_reg r v) s = (tt, record s { regs = (r, v) ∷ s.regs })
+answer read_pc s = (s.pc, s)
+answer read_next_pc s = (s.next_pc, s)
+answer (write_pc v) s = (tt, record s { pc = v })
+answer (write_next_pc v) s = (tt, record s { next_pc = v })
+answer (fetch address) s = (load s.memory address 4, s)
+answer (read_memory address bytes) s = (load s.memory address bytes, s)
+answer (write_memory address bytes v) s = write (load s.memory address bytes)
+  where
+    write : Option ℕ → Bool × State
+    write none = (false, s)
+    write (some _) = (true, record s { memory = store s.memory address bytes v })
+answer (barrier _ _) s = (tt, s)
+
+unfoldable pub run : {A : Type 0} → Program A → State → Result A
+run (ret a) s = done a s
+run (stop reason) s = stopped reason s
+run (ask q k) s = let r = answer q (record s { trace = q ∷ s.trace }) in run (k r.0) r.1

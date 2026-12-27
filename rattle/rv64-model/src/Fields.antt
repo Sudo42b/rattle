@@ -1,0 +1,50 @@
+-- A word below 2^32 and its six fields determine each other.
+from Prim.Native.Nat use ℕ, ◌<◌
+from SailRV64.Encode use Fields, join, split
+from std.Path use ◌≡◌
+
+pub record Fit (p : Fields) : Type 0 where
+  pub f7 : p.f7 < 128
+  pub rs2 : p.rs2 < 32
+  pub rs1 : p.rs1 < 32
+  pub f3 : p.f3 < 8
+  pub rd : p.rd < 32
+  pub opcode : p.opcode < 128
+
+pub split_join : (p : Fields) → Fit p → split (join p) ≡ p
+split_join p h =
+    λ i. record { f7 = f7 i; rs2 = rs2 i; rs1 = rs1 i; f3 = f3 i; rd = rd i; opcode = opcode i }
+  where
+    f7 : (split (join p)).f7 ≡ p.f7
+    f7 = omega (h.rs2, h.rs1, h.f3, h.rd, h.opcode, h.f7)
+
+    rs2 : (split (join p)).rs2 ≡ p.rs2
+    rs2 = omega (h.rs2, h.rs1, h.f3, h.rd, h.opcode)
+
+    rs1 : (split (join p)).rs1 ≡ p.rs1
+    rs1 = omega (h.rs1, h.f3, h.rd, h.opcode)
+
+    f3 : (split (join p)).f3 ≡ p.f3
+    f3 = omega (h.f3, h.rd, h.opcode)
+
+    rd : (split (join p)).rd ≡ p.rd
+    rd = omega (h.rd, h.opcode)
+
+    opcode : (split (join p)).opcode ≡ p.opcode
+    opcode = omega h.opcode
+
+pub join_split : (w : ℕ) → w < 4294967296 → join (split w) ≡ w
+join_split w h = omega
+
+pub split_fits : (w : ℕ) → Fit (split w)
+split_fits w = record {
+  f7 = omega;
+  rs2 = omega;
+  rs1 = omega;
+  f3 = omega;
+  rd = omega;
+  opcode = omega;
+}
+
+pub join_fits : (p : Fields) → Fit p → join p < 4294967296
+join_fits p h = omega (h.rs2, h.rs1, h.f3, h.rd, h.opcode, h.f7)

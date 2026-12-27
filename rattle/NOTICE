@@ -1,5 +1,5 @@
 This notice credits the outside work that this folder adapts or follows. RELATED_WORK.md cites the
-papers. AnTT and the model of x86 have their own notices. Our license is in LICENSE. Each project's license
+papers. AnTT and the models of x86 and RV64 have their own notices. Our license is in LICENSE. Each project's license
 and notices are in the folder that its entry names.
 
 "The earlier Rattle" is a toolchain of ours that isn't released.
