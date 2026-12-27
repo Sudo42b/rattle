@@ -1,0 +1,150 @@
+-- Deliberately faulty firmware. Each prefix would reach the finisher if
+-- the machine ignored the condition under test.
+from Prim.Native.Nat use ◌<◌
+from RattleEmbedded.Packing bits32 bits64 use held
+from RattleLanguage.Target use bits32, bits64
+from RattleRV64.Encode use addi, alu, auipc, lbu, ld, lh, li, lw, lwu, sb, sd, sh, slli, srli, sw
+from RattleRV64.Machine use Initial, Report, State, next, register, run, sext_word, start, step, unknown
+from RattleReference.Prelude use Bool, List, [], all, false, none, some, true, ℕ, ◌++◌, ◌==◌, ◌∷◌
+from native.Nat use mod-eq_of_lt
+from std.Option use Option, map
+from std.Path use refl, ◌≡◌
+
+abbrev reset : List ℕ
+reset = [ auipc 2 32 ]
+
+abbrev frame : List ℕ
+frame = reset ++ [ addi 2 2 4080 ]
+
+abbrev finish : List ℕ
+finish = li 6 0x100000 ++ [ sw 10 6 0 ]
+
+-- This bad program uses the previous stack contents as its exit command.
+-- A test with zeroed or pre-filled RAM alone would miss that dependency.
+abbrev leak : List ℕ
+leak = frame ++ [ lw 10 2 0, addi 2 2 16 ] ++ finish
+
+abbrev filled : ℕ → Initial
+filled n = record unknown { memory = λ _. some n }
+
+pub first : run (filled 0x5555) leak 6 ≡ some (0, 6, 16)
+first = refl
+
+pub second : run (filled 0x73333) leak 6 ≡ some (7, 6, 16)
+second = refl
+
+pub uninitialized : run unknown leak 100 ≡ none
+uninitialized = refl
+
+pub uninitialized_register : run unknown (reset ++ finish) 100 ≡ none
+uninitialized_register = refl
+
+abbrev pass : List ℕ
+pass = li 10 0x5555 ++ finish
+
+pub clean : (s : Initial) → run s (reset ++ pass) 5 ≡ some (0, 5, 0)
+clean _ = refl
+
+pub too_short : run unknown (reset ++ pass) 4 ≡ none
+too_short = refl
+
+pub unrestored : run unknown (frame ++ pass) 100 ≡ none
+unrestored = refl
+
+pub misaligned : run unknown (reset ++ [ addi 2 2 4092, addi 2 2 4 ] ++ pass) 100 ≡ none
+misaligned = refl
+
+pub overflow : run unknown 
+    ([ auipc 2 16 ] ++ li 5 65536 ++ [ addi 2 2 4080, addi 2 2 16, alu 0 0 2 2 5 ] ++ pass) 100 ≡ none
+overflow = refl
+
+-- The same program without the excursion below the stack does exit.
+pub no_overflow : (s : Initial) → run s
+    ([ auipc 2 16 ] ++ li 5 65536 ++ [ addi 2 2 16, addi 2 2 4080, alu 0 0 2 2 5 ] ++ pass) 100
+      ≡ some (0, 9, 65536)
+no_overflow _ = refl
+
+pub below_sp : run unknown (reset ++ [ sw 0 2 4092 ] ++ pass) 100 ≡ none
+below_sp = refl
+
+pub past_top : run unknown (reset ++ [ sw 0 2 0 ] ++ pass) 100 ≡ none
+past_top = refl
+
+pub illegal : run unknown (reset ++ [ 0 ] ++ pass) 100 ≡ none
+illegal = refl
+
+-- Partial stores define precisely their own bytes. A neighbouring byte or
+-- a whole word cannot be read until all requested bytes are initialized.
+pub partial_neighbour : run unknown
+    (frame ++ li 5 128 ++ [ sb 5 2 0, lbu 10 2 1, addi 2 2 16 ] ++ pass) 100 ≡ none
+partial_neighbour = refl
+
+pub partial_word : run unknown
+    (frame ++ li 5 128 ++ [ sb 5 2 0, lw 10 2 0, addi 2 2 16 ] ++ pass) 100 ≡ none
+partial_word = refl
+
+pub unaligned_halfword : run unknown
+    (frame ++ [ sw 0 2 0, lh 10 2 1, addi 2 2 16 ] ++ pass) 100 ≡ none
+unaligned_halfword = refl
+
+pub unaligned_store : run unknown
+    (frame ++ [ sh 0 2 1, addi 2 2 16 ] ++ pass) 100 ≡ none
+unaligned_store = refl
+
+pub partial_past_top : run unknown (reset ++ [ sb 0 2 0 ] ++ pass) 100 ≡ none
+partial_past_top = refl
+
+-- A doubleword needs all eight of its bytes, at a multiple of eight.
+pub partial_doubleword : run unknown
+    (frame ++ [ sw 0 2 0, ld 10 2 0, addi 2 2 16 ] ++ pass) 100 ≡ none
+partial_doubleword = refl
+
+pub unaligned_doubleword : run unknown
+    (frame ++ [ sd 0 2 0, sd 0 2 8, ld 10 2 4, addi 2 2 16 ] ++ pass) 100 ≡ none
+unaligned_doubleword = refl
+
+pub unaligned_word : run unknown
+    (frame ++ [ sd 0 2 0, lw 10 2 2, addi 2 2 16 ] ++ pass) 100 ≡ none
+unaligned_word = refl
+
+-- The finisher is a word. A doubleword store there has no meaning.
+pub wide_finish : run unknown
+    (reset ++ li 10 0x5555 ++ li 6 0x100000 ++ [ sd 10 6 0 ]) 100 ≡ none
+wide_finish = refl
+
+-- Exit with `status`, as the firmware's boot stub does.
+abbrev report : List ℕ
+report = [ slli 10 10 16 ] ++ li 5 0x3333 ++ [ alu 0 6 10 10 5, addi 2 2 16 ] ++ finish
+
+abbrev status : Option Report → Option ℕ
+status = map (λ r. r.0)
+
+-- LW extends the sign of a word and LWU does not, for every initial state.
+pub signed_word : (s : Initial) → status (run s
+    (frame ++ li 5 0x80000000 ++ [ sw 5 2 0, lw 10 2 0, srli 10 10 56 ] ++ report) 100) ≡ some 255
+signed_word _ = refl
+
+pub unsigned_word : (s : Initial) → status (run s
+    (frame ++ li 5 0x80000000 ++ [ sw 5 2 0, lwu 10 2 0, srli 10 10 31 ] ++ report) 100) ≡ some 1
+unsigned_word _ = refl
+
+-- The constants that `li` builds, at the edges of each length of sequence.
+abbrev execute : State → List ℕ → Option ℕ
+execute s [] = register s 10
+execute s (w ∷ rest) = elim (step s w) [ some (next later) ↦ execute later rest | _ ↦ none ]
+
+abbrev built : ℕ → Bool
+built n = elim (execute (start unknown) (li 10 n)) [ some m ↦ m == n | none ↦ false ]
+
+pub constants : all built [
+    0, 1, 2047, 2048, 4095, 4096, 0x7ffff7ff, 0x7ffff800, 0x7fffffff, 0x80000000, 0x80000800,
+    0x80010000, 0x80020000, 0xfffff7ff, 0xfffff800, 0xffffffff, 0x100000000, 0x7ffffffffff, 0x80000000000,
+    0x7ffffffff7ff, 0x7ffffffff800, 0x123456789abcdef0, 0x7fffffffffffffff, 0x8000000000000000,
+    0x7ffffffffffff7ff, 0x7ffffffffffff800, 0x8000000000000800, 0xfedcba9876543210,
+    0xffffffff7fffffff, 0xffffffff80000000, 0xfffffffffffff7ff, 0xfffffffffffff800, 0xffffffffffffffff
+  ] ≡ true
+constants = refl
+
+-- LW leaves in the register exactly what `Packing.held` says a u32 looks like.
+pub word_is_held : (n : ℕ) → n < 4294967296 → sext_word n ≡ held n
+word_is_held n h = rw (mod-eq_of_lt h) grind

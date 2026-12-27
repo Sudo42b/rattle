@@ -1,0 +1,95 @@
+-- Every scalar uses a full doubleword in its stack slot. As the RISC-V calling
+-- convention says, a value narrower than 32 bits is extended by its own sign
+-- to 32 bits, and every 32-bit value, u32 too, is sign-extended to 64. t0/t1 are
+-- transient values; no caller ever keeps a local in a register across a call.
+use RattleLanguage.Syntax as M
+from RattleLanguage.Value use is_signed, width
+from RattleRV64.Assembler use Build, emit
+from RattleRV64.Encode use addiw, alu, aluw, imm, slli, srai, srli
+from RattleReference.Prelude use
+    Bool, done, false, invalid, not, require, true, ℕ, if◌then◌else◌, ◌&&◌,
+    ◌-◌, ◌<◌, ◌==◌, ◌>>◌, ◌^◌
+
+abbrev pub sp : ℕ
+sp = 2
+
+abbrev pub t0 : ℕ
+t0 = 5
+
+abbrev pub t1 : ℕ
+t1 = 6
+
+abbrev pub a0 : ℕ
+a0 = 10
+
+abbrev pub scalar : M.Ty → Build Unit
+scalar (M.int ty) = require (width ty < 65) "integer wider than RV64"
+scalar M.usize = done
+scalar M.isize = done
+scalar M.bool = done
+scalar M.unit = done
+scalar _ = invalid "expected a scalar: (), bool or an integer up to 64 bits"
+
+abbrev signed : M.Ty → Bool
+signed (M.int ty) = is_signed ty
+signed M.isize = true
+signed _ = false
+
+abbrev bits : M.Ty → ℕ
+bits (M.int ty) = width ty
+bits M.bool = 1
+bits _ = 64
+
+-- Normalize the bits of a constant or a result at its declared width.
+abbrev pub extend : ℕ → M.Ty → Build Unit
+extend rd ty = do
+  scalar ty
+  let n = bits ty
+  if n == 64 then done
+      else if n == 32 then emit (addiw rd rd 0)
+      else if n < 12 && not (signed ty) then emit (imm 0x13 7 rd rd (2 ^ n - 1))
+      else do
+        emit (slli rd rd (64 - n))
+        emit (if signed ty then srai rd rd (64 - n) else srli rd rd (64 - n))
+
+-- Only a u32 is held as something other than its own number: clear the
+-- copies of its top bit before it becomes a wider value or a switch key.
+abbrev pub number : ℕ → M.Ty → Build Unit
+number rd (M.int M.u32) = emit (slli rd rd 32) >> emit (srli rd rd 32)
+number _ _ = done
+
+abbrev op : (f g : ℕ) → Build Unit
+op f g = emit (alu f g t0 t0 t1)
+
+-- The W forms ignore the upper halves, where an extended u32 has its sign.
+abbrev sized : M.Ty → (f g : ℕ) → Build Unit
+sized ty f g = emit ((if bits ty == 64 then alu else aluw) f g t0 t0 t1)
+
+abbrev invert : Build Unit
+invert = emit (imm 0x13 4 t0 t0 1)
+
+-- Sign extension keeps the order of two u32, so one comparison serves all.
+abbrev less : (ty : M.Ty) (a b : ℕ) → Build Unit
+less ty a b = emit (alu 0 (if signed ty then 2 else 3) t0 a b)
+
+abbrev compare : M.BinaryOp → M.Ty → Build Unit
+compare M.lt ty = less ty t0 t1
+compare M.gt ty = less ty t1 t0
+compare M.le ty = less ty t1 t0 >> invert
+compare M.ge ty = less ty t0 t1 >> invert
+compare M.eq _ = op 0 4 >> emit (imm 0x13 3 t0 t0 1)
+compare M.ne _ = op 0 4 >> emit (alu 0 3 t0 0 t0)
+compare _ _ = invalid "unsupported RV64 comparison"
+
+abbrev pub arithmetic : M.BinaryOp → M.Ty → Build Unit
+arithmetic (M.add M.strict) ty = sized ty 0 0
+arithmetic (M.sub M.strict) ty = sized ty 32 0
+arithmetic (M.mul M.strict) ty = sized ty 1 0
+arithmetic (M.div M.strict) ty = sized ty 1 (if signed ty then 4 else 5)
+arithmetic (M.rem M.strict) ty = sized ty 1 (if signed ty then 6 else 7)
+arithmetic (M.shl M.strict) ty = sized ty 0 1
+arithmetic (M.shr M.strict) ty = sized ty (if signed ty then 32 else 0) 5
+arithmetic M.bit_and _ = op 0 7
+arithmetic M.bit_or _ = op 0 6
+arithmetic M.bit_xor _ = op 0 4
+arithmetic other ty = compare other ty

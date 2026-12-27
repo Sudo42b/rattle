@@ -1,0 +1,20 @@
+// CRC-8/SMBUS, initial value 0, no reflection or final XOR.
+// Modulo x^8 + x^2 + x + 1, multiplying by x^8 is multiplying by
+// x^2 + x + 1. Fold the two remaining high bits the same way.
+fn update(crc: u8, byte: u8) -> u8 {
+    let x = (crc ^ byte) as u16;
+    let product = x ^ (x << 1) ^ (x << 2);
+    let high = product >> 8;
+    ((product & 0xff) ^ high ^ (high << 1) ^ (high << 2)) as u8
+}
+
+// The standard check string "123456789" has CRC 0xf4.
+fn main() -> u8 {
+    let mut crc = 0u8;
+    let mut byte = 0x31u8;
+    while byte <= 0x39 {
+        crc = update(crc, byte);
+        byte += 1;
+    }
+    crc
+}

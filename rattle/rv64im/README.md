@@ -1,0 +1,37 @@
+# Freestanding Rattle on RV64IM
+
+This experimental path compiles a single Rattle file to a little-endian
+RV64IM image for one hart on QEMU's `virt` board. It is the 64-bit
+counterpart of [`rv32im`](../rv32im/README.md) and shares its front end,
+lowering, driver and theorems through [`embedded`](../embedded).
+
+```sh
+cd rattle/rv64im
+python3 rv64.py examples/gcd.rt -o ../build/rv64im/gcd --expect 21 --run
+python3 rv64.py examples/crc8.rt -o ../build/rv64im/crc8 --expect 0xf4 --run
+python3 rv64.py examples/array_sum.rt -o ../build/rv64im/array_sum --expect 16 --run
+python3 rv64.py examples/gray.rt -o ../build/rv64im/gray --input 0x80 --expect 0xc0 --run
+python3 -B -m unittest -v test_rv64
+```
+
+The tools are those of `rv32im`, with `qemu-system-riscv64`. The tests were run on QEMU 8.2.2.
+
+## Scope
+
+- `main` takes no input, or one `u8` with all 256 inputs certified. A `u32`
+  input (`--input32` of `rv32im`) is not supported yet: the proof rules for
+  a whole word are written for registers that hold a `u32` as its number.
+- Integers have up to 64 bits, and `usize` has 64.
+- The decoder, stepper and board model in [`Machine.antt`](src/Machine.antt)
+  are written by hand and trusted, as in `rv32im`. The tests compare them
+  with GNU `as` and QEMU; no theorem relates them to the Sail model.
+
+## Registers and stack
+
+- As the RISC-V calling convention says, a register holds a `u32`
+  sign-extended from 32 bits. `Ops.number` clears those copies of the sign
+  before the value becomes a wider integer or a `match` key.
+- A local takes one doubleword of the frame. The stack accepts `LD` and `SD`
+  at multiples of eight, and narrower accesses at their own alignment.
+- The boot code sets `sp` with one `AUIPC`. The board wants a valid `sp` after
+  every instruction, and `LUI` would sign-extend `0x80020000`.
