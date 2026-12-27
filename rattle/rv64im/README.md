@@ -16,7 +16,8 @@ python3 rv64.py examples/high_long.rt -o ../build/rv64im/high_long --input64 0x8
 python3 -B -m unittest -v test_rv64
 ```
 
-The tools are those of `rv32im`, with `qemu-system-riscv64`. The tests were run on QEMU 8.2.2.
+The tools are those of `rv32im`, with `qemu-system-riscv64`. The
+calling convention tests also use `riscv64-unknown-elf-gcc`. The tests were run on QEMU 8.2.2.
 
 ## Scope
 
@@ -38,6 +39,13 @@ The tools are those of `rv32im`, with `qemu-system-riscv64`. The tests were run 
 - As the RISC-V calling convention says, a register holds a `u32`
   sign-extended from 32 bits. `Ops.number` clears those copies of the sign
   before the value becomes a wider integer or a `match` key.
+- Scalar arguments use `a0` to `a7`, and a scalar result `a0`, as GCC does for
+  the same signatures. An aggregate above 16 bytes is passed by reference, and
+  returned through a pointer in `a0` that takes the place of an argument.
+- Two things differ from the standard convention. A ninth argument is refused,
+  not passed on the stack. An aggregate of up to 16 bytes also goes by
+  reference, where the standard uses registers. Firmware is one image without
+  foreign code, so only the generated functions see this.
 - A local takes one doubleword of the frame. The stack accepts `LD` and `SD`
   at multiples of eight, and narrower accesses at their own alignment.
 - The boot code sets `sp` with one `AUIPC`. The board wants a valid `sp` after

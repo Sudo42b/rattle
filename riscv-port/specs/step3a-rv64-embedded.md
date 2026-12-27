@@ -1,6 +1,6 @@
 # 3a단계: 참조 프런트엔드 기반 rv64 bare-metal 경로
 
-상태: **진행 중** (3a.5까지 완료. 남은 것은 3a.6과 3a.7). 브랜치: `rv64-embedded`.
+상태: **진행 중** (3a.6만 남음. 2단계가 먼저 끝나야 한다). 브랜치: `rv64-embedded`.
 
 ## 목표
 
@@ -66,7 +66,7 @@
 | 3a.4 | `rattle/rv64im`: 디코더·스테퍼(`*W`, `LD`/`SD`/`LWU`, 6비트 shift 포함), 인코더, LP64 레이아웃, ELF64. 호출 규약은 RISC-V psABI를 따른다 (`u32`는 레지스터에서 부호 확장, 2026-12-26 결정) | `antt check` 통과. `rattle/rv32im` 결과가 3a.2와 같음. 하위 작업은 [step3a4-rv64im.md](step3a4-rv64im.md) | 완료 (`logs/step3a4-rv64im.md`) |
 | 3a.5 | `gcd` 하나를 rv64 이미지로 만들어 증명하고 QEMU `virt`에서 실행 | 증명 통과, 종료 상태 21 | 완료 (`logs/step3a4-rv64im.md`) |
 | 3a.6 | 디코더·스테퍼가 2단계 모델과 일치함을 증명 | `antt check` 통과 | 계획 (2단계 선행) |
-| 3a.7 | ABI 테스트 작성. `SmitVadodariya/rattle`의 9번째 인자 스택 전달 사례를 참고하되 코드는 복사하지 않음 | 테스트가 통합 테스트에 포함됨 | 계획 |
+| 3a.7 | ABI 테스트 작성. `SmitVadodariya/rattle`의 9번째 인자 스택 전달 사례를 참고하되 코드는 복사하지 않음 | 테스트가 통합 테스트에 포함됨 | 완료 (`logs/step3a7-abi.md`) |
 
 ## 범위 밖
 

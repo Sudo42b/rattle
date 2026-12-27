@@ -9,10 +9,11 @@ import tempfile
 import unittest
 
 import rv64
+from abi_cases import AbiCases
 from embedded.word_cases import EXAMPLES, WordCases
 
 
-class FirmwareTests(WordCases, unittest.TestCase):
+class FirmwareTests(AbiCases, WordCases, unittest.TestCase):
     target = rv64.TARGET
 
     def setUp(self):
