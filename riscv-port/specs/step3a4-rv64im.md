@@ -1,6 +1,6 @@
 # 3a.4: `rattle/rv64im` 백엔드
 
-상태: **완료** (3a.4.1~3a.4.4). 상위 spec: [step3a-rv64-embedded.md](step3a-rv64-embedded.md).
+상태: **완료** (3a.4.1~3a.4.5). 상위 spec: [step3a-rv64-embedded.md](step3a-rv64-embedded.md).
 
 ## 목표
 
@@ -23,6 +23,7 @@
 | 3a.4.2 | `Encode`, `Assembler`, `Machine` | GNU `as`와 인코딩 일치. 명령별로 모델과 QEMU `virt`의 결과 일치 | 완료 (`../logs/step3a4-rv64im.md`) |
 | 3a.4.3 | `Scalar`, `Emitter`, `Codegen`, ELF64, 드라이버. 입력이 없거나 `u8`인 프로그램 | `antt check` 거부 0. 통합 테스트 통과 | 완료 (`../logs/step3a4-rv64im.md`) |
 | 3a.4.4 | `u32` 입력 전체에 대한 증명 (`Word`, `Block`, `Route`, `Exit`, `Byte`, `Half`, `Invert`, `Index`, `symbolic.py`) | `--input32` 예제가 증명됨 | 완료 (`../logs/step3a4-rv64im.md`) |
+| 3a.4.5 | `--input32` 증명의 `u64` 산술 | `u64` 프로그램이 모든 `u32` 입력에 대해 증명되고 QEMU와 일치. rv32 회귀 확인 | 완료 (`../logs/step3a4-rv64im.md`) |
 
 ## 3a.4.4에서 바꾼 것
 
@@ -34,9 +35,15 @@
 - `Usize`: `usize` 값의 64비트 범위 증명서와 `u32` 증명서 사이의 변환.
 - `embedded/symbolic.py`: 레지스터 표현을 `Value`의 메서드로 모았다. `rv64im/symbolic.py`는 그 메서드만 바꾼다. rv32에서 생성되는 증명은 바뀌지 않는다.
 
-## 3a.4.4의 한계
+## 3a.4.5 `u64` 산술
 
-- 명시적인 `u64` 산술은 `--input32` 증명에서 지원하지 않는다.
-- `u32`와 `usize` 사이의 cast는 새 범위 증명서를 만든다. 그 뒤 한쪽에 대한 분기 조건은 다른 쪽에 전달되지 않는다.
+- `--input32` 증명이 명시적인 `u64`의 산술, 비교, NOT, cast, 메모리를 다룬다. MIR은 rv64에서 `usize`를 `u64`로 바꾸므로 두 타입은 같은 64비트 범위 증명서와 같은 명령 정리(`Word.Full`)를 쓴다.
+- 바꾼 것은 `Plan.antt`가 `u64`에도 힌트를 내는 것뿐이다. 힌트는 신뢰하지 않는다. MIR과 명령에 대한 증명은 AnTT가 검사한다. 새 정리와 신뢰하는 모델의 변경은 없다.
+- rv32는 코드 생성에서 `u64`를 거부한다 (`integer wider than RV32`). 이 차이는 의도한 것이다.
+- `main`의 입력은 여전히 `u32`까지다. `u64` 입력은 이 작업의 범위가 아니다.
+
+## 남은 한계
+
+- `u32`와 `usize`(또는 `u64`) 사이의 cast는 새 범위 증명서를 만든다. 그 뒤 한쪽에 대한 분기 조건은 다른 쪽에 전달되지 않는다.
 
 구멍, 공리, `--allow-axioms`는 쓰지 않는다. 기존 정리와 테스트를 약하게 바꾸지 않는다.

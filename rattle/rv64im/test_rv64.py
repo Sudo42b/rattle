@@ -357,6 +357,71 @@ class FirmwareTests(WordCases, unittest.TestCase):
                 self.build("fn main(x: u32) -> u8 { let u = x as usize; if x == 0 { 0 } else { " + body + " } }",
                            "--input32", "0", error=error)
 
+    def certify_u64(self, cases):
+        edges = [0x89abcdef, 0, 1, 255, 0x7fffffff, 0x80000000, 0xffffffff]
+        prelude = """struct Mixed { a: u32, b: u64 }
+            fn twice(s: Mixed) -> Mixed { Mixed { a: s.a, b: s.b * 2 } }
+            fn scale(n: u64, by: u64) -> u64 { n * by }
+            fn main(x: u32) -> u8 { let u = x as u64; """
+        for body, expected in cases:
+            with self.subTest(body=body):
+                self.certify(prelude + body + " }", expected, edges)
+
+    def test_word_u64_arithmetic(self):
+        self.certify_u64([
+            ("((u + 0xffffffff) >> 32) as u8", lambda x: x + 0xffffffff >> 32),
+            ("((0xffffffffffffffff - u) >> 56) as u8", lambda x: 255),
+            ("(u * u >> 56) as u8", lambda x: x * x >> 56),
+            ("if u == 0 { 0 } else { (0xffffffffffffffff / u >> 32 > 1) as u8 }",
+             lambda x: int(x > 0 and (2**64 - 1) // x >> 32 > 1)),
+            ("((u << 32 | u) % 0xfffffffffffffff1 % 251) as u8", lambda x: (x << 32 | x) % 0xfffffffffffffff1 % 251),
+            ("(((u << 32) & 0xff00000000000000) >> 56) as u8", lambda x: x >> 24),
+            ("((!u ^ u) >> 56) as u8", lambda x: 255),
+        ])
+
+    def test_word_u64_comparisons_and_casts(self):
+        self.certify_u64([
+            ("(u << 32 >= 0x8000000000000000) as u8", lambda x: x >> 31),
+            ("(u == 0x80000000) as u64 as u8", lambda x: int(x == 2**31)),
+            ("if u < 100 { u as u8 } else { 100 }", lambda x: min(x, 100)),
+            ("let n = (u * 256) as usize; (n as u64 >> 32) as u8", lambda x: x >> 24),
+            ("((u >> 16) as u16 as u64 >> 8) as u8", lambda x: x >> 24),
+            ("((u >> 24) as u8 as u64 * 0x100000000 >> 32) as u8", lambda x: x >> 24),
+            ("let v = (u / 2) as u32; (v >> 23) as u8", lambda x: x >> 24),
+        ])
+
+    def test_word_u64_memory_and_calls(self):
+        self.certify_u64([
+            ("let mut v = u; let p = &mut v; *p = *p * 256; (v >> 32) as u8", lambda x: x >> 24),
+            ("let a = [u * 256, 9]; let b = a; (b[(x & 1) as usize] >> 32) as u8", lambda x: 0 if x & 1 else x >> 24),
+            ("let t = twice(Mixed { a: x, b: u * 256 }); (t.b >> 33) as u8", lambda x: x >> 24),
+            ("(scale(u, 0x100000000) >> 56) as u8", lambda x: x >> 24),
+            ("let mut i = 0u64; let mut t = 0u64; while i < 3 { t = t + u; i = i + 1; } (t >> 32) as u8",
+             lambda x: 3 * x >> 32),
+        ])
+
+    def test_word_u64_faults_and_changed_certificates(self):
+        # Each sample is defined, so only the proof for every input can refuse.
+        for x, body, error in [(0, "(u * u * u >> 63) as u8", "u64 or usize times without overflow"),
+                            (0, "(u + 0xffffffffffffffff >> 63) as u8", "u64 or usize plus without overflow"),
+                            (1, "(u - 1) as u8", "u64 or usize subtraction without underflow"),
+                            (1, "(1 / u) as u8", "positive divisor"),
+                            (0, "(u * 2) as u32 as u8", "cannot prove u32 cast"),
+                            (0, "(u << u) as u8", "shift count in 0..63")]:
+            with self.subTest(body=body):
+                self.build("fn main(x: u32) -> u8 { let u = x as u64; " + body + " }", "--input32", str(x), error=error)
+        # The hints are untrusted. The kernel must refuse another answer, even
+        # one that agrees with the program at the sampled input.
+        self.build("fn main(x: u32) -> u8 { ((x as u64 + 0xffffffff) >> 32) as u8 }", "--input32", "0", "--expect", "0")
+        proof = self.out / "proof"
+        module = proof / rv64.MODULE
+        original = module.read_text()
+        changed = re.sub(r"answer x =.*?\n\n", "answer x = 0\n\n", original, flags=re.S)
+        self.assertNotEqual(changed, original)
+        module.write_text(changed)
+        with self.assertRaisesRegex(rv64.Error, "in `mir`|in `machine`"):
+            rv64.antt(proof, "check", rv64.MODULE)
+
     def test_word_certificate_checks_each_path_and_bound(self):
         self.build((EXAMPLES / "clamp.rt").read_text(), "--input32", "0", "--expect", "0")
         proof = self.out / "proof"

@@ -1,7 +1,7 @@
 -- A compositional proof about the actual scalar instruction selector. The
 -- operands, other registers, stack and PC are arbitrary. No test vectors.
 -- `value` is the width of the operands. A u32 uses the W instructions, whose
--- operands and result are sign-extended; a usize fills the register.
+-- operands and result are sign-extended; a usize or a u64 fills the register.
 from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
 from RattleIntegers.Integer use pos, ℤ, ◌-ℤ◌
 from RattleIntegers.Proofs.Modulo use modulo-sub

@@ -38,7 +38,7 @@ from std.Bool use Bool, cond, false, not, true
 """
 
 WORDS = 2**32
-USIZES = 2**64  # A usize on a 64-bit register. On a 32-bit one it has the kind of a u32.
+USIZES = 2**64  # A u64, or a usize on a 64-bit register: both have the kind "usize".
 MAX_PATHS = 32
 MAX_STATEMENTS = 2048
 MAX_ITERATIONS = 100
@@ -247,6 +247,7 @@ def calculate(op, a, b, ordered):
     x, y = a.name, b.name
     words = a.words
     width = words.bit_length() - 1
+    label = {"usize": "u64 or usize"}.get(a.kind, a.kind)
     if op == "mask":
         return min(a.cap, b.cap), "", f"bit_and {x} {y}"
     if op in {"combine", "toggle"}:
@@ -278,10 +279,10 @@ def calculate(op, a, b, ordered):
         term = f"{x} * {y}"
     else:
         if a.minimum < b.cap - 1 and x != y and (y, x) not in ordered:
-            raise Unsupported(f"cannot establish {a.kind} subtraction without underflow")
+            raise Unsupported(f"cannot establish {label} subtraction without underflow")
         return a.cap - b.minimum, f" {b.minimum} grind_qf (grind_qf {b.name}.below)", f"{x} - {y}"
     if cap > words:
-        raise Unsupported(f"cannot establish {'usize' if words == USIZES else 'u32'} {op} without overflow")
+        raise Unsupported(f"cannot establish {label if words == USIZES else 'u32'} {op} without overflow")
     return cap, " omega", term
 
 

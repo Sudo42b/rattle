@@ -1,4 +1,4 @@
--- Range certificates of usize values. A cast between u32 and usize keeps the
+-- Range certificates of usize and u64 values, which are one type here. A cast between u32 and usize keeps the
 -- number and its bound, and only changes which modulus the bound is below.
 from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
 from RattleLanguage.Target use bits32, bits64

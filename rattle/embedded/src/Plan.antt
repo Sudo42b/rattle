@@ -150,6 +150,15 @@ value i (M.cast M.usize (M.int M.u8) (M.copy j)) = size_narrow i j
 value i (M.cast M.usize (M.int M.u32) (M.copy j)) = size_widen i j
 value i (M.cast (M.int M.u32) M.usize (M.copy j)) = size_widen i j
 value i (M.cast (M.int M.u8) M.usize (M.copy j)) = size_widen i j
+value i (M.binary op (M.int M.u64) (M.copy j) (M.copy k)) = operation op i j k
+value i (M.cast (M.int M.u64) (M.int M.u8) (M.copy j)) = size_narrow i j
+value i (M.cast (M.int M.u64) (M.int M.u32) (M.copy j)) = size_widen i j
+value i (M.cast (M.int M.u64) M.usize (M.copy j)) = size_widen i j
+value i (M.cast (M.int M.u32) (M.int M.u64) (M.copy j)) = size_widen i j
+value i (M.cast (M.int M.u16) (M.int M.u64) (M.copy j)) = size_widen i j
+value i (M.cast (M.int M.u8) (M.int M.u64) (M.copy j)) = size_widen i j
+value i (M.cast M.usize (M.int M.u64) (M.copy j)) = size_widen i j
+value i (M.cast M.bool (M.int M.u64) (M.copy j)) = size_widen i j
 value _ _ = unsupported
 
 abbrev arguments : List M.Operand → List Hint
@@ -168,6 +177,7 @@ values ctx i (M.extract (M.copy j) variant index) = [ extracting i j variant ind
 values ctx i (M.intrinsic (M.repeat _) [ M.copy j ]) = [ repeated i j ]
 values ctx i (M.variant_of (M.copy j)) = [ tagging i j ]
 values _ i (M.operand (M.constant M.usize n)) = [ size_literal i n ]
+values _ i (M.operand (M.constant (M.int M.u64) n)) = [ size_literal i n ]
 values _ i rhs = [ value i rhs ]
 
 abbrev keys : List ℕ → List Hint
