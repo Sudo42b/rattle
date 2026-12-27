@@ -135,10 +135,12 @@ recorder register = record {
   invoke = λ _. done;
   arity = λ _. done;
   send = λ _ _. done;
-  receive = λ _ _. done;
+  receive = λ _ _ _. done;
+  outgoing = λ _. 0;
+  by_value = λ _. std.Bool.false;
   frame = λ n. n;
-  enter = λ _ _. done;
-  leave = λ _. done;
+  enter = λ _ _ _. done;
+  leave = λ _ _. done;
   clear = λ _. done;
   constant = λ _ _. done;
   scalar = λ _. done;
@@ -159,14 +161,14 @@ recorder register = record {
 }
 
 -- Local 3 lies after the return address and three slots of one register.
-slot32 : RattleEmbedded.Scalar.write (recorder bits32) 5 3 [] ≡ accepted (tt, [ 4, 16 ])
+slot32 : RattleEmbedded.Scalar.write (recorder bits32) 0 5 3 [] ≡ accepted (tt, [ 4, 16 ])
 slot32 = refl
 
-slot64 : RattleEmbedded.Scalar.write (recorder bits64) 5 3 [] ≡ accepted (tt, [ 8, 32 ])
+slot64 : RattleEmbedded.Scalar.write (recorder bits64) 0 5 3 [] ≡ accepted (tt, [ 8, 32 ])
 slot64 = refl
 
-read32 : RattleEmbedded.Scalar.read (recorder bits32) 5 (M.copy 3) [] ≡ accepted (tt, [ 32, 16 ])
+read32 : RattleEmbedded.Scalar.read (recorder bits32) 0 5 (M.copy 3) [] ≡ accepted (tt, [ 32, 16 ])
 read32 = refl
 
-read64 : RattleEmbedded.Scalar.read (recorder bits64) 5 (M.copy 3) [] ≡ accepted (tt, [ 64, 32 ])
+read64 : RattleEmbedded.Scalar.read (recorder bits64) 0 5 (M.copy 3) [] ≡ accepted (tt, [ 64, 32 ])
 read64 = refl

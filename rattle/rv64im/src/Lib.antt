@@ -11,6 +11,7 @@ pub mod Block
 pub mod Operation
 pub mod Route
 pub mod Exit
+pub mod Crossing
 pub mod Codegen
 pub mod Emitter
 pub mod Machine

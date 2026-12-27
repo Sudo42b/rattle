@@ -438,6 +438,16 @@ class Walk:
     entry = "Words"  # The module of the certificates for the input's type.
     limit = "modulus"  # The exclusive bound of the input, by its name in a proof.
     main = ""  # Suffix of the lemmas of `Main` for that type.
+    calls = False  # Whether the walk stops at each call and return.
+    by_value = 0  # The largest aggregate that a call passes as its words.
+
+    def words_of(self, shape):
+        """How many argument words a value of this shape takes."""
+        direct = shape.kind == "aggregate" and shape.size <= self.by_value
+        return -(-shape.size // self.register) if direct else 1
+
+    def crossing(self, builder, count, pc, moved, returning):
+        """Follow aggregates that a call or return moves in registers."""
 
     def __init__(self, words):
         self.words = words
@@ -484,6 +494,7 @@ class Builder:
         self.math = [f"  abbrev v0 : {self.values[0].calc}.Number", f"  v0 = {self.values[0].calc}.input x hx"]
         self.contract_lemmas = []
         self.indices = 0
+        self.crossings = 0
         self.answer = ["    let v0 = x in"]
         self.steps = ["    let m = P.extract (P.lookup (lower source tt)) found in",
                       "    let e = P.env m in", f"    let initial = P.start{walk.main} x in"]
@@ -919,10 +930,16 @@ class Builder:
         self.env = self.bind(f"P.env {callee}")
         self.state = self.bind(f"P.frame (D2.values {params}) {start}.world")
         self.values = {i: v.loaded() for i, v in enumerate(actual)}
+        if self.walk.calls:
+            self.pass_words(fid, actual)
         self.pointers = {i: v.pointer for i, v in enumerate(actual) if v.kind == "pointer"}
         # A callee sees the same MIR memory, including its caller's borrowed
         # values. Stores through &mut must remain visible after it returns.
         trace, local, result = self.function(fid, callee)
+        if self.walk.calls:
+            count, pc = next(self.instructions)
+            direct = result.kind == "aggregate" and result.shape.size <= self.walk.by_value
+            self.walk.crossing(self, count, pc, [(0, result)] if direct else [], True)
         self.env, self.values, self.pointers, self.memory, self.guard_locals, self.fid = self.callers.pop()
         out = self.bind(f"G.retype {callee}.base {callee}.f.result {result.as_cell()} refl")
         returned = self.bind(
@@ -935,6 +952,24 @@ class Builder:
         caller_out = self.bind(f"G.retype {self.env}.base (G.type_at {self.env} {dst}) {out} refl")
         return self.step(f"D2.direct {self.env} {start} {dst} {fid} {operands} {params} {caller_out} "
                          f"{trace}.post.world refl refl refl refl refl {returned} refl", at=start)
+
+    def pass_words(self, fid, actual):
+        """The places of the arguments, as the calling convention counts them."""
+        shapes = self.types[fid]
+        result = shapes[self.functions[fid][-1].args[0]]
+        place = int(result is not None and result.kind == "aggregate" and result.size > self.walk.by_value)
+        moved = []
+        for i, v in enumerate(actual):
+            words = 1
+            if v.kind == "aggregate":
+                words = self.walk.words_of(v.shape)
+                if v.shape.size <= self.walk.by_value:
+                    moved.append((place, v))
+            elif place >= 8:  # One more load and store, on the stack.
+                self.values[i] = self.values[i].loaded()
+            place += words
+        count, pc = next(self.instructions)
+        self.walk.crossing(self, count, pc, moved, False)
 
     def number(self, expr, proof, calc="C"):
         name = f"v{len(self.answer)}"
@@ -1288,7 +1323,11 @@ class Builder:
         return trace, local, self.values[local]
 
     def finish(self, entry):
+        if self.walk.calls:
+            next(self.instructions)
         trace, local, v = self.function(entry, "m")
+        if self.walk.calls:
+            next(self.instructions)
         if v.kind != "u8" or next(self.instructions, None) is not None:
             raise Unsupported("expected a word program returning one byte")
         count, peak = self.walk.count, self.walk.peak

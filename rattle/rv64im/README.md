@@ -39,13 +39,17 @@ calling convention tests also use `riscv64-unknown-elf-gcc`. The tests were run 
 - As the RISC-V calling convention says, a register holds a `u32`
   sign-extended from 32 bits. `Ops.number` clears those copies of the sign
   before the value becomes a wider integer or a `match` key.
-- Scalar arguments use `a0` to `a7`, and a scalar result `a0`, as GCC does for
-  the same signatures. An aggregate above 16 bytes is passed by reference, and
-  returned through a pointer in `a0` that takes the place of an argument.
-- Two things differ from the standard convention. A ninth argument is refused,
-  not passed on the stack. An aggregate of up to 16 bytes also goes by
-  reference, where the standard uses registers. Firmware is one image without
-  foreign code, so only the generated functions see this.
+- Calls follow the standard convention for LP64. Arguments take `a0` to `a7`
+  and then doublewords on the stack. An aggregate of up to 16 bytes travels as
+  its words, which may be split between `a7` and the stack, and returns in `a0`
+  and `a1`. A larger one is passed by reference, and returned through a pointer
+  in `a0` that takes the place of an argument. The tests compare all of this
+  with the code of GCC for the same signatures.
+- A by-reference argument is the address of the caller's own local, not of a
+  copy. The generated functions never write through it, but the convention
+  would let foreign code do so.
+- The receiver stores such words byte by byte. [`Crossing.antt`](src/Crossing.antt)
+  proves that these are the bytes the sender had in memory.
 - A local takes one doubleword of the frame. The stack accepts `LD` and `SD`
   at multiples of eight, and narrower accesses at their own alignment.
 - The boot code sets `sp` with one `AUIPC`. The board wants a valid `sp` after

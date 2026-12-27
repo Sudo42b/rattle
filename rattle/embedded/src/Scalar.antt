@@ -1,9 +1,11 @@
 -- Non-addressed locals need only one register-sized slot.
+from Prim.Native.Nat use max
 from RattleEmbedded.Emitter use Ops
 use RattleLanguage.Syntax as M
 from RattleLanguage.Target use bits32, bits64
 from RattleLanguage.Value use unsigned_of
-from RattleReference.Prelude use Action, List, expect, get_elem?, invalid, ℕ, ◌*◌, ◌+◌, ◌>>=◌, ◌>>◌
+from RattleReference.Prelude use
+    Action, List, [], expect, get_elem?, invalid, pure, ℕ, ◌*◌, ◌++◌, ◌+◌, ◌>>=◌, ◌>>◌, ◌∷◌
 
 mod Scalar (ops : Ops) where
 -- A slot holds a whole register, whatever the width of the value in it.
@@ -13,35 +15,70 @@ bytes = elim ops.register [ bits32 ↦ 4 | bits64 ↦ 8 ]
 abbrev pub whole : M.Ty
 whole = M.int (RattleEmbedded.Word.integer ops.register)
 
-abbrev slot : M.Local → ℕ
-slot x = bytes + bytes * x
-
 abbrev Build : Type 0 → Type 0
 Build = Action ops.Image
 
-abbrev pub read : (rd : ℕ) → M.Operand → Build Unit
-read rd (M.copy x) = ops.load rd ops.sp (slot x) whole
-read rd (M.constant ty n) = do ops.constant rd n; ops.extend rd ty
+-- The functions that a body calls, without the statements after an exit, which
+-- have no code. The frame has room for the arguments of each.
+abbrev mutual
+  pub calls : M.Body → List ℕ
+  calls M.skip = []
+  calls (M.seq first rest) = elim first [
+    | M.exit _ ↦ []
+    | M.return _ ↦ []
+    | M.abort _ ↦ []
+    | M.unreachable ↦ []
+    | _ ↦ called first ++ calls rest
+  ]
 
--- Switch keys are the original bit pattern: -1i8 has key 255 even
--- though the working register contains 0xffffffff.
-abbrev pub switch_bits : List M.Ty → M.Operand → Build Unit
-switch_bits types (M.constant ty n) = ops.scalar ty >> ops.constant ops.t0 n
-switch_bits types (M.copy x) = do
-  ty ← expect "missing switch local" (get_elem? types x)
-  read ops.t0 (M.copy x)
-  let unsigned = λ (own : M.Ty). ops.extend ops.t0 own >> ops.number ops.t0 own
-  elim ty [ M.int number ↦ unsigned (M.int (unsigned_of number)) | other ↦ ops.scalar other ]
+  called : M.Statement → List ℕ
+  called (M.call _ (M.function id []) _) = [ id ]
+  called (M.with_storage _ _ body) = calls body
+  called (M.block body) = calls body
+  called (M.loop body) = calls body
+  called (M.cond _ left right) = calls left ++ calls right
+  called (M.switch _ arms) = in_arms arms
+  called _ = []
 
-abbrev pub write : (rd x : ℕ) → Build Unit
-write rd x = ops.store bytes rd ops.sp (slot x)
+  in_arms : M.Arms → List ℕ
+  in_arms (M.otherwise body) = calls body
+  in_arms (M.arm _ body rest) = calls body ++ in_arms rest
 
--- The source evaluator must succeed; strict overflows, invalid shifts,
--- division by zero and out-of-range casts are rejected before publication.
-abbrev pub compute : M.Rvalue → Build Unit
-compute (M.operand source) = read ops.t0 source
-compute (M.binary how ty a b) = do ops.scalar ty; read ops.t0 a; read ops.t1 b; ops.arithmetic how ty
-compute (M.unary M.neg ty a) = do ops.scalar ty; read ops.t0 a; ops.negate
-compute (M.unary M.not ty a) = do ops.scalar ty; read ops.t0 a; ops.invert
-compute (M.cast from to a) = do ops.scalar from; ops.scalar to; read ops.t0 a; ops.number ops.t0 from
-compute _ = invalid "unsupported value, cast or intrinsic"
+abbrev pub room : (words : ℕ → Build ℕ) → List ℕ → Build ℕ
+room _ [] = pure 0
+room words (id ∷ rest) = do
+  here ← words id
+  more ← room words rest
+  pure (max (ops.outgoing here) more)
+
+-- The return address lies at `link`, and the slots follow it.
+mod _ (link : ℕ) where
+  abbrev slot : M.Local → ℕ
+  slot x = link + (bytes + bytes * x)
+
+  abbrev pub read : (rd : ℕ) → M.Operand → Build Unit
+  read rd (M.copy x) = ops.load rd ops.sp (slot x) whole
+  read rd (M.constant ty n) = do ops.constant rd n; ops.extend rd ty
+
+  -- Switch keys are the original bit pattern: -1i8 has key 255 even
+  -- though the working register contains 0xffffffff.
+  abbrev pub switch_bits : List M.Ty → M.Operand → Build Unit
+  switch_bits types (M.constant ty n) = ops.scalar ty >> ops.constant ops.t0 n
+  switch_bits types (M.copy x) = do
+    ty ← expect "missing switch local" (get_elem? types x)
+    read ops.t0 (M.copy x)
+    let unsigned = λ (own : M.Ty). ops.extend ops.t0 own >> ops.number ops.t0 own
+    elim ty [ M.int number ↦ unsigned (M.int (unsigned_of number)) | other ↦ ops.scalar other ]
+
+  abbrev pub write : (rd x : ℕ) → Build Unit
+  write rd x = ops.store bytes rd ops.sp (slot x)
+
+  -- The source evaluator must succeed; strict overflows, invalid shifts,
+  -- division by zero and out-of-range casts are rejected before publication.
+  abbrev pub compute : M.Rvalue → Build Unit
+  compute (M.operand source) = read ops.t0 source
+  compute (M.binary how ty a b) = do ops.scalar ty; read ops.t0 a; read ops.t1 b; ops.arithmetic how ty
+  compute (M.unary M.neg ty a) = do ops.scalar ty; read ops.t0 a; ops.negate
+  compute (M.unary M.not ty a) = do ops.scalar ty; read ops.t0 a; ops.invert
+  compute (M.cast from to a) = do ops.scalar from; ops.scalar to; read ops.t0 a; ops.number ops.t0 from
+  compute _ = invalid "unsupported value, cast or intrinsic"

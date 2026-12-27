@@ -23,6 +23,34 @@ def c_literal(ty, n):
     return f"({C_TYPES[ty]}){n % 2**64}ul"
 
 
+# Layouts of up to 16 bytes, which travel in registers: one or two words, with
+# and without padding, with a short last word, and with a field at every width.
+SMALL = {
+    "One": ["u8"], "Word": ["u32"], "Long": ["u64"], "Bytes": ["u8", "i8", "bool"],
+    "Mixed": ["u8", "u32", "u16"], "Three": ["u32", "i32", "u32"], "Signed": ["i64", "i16", "u8"],
+    "Pair": ["u64", "u64"],
+}
+WIDTH = {"u8": 1, "i8": 1, "bool": 1, "u16": 2, "i16": 2, "u32": 4, "i32": 4}
+
+
+def layout(types):
+    """(offset, size) of each field, and the size of the struct."""
+    at, places = 0, []
+    for ty in types:
+        size = WIDTH.get(ty, 8)
+        at = -(-at // size) * size
+        places.append((at, size))
+        at += size
+    align = max(size for _, size in places)
+    return places, -(-at // align) * align
+
+
+def value(ty, seed):
+    n = 0x9ddfea08eb382d69 * (seed + 1) % 2**64 >> 1
+    bits = 8 * WIDTH.get(ty, 8)
+    return n % 2 if ty == "bool" else n % 2**(bits - 1) - (2**(bits - 1) if ty[0] == "i" else 0)
+
+
 class AbiCases:
     """Each program is proved as usual. Its registers are then read from QEMU
     at every call and return, next to those of the same calls in C."""
@@ -41,15 +69,22 @@ class AbiCases:
         return states
 
     def calls(self, raw, word=None, size=4):
-        """(registers at the entry, registers after the return) of every call, in order."""
+        """(registers at the entry, registers after the return) of every call, in
+        order. "stack" has the doublewords from the stack pointer of the caller up."""
         words = [w for (w,) in struct.iter_unpack("<I", raw)]
         states = self.registers(raw, word, size)
-        result = []
-        for i, (pc, _) in enumerate(states[:-1]):
+        result, memory = [], {}
+        for i, (pc, state) in enumerate(states[:-1]):
             inst = words[(pc - rv64.BASE) // 4]
+            if inst & 127 == 0x23:
+                offset = (inst >> 25) << 5 | inst >> 7 & 31
+                at = state[inst >> 15 & 31] + offset - (offset >> 11 << 12)
+                for k in range(1 << (inst >> 12 & 7)):
+                    memory[at + k] = state[inst >> 20 & 31] >> 8 * k & 255
             if inst & 0xfff in (0x6f | LINK, 0x67 | LINK):
                 entry = states[i + 1][1]
                 self.assertEqual(entry[1], pc + 4)
+                entry["stack"] = [sum(memory.get(entry[2] + 8 * n + k, 0) << 8 * k for k in range(8)) for n in range(8)]
                 after = next(s for at, s in states[i + 1:] if at == pc + 4 and s[2] == entry[2])
                 result.append((entry, after))
         return result
@@ -66,9 +101,10 @@ class AbiCases:
         subprocess.run([tool + "gcc", "-march=rv64im", "-mabi=lp64", "-mcmodel=medany", "-O1", "-ffreestanding",
                         "-nostdlib", "-fno-toplevel-reorder", "-Wl,-Ttext=0x80000000,--build-id=none",
                         "abi.c", "-o", "abi.elf"], cwd=self.work, check=True)
-        subprocess.run([tool + "objcopy", "-O", "binary", "-j", ".text", "abi.elf", "gcc.bin"],
+        subprocess.run([tool + "objcopy", "-O", "binary", "abi.elf", "gcc.bin"],
                        cwd=self.work, check=True)
-        return (self.work / "gcc.bin").read_bytes()
+        raw = (self.work / "gcc.bin").read_bytes()  # With the constants after the code.
+        return raw + bytes(-len(raw) % 4)
 
     def test_abi_scalar_arguments_match_gcc(self):
         # Every type meets every register, and every extreme value.
@@ -175,18 +211,121 @@ class AbiCases:
                 self.assertEqual(a[i], b[i])
         self.assertNotEqual(a[10], a[12])
 
-    def test_abi_arguments_beyond_the_registers_are_refused(self):
-        # The convention puts a ninth argument on the stack. This backend has
-        # no such code, so it must refuse the program and not drop the value.
-        big = "struct Big { a: u64, b: u64, c: u64 }\n"
-        def program(count, result, use, at="0"):
-            names = [f"a{i}" for i in range(count)]
-            return (big + f"fn f({', '.join(n + ': u64' for n in names)}) -> {result} {{ {use} }}\n"
-                    f"fn main() -> u8 {{ let r = f({', '.join(map(str, range(1, count + 1)))}); {at} }}")
-        made = "Big { a: a0, b: a6, c: a3 }"
-        self.rattle(program(8, "u64", "a7", "r as u8"), 8)
-        self.rattle(program(7, "Big", made, "(r.a + r.b * 10) as u8"), 71)
-        for source in [program(9, "u64", "a8", "r as u8"), program(9, "u64", "a0", "r as u8"),
-                       program(8, "Big", made, "r.a as u8")]:
+    def test_abi_small_aggregates_in_registers_match_gcc(self):
+        self.small_aggregates(0, 1, 5, 6)
+
+    def test_abi_small_aggregates_on_the_stack_match_gcc(self):
+        # Two words are split between a7 and the stack, or both on the stack.
+        self.small_aggregates(7, 8, 9)
+
+    def small_aggregates(self, *places):
+        def used(state, first, types):
+            """The bytes of the fields. The convention leaves padding undefined."""
+            words = [state[10 + i] for i in range(8)] + state.get("stack", [])
+            data = b"".join(w.to_bytes(8, "little") for w in words[first:first + 2])
+            return [data[at:at + size] for at, size in layout(types)[0]]
+
+        for before in places:
+            rust, c = [], []
+            for name, types in SMALL.items():
+                fields = [value(ty, i + before) for i, ty in enumerate(types)]
+                lead = "".join(f"a{i}: u64, " for i in range(before))
+                args = "".join(f"{100 + i}, " for i in range(before))
+                made = ", ".join(f"f{i}: {literal(ty, n)}" for i, (ty, n) in enumerate(zip(types, fields)))
+                rust.append(f"struct {name} {{ {', '.join(f'f{i}: {ty}' for i, ty in enumerate(types))} }}\n"
+                            f"fn pass{name}({lead}s: {name}, last: i32) -> {name} {{ s }}\n"
+                            f"fn call{name}() -> u8 {{ pass{name}({args}{name} {{ {made} }}, -5); 0 }}")
+                c.append(f"struct {name} {{ {' '.join(f'{C_TYPES[ty]} f{i};' for i, ty in enumerate(types))} }};\n"
+                         f"__attribute__((noipa)) struct {name} pass{name}("
+                         f"{lead.replace(': u64', '').replace('a', 'unsigned long a')}struct {name} s, int last) {{ return s; }}\n"
+                         f"__attribute__((noipa)) void call{name}(void) {{ pass{name}({args}(struct {name}) {{ "
+                         f"{', '.join(c_literal(ty, n) for ty, n in zip(types, fields))} }}, -5); }}")
+            ours = self.calls(self.rattle(
+                "\n".join(rust) + "\nfn main() -> u8 { " + " ".join(f"call{name}();" for name in SMALL) + " 9 }", 9))
+            theirs = self.calls(self.gcc(
+                "\n".join(c) + "\nvoid first(void) { " + " ".join(f"call{name}();" for name in SMALL) + " }"))
+            self.assertEqual((len(ours), len(theirs)), (2 * len(SMALL) + 1,) * 2)
+            for (name, types), (a, after), (b, returned) in zip(SMALL.items(), ours[2::2], theirs[2::2]):
+                with self.subTest(before=before, layout=name):
+                    self.assertEqual(used(a, before, types), used(b, before, types))
+                    self.assertEqual(used(after, 0, types), used(returned, 0, types))
+                    words = lambda s: [s[10 + i] for i in range(8)] + s["stack"]
+                    last = before + -(-layout(types)[1] // 8)
+                    self.assertEqual(words(a)[last], 2**64 - 5)
+                    self.assertEqual(words(a)[:before] + words(a)[last:last + 1],
+                                     words(b)[:before] + words(b)[last:last + 1])
+
+    def test_abi_arguments_beyond_the_registers_match_gcc(self):
+        # Every type on the stack, with every extreme value. The callee returns
+        # the last one, so a place that it reads wrongly shows in the result.
+        types = list(C_TYPES)
+        rust, c, rows = [], [], []
+        for k in range(len(types)):
+            row = [types[(k + i) % len(types)] for i in range(12)]
+            values = [EDGES[ty][k % len(EDGES[ty])] for ty in row]
+            rows.append((row, values))
+            rust.append(f"fn f{k}({', '.join(f'a{i}: {ty}' for i, ty in enumerate(row))}) -> {row[8 + k % 4]} {{ a{8 + k % 4} }}\n"
+                        f"fn call{k}() -> u8 {{ f{k}({', '.join(map(literal, row, values))}); 0 }}")
+            c.append(f"__attribute__((noipa)) {C_TYPES[row[8 + k % 4]]} f{k}("
+                     f"{', '.join(f'{C_TYPES[ty]} a{i}' for i, ty in enumerate(row))}) {{ return a{8 + k % 4}; }}\n"
+                     f"__attribute__((noipa)) void call{k}(void) {{ f{k}({', '.join(map(c_literal, row, values))}); }}")
+        ours = self.calls(self.rattle(
+            "\n".join(rust) + "\nfn main() -> u8 { " + " ".join(f"call{k}();" for k in range(len(rows))) + " 9 }", 9))
+        theirs = self.calls(self.gcc(
+            "\n".join(c) + "\nvoid first(void) { " + " ".join(f"call{k}();" for k in range(len(rows))) + " }"))
+        self.assertEqual((len(ours), len(theirs)), (2 * len(rows) + 1,) * 2)
+        for (row, values), (a, after), (b, returned) in zip(rows, ours[2::2], theirs[2::2]):
+            with self.subTest(types=row, values=values):
+                self.assertEqual([a[i] for i in range(10, 18)], [b[i] for i in range(10, 18)])
+                self.assertEqual(a["stack"][:4], b["stack"][:4])
+                self.assertEqual(a["stack"][:4], [n % 2**64 if ty != "u32" else (n ^ 2**31) - 2**31 & 2**64 - 1
+                                                  for ty, n in zip(row[8:], values[8:])])
+                self.assertEqual(after[10], returned[10])
+                self.assertEqual(a[2] % 16, 0)
+
+    INPUTS = [0x89abcdef, 0, 1, 9, 10, 0x7fffffff, 0x80000000, 0xffffffff]
+
+    def test_abi_small_aggregates_are_proved_for_every_input(self):
+        for source, expected in [
+            # Padding, a copy that is passed on as it came, and a result.
+            ("""struct P { a: u8, b: u32, c: u16, d: bool, e: u8 }
+                fn make(x: u32) -> P { P { a: (x >> 24) as u8, b: x, c: (x >> 16) as u16, d: x > 5, e: 200 } }
+                fn same(p: P) -> P { p }
+                fn high(p: P) -> u8 { if p.d { ((p.b >> 24) as u8) ^ p.a ^ ((p.c >> 8) as u8) } else { p.e } }
+                fn main(x: u32) -> u8 { high(same(make(x))) }""", lambda x: x >> 24 if x > 5 else 200),
+            # The tag of an enum still selects the arm.
+            ("""enum E { A(u32), B(u8), C }
+                fn make(x: u32) -> E { if x > 9 { E::A(x) } else if x > 0 { E::B(x as u8) } else { E::C } }
+                fn get(e: E) -> u8 { match e { E::A(x) => (x >> 24) as u8, E::B(b) => b, E::C => 77 } }
+                fn main(x: u32) -> u8 { get(make(x)) }""", lambda x: x >> 24 if x > 9 else x or 77),
+            # A constant field still bounds a loop and selects an arm.
+            ("""struct P { k: u8, n: u32, x: u32 }
+                fn f(p: P) -> u8 { let mut i = 0u32; while i < p.n { i = i + 1; }
+                    match p.k { 3 => (p.x >> 24) as u8, _ => 0 } }
+                fn main(x: u32) -> u8 { f(P { k: 3, n: 2, x: x }) }""", lambda x: x >> 24),
+        ]:
             with self.subTest(source=source):
-                self.build(source, error="at most eight arguments")
+                self.certify(source, expected, self.INPUTS)
+        self.certify("""struct P { a: u64, b: u64 }
+            fn turn(p: P) -> P { P { a: p.b, b: p.a } }
+            fn main(x: u64) -> u8 { let r = turn(turn(P { a: 3, b: x })); (r.b >> 56) as u8 }""",
+                     lambda x: x >> 56, self.LONGS, 8)
+
+    def test_abi_stack_arguments_are_proved_for_every_input(self):
+        for source, expected in [
+            # Split between a7 and the stack, and then all on the stack.
+            ("""struct P { a: u32, b: u16, c: u64 }
+                fn f(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, p: P, q: [u8; 3]) -> [u8; 3] {
+                    [q[1], (p.c >> 24) as u8, (p.b >> 8) as u8] }
+                fn main(x: u32) -> u8 {
+                    let r = f(1, 2, 3, 4, 5, 6, 7, P { a: x, b: (x >> 16) as u16, c: x as u64 }, [1, (x >> 24) as u8, 3]);
+                    (r[0] & r[1]) | r[2] }""", lambda x: x >> 24),
+            # A frame with stack arguments and a pointer for its own result.
+            ("""struct Big { a: u64, b: u64, c: u32 }
+                fn sum(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, h: u32, i: u32, big: Big) -> Big {
+                    Big { a: big.c as u64, b: big.a, c: i } }
+                fn wrap(x: u32) -> Big { sum(0, 0, 0, 0, 0, 0, 0, 0, x, Big { a: 1, b: 2, c: x }) }
+                fn main(x: u32) -> u8 { let r = wrap(x); ((r.a >> 24) as u8) & ((r.c >> 24) as u8) }""", lambda x: x >> 24),
+        ]:
+            with self.subTest(source=source):
+                self.certify(source, expected, self.INPUTS)

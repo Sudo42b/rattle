@@ -1,9 +1,13 @@
 -- A local scalar occupies one word; addressed values use their real MIR
--- layouts. send and receive let the backend choose each argument register.
+-- layouts. send and receive let the backend choose the place of each argument
+-- word: a register, or the stack. `outgoing` gives the bytes that a call with
+-- so many words needs at the bottom of the caller's frame, below the link.
+-- An aggregate of a size that is `by_value` travels as its words, and any
+-- other one by reference.
 -- The scratch registers t0/t1/t2 hold value, second operand, place address.
 use RattleLanguage.Syntax as M
 from RattleLanguage.Target use PointerSize
-from RattleReference.Prelude use Action, ℕ
+from RattleReference.Prelude use Action, Bool, ℕ
 
 pub record Ops : Type 1 where
   pub Image : Type 0
@@ -20,10 +24,12 @@ pub record Ops : Type 1 where
   pub invoke : ℕ → Action Image Unit
   pub arity : ℕ → Action Image Unit
   pub send : ℕ → (ℕ → Action Image Unit) → Action Image Unit
-  pub receive : ℕ → (ℕ → Action Image Unit) → Action Image Unit
+  pub receive : (size word : ℕ) → (ℕ → Action Image Unit) → Action Image Unit
+  pub outgoing : ℕ → ℕ
+  pub by_value : ℕ → Bool
   pub frame : ℕ → ℕ
-  pub enter : (size stop : ℕ) → Action Image Unit
-  pub leave : ℕ → Action Image Unit
+  pub enter : (size link stop : ℕ) → Action Image Unit
+  pub leave : (size link : ℕ) → Action Image Unit
   pub clear : (offset : ℕ) → Action Image Unit
   pub constant : (rd n : ℕ) → Action Image Unit
   pub scalar : M.Ty → Action Image Unit

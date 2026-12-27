@@ -7,7 +7,7 @@ from RattleRV64.Assembler use
 from RattleRV64.Encode use addi, alu, imm, ld, li, lw, over, sd, slli, srli, store
 from RattleRV64.Scalar use a0, arithmetic, extend, number, scalar, sp, t0, t1
 from RattleReference.Prelude use
-    invalid, require, ℕ, if◌then◌else◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌==◌, ◌>>◌
+    done, invalid, require, ℕ, if◌then◌else◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌==◌, ◌>>◌
 
 abbrev address : (rd base offset : ℕ) → Build Unit
 address rd base offset = do
@@ -29,20 +29,36 @@ load_scalar rd base offset M.raw_pointer = emit (ld rd base offset)
 load_scalar rd base offset M.non_null = emit (ld rd base offset)
 load_scalar _ _ _ _ = invalid "unsupported RV64 scalar layout"
 
-abbrev enter : (size stop : ℕ) → Build Unit
-enter size stop = do
+abbrev enter : (size link stop : ℕ) → Build Unit
+enter size link stop = do
   require (size < 2048) "RV64 frame exceeds ADDI range"
   emit (addi sp sp (4096 - size))
   words (li t0 stack_low)
   emit (over 7 sp t0)
   go 0 stop
-  emit (sd 1 sp 0)
+  emit (sd 1 sp link)
 
-abbrev leave : ℕ → Build Unit
-leave size = do
-  emit (ld 1 sp 0)
+abbrev leave : (size link : ℕ) → Build Unit
+leave size link = do
+  emit (ld 1 sp link)
   emit (addi sp sp size)
   emit (imm 0x67 0 0 1 0)
+
+-- The standard calling convention: eight words in registers, and the others in
+-- doublewords from the caller's stack pointer up.
+abbrev send : (word : ℕ) → (ℕ → Build Unit) → Build Unit
+send word load =
+    if word < 8 then load (a0 + word)
+    else do load t0; emit (sd t0 sp (8 * (word - 8)))
+
+abbrev receive : (size word : ℕ) → (ℕ → Build Unit) → Build Unit
+receive size word save =
+    if word < 8 then save (a0 + word)
+    else do
+      let offset = size + 8 * (word - 8)
+      require (offset < 2048) "RV64 address exceeds immediate range"
+      emit (ld 7 sp offset)
+      save 7
 
 abbrev pub ops : Ops
 ops = record {
@@ -58,9 +74,11 @@ ops = record {
   go = go 0;
   function_label = function_label;
   invoke = λ id. go 1 (function_label id);
-  arity = λ n. require (n < 9) "RV64 accepts at most eight arguments including any result pointer";
-  send = λ i load. load (a0 + i);
-  receive = λ i save. save (a0 + i);
+  arity = λ _. done;
+  send = send;
+  receive = receive;
+  outgoing = λ n. 8 * (n - 8);
+  by_value = λ size. size < 17;
   frame = λ n. (n + 15) / 16 * 16;
   enter = enter;
   leave = leave;

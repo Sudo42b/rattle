@@ -117,8 +117,6 @@ class FirmwareTests(AbiCases, WordCases, unittest.TestCase):
             ("static X: u8 = 1; fn main() -> u8 { X }", "plain functions"),
             ("fn main() -> u8 { unsafe { 1 } }", "unsafe"),
             ("fn main() -> u8 { prove! { impossible }; 1 }", "proofs"),
-            ("""fn f(a:u8,b:u8,c:u8,d:u8,e:u8,f:u8,g:u8,h:u8,i:u8) -> u8 { a }
-                fn main() -> u8 { f(1,2,3,4,5,6,7,8,9) }""", "eight arguments"),
         ]:
             with self.subTest(source=source):
                 self.build(source, error=error)

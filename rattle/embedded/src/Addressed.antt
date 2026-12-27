@@ -1,6 +1,7 @@
 -- Addressable values use the target's MIR layouts. Each local has private
 -- storage, as does each with_storage. Aggregate arguments are copied by
 -- value; aggregate results use a hidden caller-owned result pointer.
+from Prim.Native.Nat use min
 use RattleLanguage.Syntax as M
 from RattleDenotation.Context use Context, concrete, type_layout
 from RattleDenotation.Denotation use context_of
@@ -19,7 +20,7 @@ from std.Option use none, some
 mod Addressed (ops : Ops) where
 from RattleEmbedded.Word ops.register use modulus
 use RattleEmbedded.Scalar ops as S
-from RattleEmbedded.Scalar ops use bytes, whole
+from RattleEmbedded.Scalar ops use bytes, calls, room, whole
 
 abbrev Build : Type 0 → Type 0
 Build = Action ops.Image
@@ -65,11 +66,29 @@ mod _ (ctx : Context) where
     it ← layout ty
     pure (if is_scalar k then bytes else pad it.size)
 
-  abbrev offsets : (start : ℕ) → List M.Ty → Build (List ℕ × ℕ)
-  offsets start [] = pure ([], start)
-  offsets start (ty ∷ rest) = do
-    size ← span ty
-    (more, end) ← offsets (start + size) rest
+  abbrev by_value : M.Ty → Build Bool
+  by_value ty = do
+    k ← kind ty
+    if is_scalar k then pure false else do it ← layout ty; pure (ops.by_value it.size)
+
+  -- How many argument words a value takes: one, unless its bytes travel.
+  abbrev words : M.Ty → Build ℕ
+  words ty = do
+    direct ← by_value ty
+    if direct then (do it ← layout ty; pure (pad it.size / bytes)) else pure 1
+
+  -- A result that does not fit in registers has a pointer before the arguments.
+  abbrev hidden : M.Ty → Build ℕ
+  hidden ty = do
+    k ← kind ty
+    direct ← by_value ty
+    pure (if is_scalar k || direct then 0 else 1)
+
+  abbrev offsets : (M.Ty → Build ℕ) → (start : ℕ) → List M.Ty → Build (List ℕ × ℕ)
+  offsets _ start [] = pure ([], start)
+  offsets measure start (ty ∷ rest) = do
+    size ← measure ty
+    (more, end) ← offsets measure (start + size) rest
     pure (start ∷ more, end)
 
   abbrev buffers : (start : ℕ) → List (ℕ × M.Ty) → Build (List (ℕ × ℕ) × ℕ)
@@ -87,6 +106,20 @@ copy_bytes src source dest destination size =
       ops.load ops.t0 src (source + i) (M.int M.u8)
       ops.store 1 ops.t0 dest (destination + i)
 
+-- The bytes of one argument word go to memory one by one, so that a later
+-- access of any width finds the same bytes as in the original.
+abbrev unpack_word : (src destination size : ℕ) → Build Unit
+unpack_word src destination size = do
+  ops.address ops.t0 src 0
+  for_each (count_from 0 size) λ i. do
+    ops.store 1 ops.t0 ops.sp (destination + i)
+    ops.next_byte
+
+-- Each word of an aggregate of `size` bytes, with its number of bytes.
+abbrev each_word : (size : ℕ) → ((word size : ℕ) → Build Unit) → Build Unit
+each_word size act =
+    for_each (count_from 0 (pad size / bytes)) λ i. act i (min bytes (size - i * bytes))
+
 abbrev extend : (rd : ℕ) → Concrete → Build Unit
 extend _ (scalar M.raw_pointer) = done
 extend _ (scalar M.non_null) = done
@@ -94,7 +127,7 @@ extend rd (scalar ty) = ops.extend rd ty
 extend _ _ = invalid "expected a scalar value"
 
 mod _ (app : App) (ctx : Context) (types : List M.Ty) (slots : List ℕ)
-    (allocations : List (ℕ × ℕ)) (size stop : ℕ) where
+    (allocations : List (ℕ × ℕ)) (size link stop : ℕ) where
   abbrev offset : ℕ → Build ℕ
   offset i = expect "unknown local" (get_elem? slots i)
 
@@ -106,7 +139,7 @@ mod _ (app : App) (ctx : Context) (types : List M.Ty) (slots : List ℕ)
     k ← kind ctx (← local_type i)
     require (is_scalar k) "aggregate used as a scalar operand"
     ops.load rd ops.sp (← offset i) whole
-  read rd source = S.read rd source
+  read rd source = S.read link rd source
 
   abbrev source : ℕ → M.Operand → Build Unit
   source rd (M.copy i) = do
@@ -287,11 +320,26 @@ mod _ (app : App) (ctx : Context) (types : List M.Ty) (slots : List ℕ)
     ]
   assign dest value = compute value >> save dest
 
-  abbrev arguments : Bool → List M.Operand → Build Unit
-  arguments hidden args = do
-    let shift : ℕ = if hidden then 1 else 0
-    ops.arity (length args + shift)
-    for_each (numbered args) λ (i, arg). ops.send (shift + i) (λ r. source r arg)
+  -- `place` is where the convention puts the first word of the argument. The
+  -- parameter types have their meaning in the context of the callee.
+  abbrev pass : Context → (place : ℕ) → M.Operand → M.Ty → Build Unit
+  pass callee place (M.copy i) ty = do
+    direct ← by_value callee ty
+    if not direct then ops.send place (λ r. source r (M.copy i))
+      else do
+        it ← layout callee ty
+        start ← offset i
+        each_word it.size λ word _. ops.send (place + word) (λ r. ops.load r ops.sp (start + word * bytes) whole)
+  pass _ place arg _ = ops.send place (λ r. source r arg)
+
+  abbrev arguments : Context → (first : ℕ) → List M.Ty → List M.Operand → Build Unit
+  arguments callee first parameters args = do
+    (places, total) ← offsets callee (words callee) first parameters
+    ops.arity total
+    for_each (numbered args) λ (i, arg). do
+      place ← expect "too many arguments" (get_elem? places i)
+      ty ← expect "too many arguments" (get_elem? parameters i)
+      pass callee place arg ty
 
   abbrev mutual
     statement : M.Ty → List ℕ → M.Statement → Build Unit
@@ -301,11 +349,16 @@ mod _ (app : App) (ctx : Context) (types : List M.Ty) (slots : List ℕ)
       f ← expect "unknown callee" (app.program.functions id)
       callee ← expect "callee has no context" (context_of app.program.declarations f [])
       own ← kind callee f.result
-      let hidden = not (is_scalar own)
-      if hidden then ops.address ops.a0 ops.sp (← offset dest) else done
-      arguments hidden args
+      direct ← by_value callee f.result
+      first ← hidden callee f.result
+      if first == 1 then ops.address ops.a0 ops.sp (← offset dest) else done
+      arguments callee first f.parameters args
       ops.invoke id
-      if hidden then done else ops.store bytes ops.a0 ops.sp (← offset dest)
+      if direct then (do
+        it ← layout callee f.result
+        start ← offset dest
+        each_word it.size λ word size. unpack_word (ops.a0 + word) (start + word * bytes) size)
+        else if first == 1 then done else ops.store bytes ops.a0 ops.sp (← offset dest)
     statement result exits (M.with_storage i ty inner) = do
       buffer ← expect "missing stack buffer" (find (λ pair. pair.0 == i) allocations)
       ops.address ops.t0 ops.sp buffer.1
@@ -351,9 +404,17 @@ mod _ (app : App) (ctx : Context) (types : List M.Ty) (slots : List ℕ)
       ops.go target
     statement result _ (M.return value) = do
       own ← kind ctx result
-      if is_scalar own then read ops.a0 value
-          else do ops.load ops.t2 ops.sp bytes whole; store_value ops.t2 0 own value
-      ops.leave size
+      direct ← by_value ctx result
+      if direct then (elim value [
+        | M.copy i ↦ do
+          it ← layout ctx result
+          start ← offset i
+          each_word it.size λ word _. ops.load (ops.a0 + word) ops.sp (start + word * bytes) whole
+        | _ ↦ invalid "expected an aggregate in a local"
+      ])
+        else if is_scalar own then read ops.a0 value
+        else do ops.load ops.t2 ops.sp (link + bytes) whole; store_value ops.t2 0 own value
+      ops.leave size link
     statement _ _ M.unreachable = ops.go stop
     statement _ _ (M.abort _) = ops.go stop
     statement _ _ _ = invalid "unsupported addressed statement"
@@ -387,24 +448,36 @@ abbrev pub function : App → ℕ → (ℕ × M.Function) → Build Unit
 function app stop (id, f) = do
   ctx ← expect "function has no concrete context" (context_of app.program.declarations f [])
   let types = M.local_types f
-  (slots, end) ← offsets ctx (2 * bytes) types
+  let words_of = λ (callee : ℕ). (do
+    g ← expect "unknown callee" (app.program.functions callee)
+    its ← expect "callee has no context" (context_of app.program.declarations g [])
+    first ← hidden its g.result
+    (_, total) ← offsets its (words its) first g.parameters
+    pure total)
+  link ← room words_of (calls f.body)
+  (slots, end) ← offsets ctx (span ctx) (link + 2 * bytes) types
   (allocations, last) ← buffers ctx end (stored f.body)
   let size = ops.frame last
-  own ← kind ctx f.result
-  let hidden = not (is_scalar own)
-  let shift : ℕ = if hidden then 1 else 0
-  ops.arity (length f.parameters + shift)
+  first ← hidden ctx f.result
+  (places, total) ← offsets ctx (words ctx) first f.parameters
+  ops.arity total
   ops.mark (ops.function_label id)
-  ops.enter size stop
-  for_each (count_from 1 (size / bytes - 1)) λ i. ops.clear (i * bytes)
-  if hidden then ops.store bytes ops.a0 ops.sp bytes else done
+  ops.enter size link stop
+  for_each (count_from (link / bytes + 1) (size / bytes - (link / bytes + 1))) λ i. ops.clear (i * bytes)
+  if first == 1 then ops.store bytes ops.a0 ops.sp (link + bytes) else done
   for_each (numbered f.parameters) λ (i, ty). do
     own ← kind ctx ty
+    direct ← by_value ctx ty
     offset ← expect "missing argument slot" (get_elem? slots i)
-    ops.receive (shift + i) λ r.
-      if is_scalar own then ops.store bytes r ops.sp offset
-          else do
-            it ← layout ctx ty
-            copy_bytes r 0 ops.sp offset it.size
-  body app ctx types slots allocations size stop f.result [] f.body
+    place ← expect "missing argument slot" (get_elem? places i)
+    if direct then (do
+        it ← layout ctx ty
+        each_word it.size λ word n.
+          ops.receive size (place + word) (λ r. unpack_word r (offset + word * bytes) n))
+      else ops.receive size place λ r.
+        if is_scalar own then ops.store bytes r ops.sp offset
+            else do
+              it ← layout ctx ty
+              copy_bytes r 0 ops.sp offset it.size
+  body app ctx types slots allocations size link stop f.result [] f.body
   ops.go stop

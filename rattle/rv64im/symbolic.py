@@ -96,12 +96,103 @@ class Extended(Value):
         return f"({rule} (omega {self.name}.below) {self.register()})" if rule else self.register()
 
 
+STACK = 65536  # Addresses in a path are relative to the end of the stack region.
+
+
+def immediate(word):
+    return (word >> 20 & 2047) - (word >> 31 << 11)
+
+
+def store_offset(word):
+    return (word >> 25 & 63) << 5 | word >> 7 & 31
+
+
+def store_word(offset):
+    """sd t0, offset(sp)"""
+    return offset >> 5 << 25 | 5 << 20 | 2 << 15 | 3 << 12 | (offset & 31) << 7 | 0x23
+
+
+def is_load(word, register):
+    """ld register, _(sp)"""
+    return word & 0xfffff == 2 << 15 | 3 << 12 | register << 7 | 3
+
+
+def jump(word):
+    offset = ((word >> 21 & 1023) << 1 | (word >> 20 & 1) << 11 | (word >> 12 & 255) << 12) - (word >> 31 << 20)
+    return offset // 4
+
+
+def whole_words(value, at=0):
+    """Offsets of the doublewords that a u64 was stored to as one."""
+    if value.kind == "aggregate":
+        fields = zip(value.shape.variants[value.variant], value.fields, strict=True)
+        return {n for (shift, _), field in fields for n in whole_words(field, at + shift)}
+    return {at} if value.kind == "usize" and value.packed is None else set()
+
+
 class RV64(RV32):
     """The same instruction shapes, with OP-32 for a u32."""
     register = 8
     value = Extended
-    imports = "use {library}.Usize as U\n"
+    imports = "use {library}.Usize as U\nuse {library}.Crossing as X\nfrom {library}.Word use registers\n"
     arithmetic = {0x33, 0x3b}
+    calls = True
+    by_value = 16
+
+    def crossing(self, builder, count, pc, moved, returning):
+        words = [(place + n, v, n) for place, v in moved for n in range(self.words_of(v.shape))]
+        if not words:
+            return
+        # The words are loaded just before the call or return. The receiver
+        # unpacks each one in turn, with no branch but the stack check.
+        if returning:
+            leave = immediate(self.words[pc - 1])
+            lower, upper = STACK - self.used - leave, STACK - self.used
+            start = self.returns
+        else:
+            lower = STACK - self.used
+            start = pc + jump(self.words[pc])
+            upper = lower + immediate(self.words[start])
+        serial = builder.crossings
+        builder.crossings += 1
+        before, after = f"sent{serial}", f"received{serial}"
+        steps, at = [], start
+        for place, v, n in words:
+            register = 10 + place if place < 8 else 5
+            source = pc
+            if place >= 8:
+                while self.words[source] != store_word(8 * (place - 8)):
+                    source -= 1
+            while not is_load(self.words[source], register):
+                source -= 1
+            wanted = 0x00000293 | (register if place < 8 else 7) << 15  # addi t0, register, 0
+            while self.words[at] != wanted:
+                at += 1
+            size = min(8, v.shape.size - 8 * n)
+            steps.append((lower + immediate(self.words[source]),
+                          upper + store_offset(self.words[at + 1]), size, 1 if place < 8 else 2,
+                          8 * n in whole_words(v)))
+            at += 1 + 2 * size
+        arrived = count + 1 + at - start - (not returning)  # The trap's JAL is skipped.
+        builder.route.extend([
+            f"    let {before} = R.forward {builder.path} {count - builder.executed} refl in",
+            f"    let {after} = R.forward {before} {arrived - count} refl in",
+        ])
+        path = after
+        for k, (source, target, size, loads, whole) in enumerate(steps):
+            data, small = f"bytes{serial}_{k}", f"small{serial}_{k}"
+            join = "(X.whole _ omega)" if whole else "refl"
+            builder.route.extend([
+                f"    let {data} = X.bytes {before}.cursor {source} in",
+                f"    let {small} : X.Small {data} = ({', '.join(['omega'] * 8)}) in",
+            ])
+            for i in range(size):
+                name = f"received{serial}_{k}_{i}"
+                builder.route.append(
+                    f"    let {name} = X.place {path} {target + i} ({data} {i} % registers % 256) refl\n"
+                    f"      (X.same_byte {data} {small} {loads} _ {join} {i} omega) in")
+                path = name
+        builder.path, builder.executed = path, arrived
 
     def input(self):
         return self.value("v0", WORDS, encoded="(Exit.input v0.n (C.small v0))")
@@ -109,7 +200,7 @@ class RV64(RV32):
 
 class RV64Long(RV64):
     """The proofs for a u64 input."""
-    imports = RV64.imports + "from {library}.Word use registers\n"
+    imports = RV64.imports
     entry = "Longs"
     limit = "registers"
     main = "_long"

@@ -9,8 +9,9 @@ driver is not the instruction selector.
 - [Frontend](src/Frontend.antt) produces a linked MIR program.
   [Codegen](src/Codegen.antt) and [Addressed](src/Addressed.antt) traverse
   its functions using an architecture's [instruction operations](src/Emitter.antt).
-  Both internal ABIs store locals on the stack, pass arguments
-  in registers, and pass a hidden pointer for aggregate results.
+  Both internal ABIs store locals on the stack. A backend chooses how many
+  arguments go in registers and which aggregates travel by value. A result
+  that does not fit in registers has a hidden pointer.
 - The [board](src/Platform.antt) supplies a reset state, a deterministic
   decoder step and a stack policy. The decoder is separate from the emitter.
   The [runner](src/Runner.antt) checks the stack after each instruction and

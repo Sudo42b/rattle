@@ -67,6 +67,7 @@
 | 3a.5 | `gcd` 하나를 rv64 이미지로 만들어 증명하고 QEMU `virt`에서 실행 | 증명 통과, 종료 상태 21 | 완료 (`logs/step3a4-rv64im.md`) |
 | 3a.6 | 디코더·스테퍼가 2단계 모델과 일치함을 증명 | `antt check` 통과 | 계획 (2단계 선행) |
 | 3a.7 | ABI 테스트 작성. `SmitVadodariya/rattle`의 9번째 인자 스택 전달 사례를 참고하되 코드는 복사하지 않음 | 테스트가 통합 테스트에 포함됨 | 완료 (`logs/step3a7-abi.md`) |
+| 3a.8 | RV64 호출을 psABI에 맞춤: 16바이트 이하 구조체는 레지스터로, 8개를 넘는 인자는 스택으로 | GCC와 레지스터·스택 비교, 증명 통과, rv32 ELF 해시 불변 | 완료 (`logs/step3a8-standard-abi.md`) |
 
 ## 범위 밖
 

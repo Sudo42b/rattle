@@ -7,7 +7,7 @@ from RattleRV32.Assembler use
 from RattleRV32.Encode use addi, alu, imm, li, lw, over, store, sw
 from RattleRV32.Scalar use a0, arithmetic, extend, scalar, sp, t0, t1
 from RattleReference.Prelude use
-    done, invalid, require, ℕ, if◌then◌else◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌==◌, ◌>>◌
+    done, false, invalid, require, ℕ, if◌then◌else◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌==◌, ◌>>◌
 
 abbrev address : (rd base offset : ℕ) → Build Unit
 address rd base offset = do
@@ -27,18 +27,18 @@ load_scalar rd base offset M.raw_pointer = emit (lw rd base offset)
 load_scalar rd base offset M.non_null = emit (lw rd base offset)
 load_scalar _ _ _ _ = invalid "unsupported RV32 scalar layout"
 
-abbrev enter : (size stop : ℕ) → Build Unit
-enter size stop = do
+abbrev enter : (size link stop : ℕ) → Build Unit
+enter size link stop = do
   require (size < 2048) "RV32 frame exceeds ADDI range"
   emit (addi sp sp (4096 - size))
   words (li t0 stack_low)
   emit (over 7 sp t0)
   go 0 stop
-  emit (sw 1 sp 0)
+  emit (sw 1 sp link)
 
-abbrev leave : ℕ → Build Unit
-leave size = do
-  emit (lw 1 sp 0)
+abbrev leave : (size link : ℕ) → Build Unit
+leave size link = do
+  emit (lw 1 sp link)
   emit (addi sp sp size)
   emit (imm 0x67 0 0 1 0)
 
@@ -58,7 +58,9 @@ ops = record {
   invoke = λ id. go 1 (function_label id);
   arity = λ n. require (n < 9) "RV32 accepts at most eight arguments including any result pointer";
   send = λ i load. load (a0 + i);
-  receive = λ i save. save (a0 + i);
+  receive = λ _ i save. save (a0 + i);
+  outgoing = λ _. 0;
+  by_value = λ _. false;
   frame = λ n. (n + 15) / 16 * 16;
   enter = enter;
   leave = leave;

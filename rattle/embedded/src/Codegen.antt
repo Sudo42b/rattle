@@ -6,25 +6,25 @@ from RattleEmbedded.Frontend use App
 from RattleReference.Encoding.Numbering use never_type
 from RattleReference.Prelude use
     Action, List, [], done, expect, for_each, get_elem?, if◌then◌else◌, invalid, length, numbered,
-    require, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌∷◌
+    pure, require, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌∷◌
 
 mod Codegen (ops : Ops) where
 from RattleEmbedded.Word ops.register use modulus
-from RattleEmbedded.Scalar ops use bytes, compute, read, switch_bits, write
+from RattleEmbedded.Scalar ops use bytes, calls, compute, read, room, switch_bits, write
 use RattleEmbedded.Addressed ops as A
 
 abbrev Build : Type 0 → Type 0
 Build = Action ops.Image
 
-abbrev frame_size : List M.Ty → ℕ
-frame_size types = ops.frame (bytes + bytes * length types)
+abbrev frame_size : (link : ℕ) → List M.Ty → ℕ
+frame_size link types = ops.frame (link + (bytes + bytes * length types))
 
-abbrev arguments : List M.Operand → Build Unit
-arguments args = do
+abbrev arguments : (link : ℕ) → List M.Operand → Build Unit
+arguments link args = do
   ops.arity (length args)
-  for_each (numbered args) λ (i, arg). ops.send i (λ r. read r arg)
+  for_each (numbered args) λ (i, arg). ops.send i (λ r. read link r arg)
 
-mod _ (types : List M.Ty) (terms : List M.Term) (stop : ℕ) where
+mod _ (types : List M.Ty) (terms : List M.Term) (link stop : ℕ) where
   -- The reference reserves a temporary of type ! around an early exit.
   -- Its scope runs, but the exit prevents a value from being stored in it.
   abbrev storage : M.Ty → Build Unit
@@ -37,32 +37,32 @@ mod _ (types : List M.Ty) (terms : List M.Term) (stop : ℕ) where
   storage ty = ops.scalar ty
 
   abbrev save : M.Local → Build Unit
-  save dest = do ty ← expect "missing local" (get_elem? types dest); ops.extend ops.t0 ty; write ops.t0 dest
+  save dest = do ty ← expect "missing local" (get_elem? types dest); ops.extend ops.t0 ty; write link ops.t0 dest
 
   abbrev mutual
     statement : List ℕ → M.Statement → Build Unit
     statement _ (M.assign x (M.load (M.deref (M.copy y) ty))) = do
       ops.scalar ty
-      read ops.t0 (M.copy y)
-      write ops.t0 x
-    statement _ (M.assign x value) = compute value >> save x
-    statement _ (M.store (M.deref (M.copy x) ty) value) = do ops.scalar ty; read ops.t0 value; write ops.t0 x
+      read link ops.t0 (M.copy y)
+      write link ops.t0 x
+    statement _ (M.assign x value) = compute link value >> save x
+    statement _ (M.store (M.deref (M.copy x) ty) value) = do ops.scalar ty; read link ops.t0 value; write link ops.t0 x
     statement _ (M.call x (M.function id []) args) = do
-      arguments args
+      arguments link args
       ops.invoke id
-      write ops.a0 x
+      write link ops.a0 x
     statement exits (M.with_storage _ ty inner) = storage ty >> body exits inner
     statement exits (M.cond condition on_true on_false) = do
       other ← ops.label
       end ← ops.label
-      read ops.t0 condition
+      read link ops.t0 condition
       ops.if_zero other
       body exits on_true
       ops.go end
       ops.mark other
       body exits on_false
       ops.mark end
-    statement exits (M.switch value cases) = switch_bits types value >> arms exits cases
+    statement exits (M.switch value cases) = switch_bits link types value >> arms exits cases
     statement exits (M.block inner) = do after ← ops.label; body (after ∷ exits) inner; ops.mark after
     statement exits (M.loop inner) = do
       before ← ops.label
@@ -73,8 +73,8 @@ mod _ (types : List M.Ty) (terms : List M.Term) (stop : ℕ) where
       target ← expect "invalid MIR exit" (get_elem? exits depth)
       ops.go target
     statement _ (M.return source) = do
-      read ops.a0 source
-      ops.leave (frame_size types)
+      read link ops.a0 source
+      ops.leave (frame_size link types) link
     statement _ M.unreachable = ops.go stop
     statement _ (M.abort _) = ops.go stop
     statement _ _ = invalid "unsupported statement or call"
@@ -104,17 +104,21 @@ mod _ (types : List M.Ty) (terms : List M.Term) (stop : ℕ) where
       body exits selected
       ops.mark end
 
-abbrev function : ℕ → ℕ × M.Function → Build Unit
-function stop (id, f) = do
+abbrev function : App → ℕ → ℕ × M.Function → Build Unit
+function app stop (id, f) = do
   let types = M.local_types f
-  let size = frame_size types
+  let words = λ (callee : ℕ). (do
+    g ← expect "unknown callee" (app.program.functions callee)
+    pure (length g.parameters))
+  link ← room words (calls f.body)
+  let size = frame_size link types
   ops.arity (length f.parameters)
   ops.scalar f.result
   ops.mark (ops.function_label id)
-  ops.enter size stop
-  for_each (numbered f.parameters) λ (i, ty). ops.scalar ty >> ops.receive i (λ r. write r i)
-  body types f.generics.terms stop [] f.body
+  ops.enter size link stop
+  for_each (numbered f.parameters) λ (i, ty). ops.scalar ty >> ops.receive size i (λ r. write link r i)
+  body types f.generics.terms link stop [] f.body
   ops.go stop
 
 abbrev pub functions : App → ℕ → Build Unit
-functions app stop = for_each app.code (if app.addressed then A.function app stop else function stop)
+functions app stop = for_each app.code (if app.addressed then A.function app stop else function app stop)

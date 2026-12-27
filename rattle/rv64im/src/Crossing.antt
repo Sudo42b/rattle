@@ -1,0 +1,68 @@
+-- An aggregate of at most 16 bytes crosses a call in registers, or on the
+-- stack after the eighth word. The sender loads a doubleword; the receiver
+-- stores its bytes one by one, shifting the register after each.
+--
+-- Each received byte equals the byte in the sender's memory. A path may then
+-- continue with that byte, so that the later proof sees an ordinary copy.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from RattleEmbedded.Encoding bits64 use clean, wrap
+from RattleEmbedded.Packing bits64 bits64 use digits_sum, split
+from RattleLanguage.Target use bits64
+from RattleRV64.Machine use Initial, State, board, byte_at, load_word, modulus, write
+from RattleRV64.Route use Cursor, Path
+from RattleReference.Tries use at
+from std.List use List, [], ◌∷◌
+from std.Option use Option, get_or, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev cell : State → ℕ → Option ℕ
+cell s offset = elim (at s.partial offset) [ n ∷ _ ↦ some n | [] ↦ none ]
+
+abbrev put_cell : State → ℕ → ℕ → State
+put_cell s offset n = record s { partial = write s.partial offset n }
+
+use RattleEmbedded.Registers board cell put_cell as Cell
+
+abbrev pub place : {image : List ℕ} {i : Initial}
+    → (path : Path image i) (offset n : ℕ)
+    → Cell.Written path.cursor offset → Cell.current path.cursor offset ≡ n → Path image i
+place = Cell.canonical
+
+abbrev pub bytes : Cursor → ℕ → ℕ → ℕ
+bytes c offset k = get_or (byte_at c.state (offset + k)) 0
+
+abbrev pub sent : Cursor → (offset loads : ℕ) → ℕ
+sent c offset loads = wrap loads (get_or (load_word c.state offset) 0)
+
+abbrev pub Small : (ℕ → ℕ) → Type 0
+Small b = (b 0 < 256) × (b 1 < 256) × (b 2 < 256) × (b 3 < 256)
+    × (b 4 < 256) × (b 5 < 256) × (b 6 < 256) × (b 7 < 256)
+
+-- The low byte is stored, and then the register moves down by one byte.
+abbrev shifted : ℕ → ℕ → ℕ
+shifted r zero = (r + 0) % modulus % modulus
+shifted r (suc k) = shifted r k / 256 % modulus
+
+fits : (b : ℕ → ℕ) → Small b → digits_sum b < modulus
+fits b (b0, b1, b2, b3, b4, b5, b6, b7) = omega
+
+pub same_byte : (b : ℕ → ℕ) → Small b
+    → (loads w : ℕ) → w ≡ digits_sum b
+    → (k : ℕ) → k < 8
+    → shifted (wrap loads w) k % 256 ≡ b k % modulus % 256
+same_byte b small loads w join k h = rw (join, clean loads (digits_sum b) (fits b small)) (go k small h)
+  where
+    go : (k : ℕ) → Small b → k < 8 → shifted (digits_sum b) k % 256 ≡ b k % modulus % 256
+    go zero (b0, b1, b2, b3, b4, b5, b6, b7) h = omega
+    go (suc zero) (b0, b1, b2, b3, b4, b5, b6, b7) h = omega
+    go (suc (suc zero)) (b0, b1, b2, b3, b4, b5, b6, b7) h = omega
+    go (suc (suc (suc zero))) (b0, b1, b2, b3, b4, b5, b6, b7) h = omega
+    go (suc (suc (suc (suc zero)))) (b0, b1, b2, b3, b4, b5, b6, b7) h = omega
+    go (suc (suc (suc (suc (suc zero))))) (b0, b1, b2, b3, b4, b5, b6, b7) h = omega
+    go (suc (suc (suc (suc (suc (suc zero)))))) (b0, b1, b2, b3, b4, b5, b6, b7) h = omega
+    go (suc (suc (suc (suc (suc (suc (suc zero))))))) (b0, b1, b2, b3, b4, b5, b6, b7) h = omega
+    go (suc (suc (suc (suc (suc (suc (suc (suc k)))))))) small h = absurd omega
+
+-- A u64 fills its doubleword. Its slot holds the whole value, not its bytes.
+pub whole : (w : ℕ) → w < modulus → w ≡ digits_sum (λ k. w / 256 ^ k % 256)
+whole w h = omega

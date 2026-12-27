@@ -5,6 +5,7 @@ from embedded.symbolic import Unsupported, Walk
 class RV32(Walk):
     """Follow the backend's branch-over-JAL convention."""
     arithmetic = {0x33}  # Opcodes of the instructions that a proof steps over.
+    calls = False  # Whether it also stops at each call and return.
 
     def follow(self):
         pc = used = branch = 0
@@ -23,9 +24,16 @@ class RV32(Walk):
                           (word >> 12 & 255) << 12) - ((word >> 31) << 20)
                 if word >> 7 & 31 == 1:
                     stack.append(pc + 1)
+                    if self.calls:
+                        self.used = used
+                        yield self.count, pc
                 advance = offset // 4
             elif word == 0x8067 and stack:
-                advance = stack.pop() - pc
+                self.returns = stack.pop()
+                advance = self.returns - pc
+                if self.calls:
+                    self.used = used
+                    yield self.count, pc
             elif code == 0x63:
                 kind = word >> 12 & 7
                 if kind == 7:  # BGEU sp,t0 in the prologue.
