@@ -25,11 +25,14 @@ reduce n = n % modulus
 abbrev signed_lt : ℕ → ℕ → Bool
 signed_lt a b = ltb (bit_xor a 9223372036854775808) (bit_xor b 9223372036854775808)
 
--- Sign-extend the low `width` bits to a whole register.
+-- Sign-extend the low `width` bits to a whole register. The bias moves the
+-- negative half below the other one and back. This form names `n` only once, so
+-- that a value which crosses many registers stays small in a symbolic proof.
 abbrev pub sext : (width n : ℕ) → ℕ
-sext width n = if ltb n (2 ^ (width - 1)) then n else modulus - 2 ^ width + n
+sext width n =
+    let bias = 2 ^ (width - 1) in reduce ((n + bias) % 2 ^ width + (modulus - bias))
 
-abbrev low_word : ℕ → ℕ
+abbrev pub low_word : ℕ → ℕ
 low_word n = n % 4294967296
 
 abbrev pub sext_word : ℕ → ℕ
@@ -283,6 +286,7 @@ step s w =
           then (do put (extend ((← s.initial.input) % 2 ^ (size * 8))))
           else if not (stack_access s addr size size) then none
           else if eqb g 3 then load_word s (addr - stack_low) >>= put
+          else if eqb g 4 then byte_at s (addr - stack_low) >>= put
           else (do put (extend (← read_bytes s (addr - stack_low) size))))
     else if eqb opcode 0x23 && ltb g 4
     then (do

@@ -1,5 +1,118 @@
+-- Exact register expressions for loads, stores, casts and copies. Each `bits`
+-- repeats what the machine computes, so that a path through the image can be
+-- compared with it; `same` says which number or register form that is.
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
 from RattleRV64.Loader use backend
-from RattleRV64.Machine use register, replace_reg
+from RattleRV64.Machine use register, replace_reg, sext, sext_word
 from RattleRV64.Scalar use a0
 pub from RattleRV64.Target use cost
 pub from RattleEmbedded.Exit backend register replace_reg a0 cost use Written, checked, current, report, returns
+from RattleEmbedded.Word bits32 use bit, modulus
+from RattleEmbedded.Word bits64 use modulus as registers
+from RattleLanguage.Target use bits32, bits64
+pub from RattleEmbedded.Encoding bits64 use Encoded, byte_store, from_word, loaded, read
+pub from RattleEmbedded.Packing bits32 bits64 use Packed, copy_pack, digits_sum, held
+from RattleEmbedded.Packing bits32 bits64 use held_low
+pub from RattleEmbedded.Packing bits64 bits64 use copy_pack as copy_usize, unpack as unpack_usize
+use RattleEmbedded.Packing bits64 bits64 as Usize
+from RattleRV64.Held use settled
+from native.Bits use bit_and-two-pow-sub-one
+from native.Nat use mod-eq_of_lt, mod-lt
+from std.Bool use Bool, false, true
+from std.Path use refl, ◌≡◌
+
+pub extends : (r n : ℕ) → r % modulus ≡ n → n < modulus → sext_word r % registers ≡ held n
+extends r n low h = omega (settled r)
+
+pub wider : {n : ℕ} → n < modulus → n < registers
+wider h = omega
+
+-- LW of the input at boot.
+abbrev pub input : (n : ℕ) → n < modulus → Encoded (held n)
+input n h = record { bits = sext 32 (n % modulus) % registers; same = omega; fits = omega }
+
+-- ADDIW after an instruction that left the form of `n` in t0.
+abbrev pub result : (n : ℕ) → n < modulus → Encoded (held n)
+result n h = record {
+  bits = sext_word (held n + 0) % registers;
+  same = extends (held n + 0) n omega h;
+  fits = omega;
+}
+
+-- ADDIW after a load: a copy of a u32, or a cast from a narrower type.
+abbrev pub copy : {n : ℕ} → Encoded (held n) → n < modulus → Encoded (held n)
+copy {n} a h = record {
+  bits = sext_word ((read a).bits + 0) % registers;
+  same = extends _ n (rw (read a).same omega) h;
+  fits = a.fits;
+}
+
+abbrev pub widen : {n : ℕ} → Encoded n → n < modulus → Encoded (held n)
+widen {n} a h = record {
+  bits = sext_word ((read a).bits + 0) % registers;
+  same = extends _ n (rw (read a).same omega) h;
+  fits = omega;
+}
+
+-- The pair of shifts of `Scalar.number`. `read` of this is the register after
+-- them, where a mask or a store finds it.
+abbrev pub cleared : {n : ℕ} → Encoded (held n) → n < modulus → Encoded n
+cleared a h = record {
+  bits = (read a).bits * 2 ^ 32 % registers % registers / 2 ^ 32;
+  same = rw (read a).same omega;
+  fits = omega;
+}
+
+abbrev pub predicate : (b : Bool) → Encoded (bit b)
+predicate b = record { bits = bit_and (bit b) 1 % registers; same = exact b; fits = below b }
+  where
+    exact : (v : Bool) → bit_and (bit v) 1 % registers ≡ bit v
+    exact true = refl
+    exact false = refl
+
+    below : (v : Bool) → bit v < registers
+    below true = omega
+    below false = omega
+
+mod _ {n : ℕ} (a : Encoded n) where
+  abbrev pub narrow : n < 256 → Encoded n
+  narrow h = record {
+    bits = bit_and (read a).bits 255 % registers;
+    same = rw ((read a).same, bit_and-two-pow-sub-one 8 n, mod-eq_of_lt h) (mod-eq_of_lt a.fits);
+    fits = a.fits;
+  }
+
+  abbrev pub mask_bit : n < 2 → Encoded n
+  mask_bit h = record {
+    bits = bit_and (read a).bits 1 % registers;
+    same = rw ((read a).same, bit_and-two-pow-sub-one 1 n, mod-eq_of_lt h) (mod-eq_of_lt omega);
+    fits = a.fits;
+  }
+
+-- SW writes four bytes, each after one more division; LW joins them again.
+abbrev pub store_digits : ℕ → ℕ → ℕ
+store_digits n zero = n % 256
+store_digits n (suc k) = store_digits (n / 256) k
+
+pub stored_small : (n k : ℕ) → store_digits n k < 256
+stored_small n zero = mod-lt n omega
+stored_small n (suc k) = stored_small (n / 256) k
+
+abbrev pub store : {n : ℕ} → Encoded (held n) → n < modulus → Packed n
+store {n} a h = record {
+  digits = store_digits (read a).bits;
+  small = stored_small (read a).bits;
+  same = rw (read a).same (omega (held_low n h));
+  fits = a.fits;
+}
+
+abbrev pub unpack : {n : ℕ} → Packed n → n < modulus → Encoded (held n)
+unpack {n} a h = record {
+  bits = sext 32 (digits_sum a.digits);
+  same = rw a.same omega;
+  fits = a.fits;
+}
+
+-- A usize fills its register and eight bytes of memory.
+abbrev pub pack_usize : {n : ℕ} → Encoded n → Usize.Packed n
+pack_usize a = Usize.pack a a.fits

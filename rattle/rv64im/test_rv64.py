@@ -9,9 +9,12 @@ import tempfile
 import unittest
 
 import rv64
+from embedded.word_cases import EXAMPLES, WordCases
 
 
-class FirmwareTests(unittest.TestCase):
+class FirmwareTests(WordCases, unittest.TestCase):
+    target = rv64.TARGET
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -275,6 +278,102 @@ class FirmwareTests(unittest.TestCase):
         self.build(gray, "--input", "0", "--verify", "--max-stack", str(stack), "--max-instructions", str(count))
         self.build(gray, "--input", "0", "--max-stack", str(stack - 1), error=f"stack bound {stack}")
         self.build(gray, "--input", "0", "--max-instructions", str(count - 1), error=f"instruction bound {count}")
+
+    def certify(self, source, expected, samples):
+        """Prove a program for every u32, then compare samples with a Python function."""
+        for i, x in enumerate(samples):
+            if i == 0:
+                message = self.build(source, "--input32", str(x), "--expect", str(expected(x)), "--run")
+                stats = re.search(r"(\d+) bytes of stack, (\d+) instructions", message)
+                self.check_raw_boot(expected(x), *map(int, stats.groups()), x)
+            else:
+                rv64.emulate(self.out, expected(x), x, 4)
+
+    def test_word_image_and_proof_are_independent_of_the_sample(self):
+        source = (EXAMPLES / "high_byte.rt").read_text()
+        self.certify(source, lambda x: x >> 24, [0x89abcdef, 0, 0x01000000, 0x7fffffff, 0x80000000, 0xffffffff])
+        self.build(source, "--input32", "0xffffff", "--expect", "0", "--run", "--verify", "--no-cache")
+
+    def test_word_examples(self):
+        def rgb332(x):
+            r, g, b = (x >> 16) & 255, (x >> 8) & 255, x & 255
+            return (r // 32) * 32 + (g // 32) * 4 + b // 64
+
+        def crc8(x):
+            crc = (x >> 8 ^ x) & 255
+            for _ in range(8):
+                crc = ((crc << 1) ^ (0x07 if crc & 0x80 else 0)) & 255
+            return crc
+
+        edges = [0xffffffff, 0, 1, 255, 256, 0xffff, 0x10000, 0x7fffffff, 0x80000000, 0x89abcdef]
+        for name, expected in [
+            ("rgb332", rgb332), ("crc8_step", crc8), ("clamp", lambda x: min(x, 255)),
+            ("byte_length", lambda x: (x.bit_length() + 7) // 8),
+            ("recursive_length", lambda x: (x.bit_length() + 7) // 8),
+            ("contrast", lambda x: max(0, min(255, ((x >> 24) - 16) * 255 // 219))),
+        ]:
+            with self.subTest(name=name):
+                self.certify((EXAMPLES / f"{name}.rt").read_text(), expected, edges)
+
+    def test_word_values_above_the_sign_bit(self):
+        # A register holds these with their sign copied into the upper half.
+        # Every widening, comparison, division and copy has to allow for it.
+        edges = [0x89abcdef, 0, 1, 0x7fffffff, 0x80000000, 0x80000001, 0xffffffff]
+        for body, expected in [
+            ("((x as usize) >> 31) as u8", lambda x: x >> 31),
+            ("((!x) >> 24) as u8", lambda x: 255 - (x >> 24)),
+            ("(x / 0x80000000) as u8", lambda x: x >> 31),
+            ("(x % 0x80000001 > 0x7fffffff) as u8", lambda x: int(x % 0x80000001 > 0x7fffffff)),
+            ("((x | 0x80000000) >> 24) as u8", lambda x: x >> 24 | 128),
+            ("((x ^ 0x80000000) >> 24) as u8", lambda x: x >> 24 ^ 128),
+            ("((x & 0x80000000) >> 24) as u8", lambda x: x >> 24 & 128),
+            ("if x >= 0x80000000 { ((x - 0x80000000) >> 24) as u8 } else { 7 }",
+             lambda x: x - 2**31 >> 24 if x >> 31 else 7),
+        ]:
+            with self.subTest(body=body):
+                self.certify("fn main(x: u32) -> u8 { " + body + " }", expected, edges)
+
+    def test_word_usize_is_wider_than_the_input(self):
+        edges = [0x89abcdef, 0, 1, 255, 0x7fffffff, 0x80000000, 0xffffffff]
+        for body, expected in [
+            ("(u * 65536 >> 40) as u8", lambda x: x >> 24),
+            ("((u << 32) >> 56) as u8", lambda x: x >> 24),
+            ("((u << 40) >> 56) as u8", lambda x: x >> 16 & 255),
+            ("(u + 0xffffffff >= 0x100000000) as u8", lambda x: int(x > 0)),
+            ("((!u) >> 56) as u8", lambda x: 255),
+            ("(((u + 4294967296) / 4294967296) % 256) as u8", lambda x: 1),
+            ("((0xffffffffffff - u) >> 40) as u8", lambda x: 255),
+            ("let v = (u / 2) as u32; (v >> 23) as u8", lambda x: x >> 24),
+            ("let p = &u; ((*p * 256) >> 32) as u8", lambda x: x >> 24),
+            ("let a = [u * 256, 9]; let b = a; (b[0] >> 32) as u8", lambda x: x >> 24),
+        ]:
+            with self.subTest(body=body):
+                self.certify("fn main(x: u32) -> u8 { let u = x as usize; " + body + " }", expected, edges)
+        for body, error in [("(u * u * u >> 63) as u8", "usize times without overflow"),
+                            ("(u * 2) as u32 as u8", "cannot prove u32 cast"),
+                            ("(u - 1) as u8", "usize subtraction without underflow"),
+                            ("(u << (x as usize)) as u8", "shift count in 0..63")]:
+            with self.subTest(body=body):
+                self.build("fn main(x: u32) -> u8 { let u = x as usize; if x == 0 { 0 } else { " + body + " } }",
+                           "--input32", "0", error=error)
+
+    def test_word_certificate_checks_each_path_and_bound(self):
+        self.build((EXAMPLES / "clamp.rt").read_text(), "--input32", "0", "--expect", "0")
+        proof = self.out / "proof"
+        module = proof / rv64.MODULE
+        original = module.read_text()
+        # Zero follows only one arm. A wrong count in the other, or a stack
+        # bound just below the real one, must still be rejected.
+        reports = re.findall(r"Exit\.report (\d+) (\d+)", original)
+        self.assertEqual(len(reports), 2)
+        for count, peak in reports:
+            module.write_text(original.replace(f"report {count} {peak}", f"report {int(count) + 1} {peak}"))
+            with self.assertRaisesRegex(rv64.Error, r"in `Path\d+\.machine`"):
+                rv64.antt(proof, "check", rv64.MODULE)
+        stack = max(int(peak) for _, peak in reports)
+        module.write_text(original.replace(f"stack = {stack}", f"stack = {stack - 1}"))
+        with self.assertRaisesRegex(rv64.Error, "in `resources`"):
+            rv64.antt(proof, "check", rv64.MODULE)
 
     def test_machine_guards(self):
         rv64.antt(rv64.HERE, "check", "src/Tests.antt")

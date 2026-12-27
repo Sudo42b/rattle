@@ -4,17 +4,19 @@ from embedded.symbolic import Unsupported, Walk
 
 class RV32(Walk):
     """Follow the backend's branch-over-JAL convention."""
+    arithmetic = {0x33}  # Opcodes of the instructions that a proof steps over.
 
     def follow(self):
         pc = used = branch = 0
         stack = []
-        while pc != 4:  # Back at the boot stub after main's return.
+        boot = next(i for i, word in enumerate(self.words) if word & 127 == 0x6f) + 1
+        while pc != boot:  # Back at the boot stub after main's return.
             if not 0 <= pc < len(self.words) or self.count >= 100_000:
                 raise Unsupported("word path does not reach the board exit")
             word = self.words[pc]
             code = word & 127
             advance = 1
-            if code == 0x33:
+            if code in self.arithmetic:
                 yield self.count, pc
             elif code == 0x6f:  # JAL: J-immediate is a signed byte offset.
                 offset = ((word >> 21 & 1023) << 1 | (word >> 20 & 1) << 11 |

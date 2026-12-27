@@ -1,0 +1,91 @@
+-- A u32 in a 64-bit register: the bitwise operations, the order and equality
+-- all agree with those of the numbers that the registers stand for.
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌/◌, ◌<◌
+from RattleLanguage.Target use bits32, bits64
+from RattleEmbedded.Packing bits32 bits64 use held
+from RattleRV64.Machine use low_word, sext_word
+from native.Bits use
+    bit_and-div-two-pow, bit_and-mod-two-pow, bit_or-div-two-pow, bit_or-mod-two-pow,
+    bit_xor-div-two-pow, bit_xor-mod-two-pow
+from native.Bool use eqb, ltb
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub low_held : (n : ℕ) → n < 4294967296 → low_word (held n) ≡ n
+low_held n h = omega
+
+-- What a W instruction, ADDIW or LW leaves in its register.
+pub settled : (n : ℕ) → sext_word n ≡ held (n % 4294967296)
+settled n = omega
+
+joined : (x n : ℕ)
+    → x % 4294967296 ≡ n
+    → x / 4294967296 ≡ n / 2147483648 * 4294967295
+    → x ≡ held n
+joined x n low high = omega
+
+abbrev copies : ℕ → ℕ
+copies n = held n / 4294967296
+
+copies_of : (n : ℕ) → n < 4294967296 → copies n ≡ n / 2147483648 * 4294967295
+copies_of n h = omega
+
+each_and : (p q : ℕ) → p < 2 → q < 2
+    → bit_and (p * 4294967295) (q * 4294967295) ≡ bit_and p q * 4294967295
+each_and zero zero _ _ = refl
+each_and zero (suc zero) _ _ = refl
+each_and (suc zero) zero _ _ = refl
+each_and (suc zero) (suc zero) _ _ = refl
+each_and (suc (suc p)) _ bad _ = absurd omega
+each_and _ (suc (suc q)) _ bad = absurd omega
+
+each_or : (p q : ℕ) → p < 2 → q < 2
+    → bit_or (p * 4294967295) (q * 4294967295) ≡ bit_or p q * 4294967295
+each_or zero zero _ _ = refl
+each_or zero (suc zero) _ _ = refl
+each_or (suc zero) zero _ _ = refl
+each_or (suc zero) (suc zero) _ _ = refl
+each_or (suc (suc p)) _ bad _ = absurd omega
+each_or _ (suc (suc q)) _ bad = absurd omega
+
+each_xor : (p q : ℕ) → p < 2 → q < 2
+    → bit_xor (p * 4294967295) (q * 4294967295) ≡ bit_xor p q * 4294967295
+each_xor zero zero _ _ = refl
+each_xor zero (suc zero) _ _ = refl
+each_xor (suc zero) zero _ _ = refl
+each_xor (suc zero) (suc zero) _ _ = refl
+each_xor (suc (suc p)) _ bad _ = absurd omega
+each_xor _ (suc (suc q)) _ bad = absurd omega
+
+mod _ (a b : ℕ) (ha : a < 4294967296) (hb : b < 4294967296) where
+  pub held_and : bit_and (held a) (held b) ≡ held (bit_and a b)
+  held_and = joined _ _
+      (bit_and-mod-two-pow 32 (held a) (held b)
+        ∙ (λ j. bit_and (low_held a ha j) (low_held b hb j)))
+      (bit_and-div-two-pow 32 (held a) (held b)
+        ∙ (λ j. bit_and (copies_of a ha j) (copies_of b hb j))
+        ∙ each_and (a / 2147483648) (b / 2147483648) omega omega
+        ∙ ap (◌* 4294967295) (std.Path.sym (bit_and-div-two-pow 31 a b)))
+
+  pub held_or : bit_or (held a) (held b) ≡ held (bit_or a b)
+  held_or = joined _ _
+      (bit_or-mod-two-pow 32 (held a) (held b)
+        ∙ (λ j. bit_or (low_held a ha j) (low_held b hb j)))
+      (bit_or-div-two-pow 32 (held a) (held b)
+        ∙ (λ j. bit_or (copies_of a ha j) (copies_of b hb j))
+        ∙ each_or (a / 2147483648) (b / 2147483648) omega omega
+        ∙ ap (◌* 4294967295) (std.Path.sym (bit_or-div-two-pow 31 a b)))
+
+  pub held_xor : bit_xor (held a) (held b) ≡ held (bit_xor a b)
+  held_xor = joined _ _
+      (bit_xor-mod-two-pow 32 (held a) (held b)
+        ∙ (λ j. bit_xor (low_held a ha j) (low_held b hb j)))
+      (bit_xor-div-two-pow 32 (held a) (held b)
+        ∙ (λ j. bit_xor (copies_of a ha j) (copies_of b hb j))
+        ∙ each_xor (a / 2147483648) (b / 2147483648) omega omega
+        ∙ ap (◌* 4294967295) (std.Path.sym (bit_xor-div-two-pow 31 a b)))
+
+  pub held_ltb : ltb (held a) (held b) ≡ ltb a b
+  held_ltb = grind
+
+  pub held_eqb : eqb (held a) (held b) ≡ eqb a b
+  held_eqb = grind

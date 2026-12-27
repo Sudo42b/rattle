@@ -9,6 +9,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from embedded import firmware
+from rv64im.symbolic import RV64
 from embedded.firmware import Error, MODULE, inputs, numbers
 
 BASE = 0x80000000
@@ -41,7 +42,7 @@ TARGET = firmware.Target(
     directory=HERE, library="RattleRV64", name="RV64IM",
     machine=243, base=BASE, entry=BASE, flags=0, unit="I", max_code=65536,
     stack=65536, alignment=16, objcopy=lambda: "riscv64-unknown-elf-objcopy",
-    emulate=emulate, bits=64,
+    emulate=emulate, bits=64, word_walker=RV64,
 )
 
 antt = partial(firmware.antt, TARGET)

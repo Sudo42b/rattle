@@ -1,0 +1,107 @@
+-- Factor the RV64 machine run at the selected ALU instructions. `value` is the
+-- width of the operands: bits32 for the W instructions of a u32, bits64 for usize.
+from Prim.Native.Nat use ℕ, ◌<◌
+use RattleLanguage.Syntax as M
+from RattleLanguage.Value use Value, bool
+from RattleRV64.Block use Loaded, Steps, done, more, selected
+from RattleRV64.Machine use Initial, State, board, register, valid_sp
+from RattleRV64.Scalar use t0, t1
+from RattleRV64.Word use Valid, after, bit, bits, code, held, limit
+from RattleEmbedded.Route board use Covered, Cursor, Path, destination, forward, move, walk
+from RattleLanguage.Target use PointerSize, bits32, bits64
+use RattleEmbedded.Word as Values
+from native.List use length
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod Operation (value : PointerSize) where
+
+-- A checked walk through a selected block must end in the same state,
+-- even when it takes several instructions to implement the operation.
+mod _ (image : List ℕ) where
+  pub destination_state : {ws : List ℕ} {s t : State}
+      → Steps image s ws t
+      → (c d : Cursor) → c.state ≡ s
+      → walk image (length ws) c ≡ some d
+      → d.state ≡ t
+  destination_state done c d at_start eq =
+      ap (λ cursor. cursor.state) (sym (some-injective _ _ eq)) ∙ at_start
+  destination_state (more {t} {rest} _ step tail) c d at_start eq =
+      let next_walk = rw (at_start, step) at eq in
+      destination_state tail (move c t) d refl (passed (valid_sp t) _ next_walk)
+    where
+      passed : (b : Bool) (final : Option Cursor)
+          → elim b [ true ↦ final | false ↦ none ] ≡ some d
+          → final ≡ some d
+      passed true _ ok = ok
+      passed false _ bad = absurd (none-ne-some _ bad)
+
+pub form : (n : ℕ) → n < limit value → bits value (Values.word value n) ≡ some (held value n)
+form = go value
+  where
+    go : (v : PointerSize) (n : ℕ) → n < limit v → bits v (Values.word v n) ≡ some (held v n)
+    go bits32 n h = ap (λ x. some (held bits32 x)) (mod-eq_of_lt h)
+    go bits64 n h = ap some (mod-eq_of_lt h)
+
+pub tested : (test : Bool) → bits value (bool test) ≡ some (bit test)
+tested test = go value
+  where
+    go : (v : PointerSize) → bits v (bool test) ≡ some (bit test)
+    go bits32 = refl
+    go bits64 = refl
+
+mod _ {image : List ℕ} {i : Initial} (path : Path image i) where
+  abbrev pub block : (op : M.BinaryOp) (ws : List ℕ) (a b n : ℕ) (v : Value)
+      → code value op ≡ some ws
+      → Loaded image path.cursor.state.pc ws
+      → register path.cursor.state t0 ≡ some (held value a)
+      → register path.cursor.state t1 ≡ some (held value b)
+      → a < limit value
+      → b < limit value
+      → bits value v ≡ some n
+      → Valid value op a b v
+      → walk image (length ws) path.cursor ≡ some (destination image (length ws) path.cursor)
+      → Path image i
+  block op ws a b n v made loaded left right ha hb repr ok walked =
+      let (m, found, steps) =
+        selected value image ws path.cursor.state op a b v made loaded left right ha hb ok in
+      let next_cursor = destination image (length ws) path.cursor in
+      let state_ok : next_cursor.state ≡ after path.cursor.state ws n =
+        destination_state image steps path.cursor next_cursor refl walked
+        ∙ ap (after path.cursor.state ws) (some-injective _ _ (sym found ∙ repr)) in
+      record {
+        cursor = record next_cursor { state = after path.cursor.state ws n };
+        covered =
+            subst (λ s. Covered image i (record next_cursor { state = s })) state_ok
+              (forward path (length ws) walked).covered;
+      }
+
+  abbrev pub apply : (op : M.BinaryOp) (w a b n : ℕ)
+      → code value op ≡ some [ w ]
+      → RattleRV64.Machine.fetch image path.cursor.state.pc ≡ some w
+      → register path.cursor.state t0 ≡ some (held value a)
+      → register path.cursor.state t1 ≡ some (held value b)
+      → a < limit value
+      → b < limit value
+      → n < limit value
+      → Valid value op a b (Values.word value n)
+      → walk image 1 path.cursor ≡ some (destination image 1 path.cursor)
+      → Path image i
+  apply op w a b n made loaded left right ha hb hn ok =
+      block op [ w ] a b (held value n) (Values.word value n) made (loaded, tt) left right ha hb (form n hn) ok
+
+  abbrev pub compare : (op : M.BinaryOp) (ws : List ℕ) (a b : ℕ) (test : Bool)
+      → code value op ≡ some ws
+      → Loaded image path.cursor.state.pc ws
+      → register path.cursor.state t0 ≡ some (held value a)
+      → register path.cursor.state t1 ≡ some (held value b)
+      → a < limit value
+      → b < limit value
+      → Valid value op a b (bool test)
+      → walk image (length ws) path.cursor ≡ some (destination image (length ws) path.cursor)
+      → Path image i
+  compare op ws a b test made loaded left right ha hb ok =
+      block op ws a b (bit test) (bool test) made loaded left right ha hb (tested test) ok

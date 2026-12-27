@@ -1,0 +1,57 @@
+-- XORI t0,t0,-1 flips all 64 bits. ADDIW then makes a u32 of the result, and
+-- a mask makes a u8 or a bool. The input is the register form of the operand.
+from Prim.Native.Nat use bit_and, bit_xor, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌
+from RattleLanguage.Target use bits32, bits64
+from RattleEmbedded.Encoding bits64 use Encoded, read
+pub from RattleEmbedded.Invert bits32 use flipped, octet, wide
+pub from RattleEmbedded.Invert bits64 use flipped as flipped_usize, wide as wide_usize
+from RattleEmbedded.Packing bits32 bits64 use held
+from RattleEmbedded.Word bits32 use bit, modulus
+from RattleEmbedded.Word bits64 use modulus as registers
+from RattleRV64.Exit use extends
+from RattleRV64.Machine use sext_word
+from native.Bits use bit_and-two-pow-sub-one, bit_not_of_lt, bit_xor-two-pow-sub-one
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, false, not, true
+from std.Path use refl, ◌≡◌
+
+abbrev pub flip : {r : ℕ} → Encoded r → Encoded (registers - 1 - r)
+flip {r} a = record {
+  bits = bit_xor (a.bits % registers) (registers - 1) % registers;
+  same = rw (a.same, bit_xor-two-pow-sub-one 64 r, bit_not_of_lt 64 r a.fits) (mod-eq_of_lt omega);
+  fits = omega;
+}
+
+abbrev pub invert : {n : ℕ} → Encoded (held n) → n < modulus → Encoded (held (modulus - 1 - n))
+invert {n} a h = record {
+  bits = sext_word ((flip a).bits + 0) % registers;
+  same = extends _ (modulus - 1 - n) (rw (flip a).same omega) omega;
+  fits = omega;
+}
+
+pub low : (n : ℕ) → n < 256 → (registers - 1 - n) % 256 ≡ 255 - n
+low n h = omega
+
+abbrev pub narrow : {n : ℕ} → Encoded n → n < 256 → Encoded (255 - n)
+narrow {n} a h = record {
+  bits = bit_and (flip a).bits 255 % registers;
+  same =
+      rw ((flip a).same, bit_and-two-pow-sub-one 8 (registers - 1 - n), low n h)
+        (mod-eq_of_lt omega);
+  fits = omega;
+}
+
+abbrev pub flag : (b : Bool) → Encoded (bit b) → Encoded (bit (not b))
+flag b a = record {
+  bits = bit_and (flip a).bits 1 % registers;
+  same = rw (flip a).same (fix b);
+  fits = small b;
+}
+  where
+    small : (v : Bool) → bit (not v) < registers
+    small true = omega
+    small false = omega
+
+    fix : (v : Bool) → bit_and (registers - 1 - bit v) 1 % registers ≡ bit (not v)
+    fix true = refl
+    fix false = refl

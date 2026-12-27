@@ -1,0 +1,22 @@
+-- Paths through an RV64 image, and what a value's register is for an operation.
+from Prim.Native.Nat use ℕ, ◌<◌
+from RattleLanguage.Target use bits32, bits64
+from RattleRV64.Machine use board
+pub from RattleEmbedded.Route board use
+    Covered, Cursor, Path, begin, boot, destination, extend, follow, forward, hop, move, reset, resume, walk
+pub from RattleEmbedded.Encoding bits64 use clean, normalize, wrap
+pub from RattleRV64.Operation bits32 use apply, compare
+pub from RattleRV64.Operation bits64 use apply as apply_usize, compare as compare_usize
+from RattleEmbedded.Packing bits32 bits64 use held, held_small
+from std.Option use Option, some
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+-- A byte or halfword is an operand of a W instruction as it is.
+pub narrow_operand : {found : Option ℕ} {n : ℕ}
+    → n < 65536 → found ≡ some n → found ≡ some (held n)
+narrow_operand {n} h loaded = loaded ∙ ap some (sym (held_small n omega))
+
+-- The count of a shift may be a u32 where the shifted value is a usize.
+pub small_count : {found : Option ℕ} {n : ℕ}
+    → n < 65536 → found ≡ some (held n) → found ≡ some n
+small_count {n} h loaded = loaded ∙ ap some (held_small n omega)

@@ -11,6 +11,7 @@ python3 rv64.py examples/gcd.rt -o ../build/rv64im/gcd --expect 21 --run
 python3 rv64.py examples/crc8.rt -o ../build/rv64im/crc8 --expect 0xf4 --run
 python3 rv64.py examples/array_sum.rt -o ../build/rv64im/array_sum --expect 16 --run
 python3 rv64.py examples/gray.rt -o ../build/rv64im/gray --input 0x80 --expect 0xc0 --run
+python3 rv64.py ../rv32im/examples/high_byte.rt -o ../build/rv64im/high_byte --input32 0x89abcdef --expect 137 --run
 python3 -B -m unittest -v test_rv64
 ```
 
@@ -18,9 +19,13 @@ The tools are those of `rv32im`, with `qemu-system-riscv64`. The tests were run 
 
 ## Scope
 
-- `main` takes no input, or one `u8` with all 256 inputs certified. A `u32`
-  input (`--input32` of `rv32im`) is not supported yet: the proof rules for
-  a whole word are written for registers that hold a `u32` as its number.
+- `main` takes no input, one `u8` with all 256 inputs certified, or one `u32`
+  with all 2^32 inputs certified (`--input32`, as in `rv32im`). The word
+  proofs cover the programs that they cover there.
+- In a word proof, `usize` arithmetic has its own 64-bit range certificates.
+  A cast between `u32` and `usize` starts a new certificate from the bound of
+  the old one. Later branch facts about one of the two do not reach the other.
+- Word proofs do not support arithmetic on an explicit `u64`.
 - Integers have up to 64 bits, and `usize` has 64.
 - The decoder, stepper and board model in [`Machine.antt`](src/Machine.antt)
   are written by hand and trusted, as in `rv32im`. The tests compare them

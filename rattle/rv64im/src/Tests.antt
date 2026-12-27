@@ -1,14 +1,15 @@
 -- Deliberately faulty firmware. Each prefix would reach the finisher if
 -- the machine ignored the condition under test.
-from Prim.Native.Nat use ◌<◌
+from Prim.Native.Nat use suc, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
 from RattleEmbedded.Packing bits32 bits64 use held
 from RattleLanguage.Target use bits32, bits64
 from RattleRV64.Encode use addi, alu, auipc, lbu, ld, lh, li, lw, lwu, sb, sd, sh, slli, srli, sw
-from RattleRV64.Machine use Initial, Report, State, next, register, run, sext_word, start, step, unknown
+from RattleRV64.Machine use Initial, Report, State, modulus, next, register, run, sext, sext_word, start, step, unknown
 from RattleReference.Prelude use Bool, List, [], all, false, none, some, true, ℕ, ◌++◌, ◌==◌, ◌∷◌
-from native.Nat use mod-eq_of_lt
+from native.Bits use two-pow-le-two-pow
+from native.Nat use mod-eq-sub-mod, mod-eq_of_lt
 from std.Option use Option, map
-from std.Path use refl, ◌≡◌
+from std.Path use refl, subst, ◌≡◌
 
 abbrev reset : List ℕ
 reset = [ auipc 2 32 ]
@@ -148,3 +149,34 @@ constants = refl
 -- LW leaves in the register exactly what `Packing.held` says a u32 looks like.
 pub word_is_held : (n : ℕ) → n < 4294967296 → sext_word n ≡ held n
 word_is_held n h = rw (mod-eq_of_lt h) grind
+
+-- `sext` is written with a bias. At every width of a register it is the usual
+-- sign extension: the lower half stays, and the upper half moves to the top.
+below : (m h n : ℕ) → n < h → h + h ≤ m → ((n + h) % (h + h) + (m - h)) % m ≡ n
+below m h n small fits =
+    rw (mod-eq_of_lt {n = n + h} {m = h + h} omega) (
+    rw (mod-eq-sub-mod {n = n + h + (m - h)} {m = m} omega) (
+    rw (mod-eq_of_lt {n = n + h + (m - h) - m} {m = m} omega) omega))
+
+above : (m h n : ℕ) → h ≤ n → n < h + h → h + h ≤ m
+    → ((n + h) % (h + h) + (m - h)) % m ≡ m - (h + h) + n
+above m h n big small fits =
+    rw (mod-eq-sub-mod {n = n + h} {m = h + h} omega) (
+    rw (mod-eq_of_lt {n = n + h - (h + h)} {m = h + h} omega) (
+    rw (mod-eq_of_lt {n = n + h - (h + h) + (m - h)} {m = m} omega) omega))
+
+twice : (k : ℕ) → 2 ^ suc k ≡ 2 ^ k + 2 ^ k
+twice k = omega
+
+pred : (k : ℕ) → suc k - 1 ≡ k
+pred k = omega
+
+pub stays : (k n : ℕ) → k < 64 → n < 2 ^ k → sext (suc k) n ≡ n
+stays k n wide small = rw (pred k) (rw (twice k) (below modulus (2 ^ k) n small
+    (subst (λ w. w ≤ modulus) (twice k) (two-pow-le-two-pow (suc k) 64 wide))))
+
+pub moves : (k n : ℕ) → k < 64 → 2 ^ k ≤ n → n < 2 ^ suc k
+    → sext (suc k) n ≡ modulus - 2 ^ suc k + n
+moves k n wide big small = rw (pred k) (rw (twice k) (above modulus (2 ^ k) n big
+    (subst (λ w. n < w) (twice k) small)
+    (subst (λ w. w ≤ modulus) (twice k) (two-pow-le-two-pow (suc k) 64 wide))))

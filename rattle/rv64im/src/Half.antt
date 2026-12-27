@@ -1,0 +1,34 @@
+-- RV64 zero-extends a halfword with a pair of shifts.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌-◌, ◌/◌, ◌<◌
+from RattleLanguage.Target use bits32, bits64
+from RattleEmbedded.Encoding bits64 use Encoded, read
+pub from RattleEmbedded.Half bits32 bits64 4 use
+    Valid, combine, divide, low, mask, minus, plus, remainder, shl, shr, times, toggle,
+    Packed, cast, cell, copy_pack, digits_sum, fits_half, half, inverted, pack, small, store, unpack
+from RattleEmbedded.Packing bits32 bits64 use held
+from RattleEmbedded.Word bits32 use modulus
+from RattleEmbedded.Word bits64 use modulus as registers
+use RattleRV64.Invert as I
+
+abbrev pub narrow_bits : ℕ → ℕ
+narrow_bits n = (n * 281474976710656 % registers % registers / 281474976710656) % registers
+
+abbrev pub extend : (n : ℕ) → n < 65536 → Encoded n
+extend n h = record { bits = narrow_bits (held n); same = omega; fits = omega }
+
+abbrev pub truncate : (n : ℕ) → Encoded (n % 65536)
+truncate n = record {
+  bits = narrow_bits (held (n % modulus));
+  same = omega;
+  fits = omega (low n).below;
+}
+
+abbrev pub narrow : {n : ℕ} → Encoded n → n < 65536 → Encoded n
+narrow a h = record { bits = narrow_bits (read a).bits; same = rw (read a).same omega; fits = a.fits }
+
+abbrev pub invert : {n : ℕ} → Encoded n → n < 65536 → Encoded (65535 - n)
+invert a h = record {
+  bits = narrow_bits (I.flip a).bits;
+  same = rw (I.flip a).same omega;
+  fits = omega;
+}

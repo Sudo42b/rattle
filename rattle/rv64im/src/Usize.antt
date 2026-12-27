@@ -1,0 +1,26 @@
+-- Range certificates of usize values. A cast between u32 and usize keeps the
+-- number and its bound, and only changes which modulus the bound is below.
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from RattleLanguage.Target use bits32, bits64
+pub from RattleEmbedded.Calc bits64 use
+    Calculation, Comparison, Number, combine, compare_eq, compare_ge, compare_gt, compare_le, compare_lt, compare_ne,
+    decide, difference, divide, eq, flag, ge, gt, input, is_bit, le, literal, lt, mask, minus,
+    ne, nonzero, octet, plus, remainder, scale, shift_bound, shl, shr, small, tighten, times,
+    toggle
+use RattleEmbedded.Calc bits32 as Words
+from RattleEmbedded.Word bits32 use modulus
+from RattleEmbedded.Word bits64 use modulus as registers
+use RattleEmbedded.Aggregates bits64 4 as G
+use RattleEmbedded.Storage bits64 4 as A
+use RattleLanguage.Syntax as M
+from RattleLanguage.Types use scalar
+
+abbrev pub widen : Words.Number → Number
+widen a = record { n = a.n; cap = a.cap; below = a.below; fits = omega a.fits }
+
+abbrev pub narrow : (a : Number) → a.cap ≤ modulus → Words.Number
+narrow a fits = record { n = a.n; cap = a.cap; below = a.below; fits = fits }
+
+-- The MIR resolves usize to u64 before it reads or writes one.
+abbrev pub cell : (n : ℕ) → n < registers → G.Cell
+cell n h = record (G.of_scalar (A.usize n h)) { ty = M.int M.u64; own = scalar (M.int M.u64) }

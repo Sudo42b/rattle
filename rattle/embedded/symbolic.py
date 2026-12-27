@@ -88,11 +88,33 @@ class Value:
     raw: bool = False
     packed: str | None = None
 
+    # The names below are those of a register that holds every value as its own
+    # number. A backend with another register form overrides these methods.
+    calc = "C"  # The module of range certificates for this kind.
+    suffix = ""  # Of the route and inversion lemmas for this kind.
+
+    @property
+    def words(self):
+        return WORDS
+
+    @property
+    def integer(self):
+        return self.kind
+
+    def small(self):
+        return f"({self.calc}.small {self.name})"
+
+    def octet(self):
+        return f"({self.calc}.octet {self.name} omega)"
+
+    def half(self):
+        return f"(Half.small {self.name} omega)"
+
     def scalar(self):
         if self.kind == "u32":
-            return f"A.wide {self.name}.n (C.small {self.name})"
+            return f"A.wide {self.name}.n {self.small()}"
         if self.kind == "u8":
-            return f"A.octet {self.name}.n (C.octet {self.name} omega)"
+            return f"A.octet {self.name}.n {self.octet()}"
         if self.kind == "bool":
             return f"A.flag {self.predicate}"
         if self.kind == "unit":
@@ -104,7 +126,11 @@ class Value:
     def representation(self):
         if self.encoded:
             return self.encoded
-        return f"(Exit.from_word {self.loads} {self.name}.n (C.small {self.name}))"
+        return f"(Exit.from_word {self.loads} {self.name}.n {self.small()})"
+
+    def number(self):
+        """The number itself, as a cast reads it."""
+        return self.representation()
 
     def as_cell(self):
         if self.kind == "pointer" and self.raw:
@@ -114,7 +140,7 @@ class Value:
                 raise Unsupported("aggregate value needs a layout certificate")
             return self.cell
         if self.kind == "u16":
-            return f"(Half.cell {self.name}.n (Half.small {self.name} omega))"
+            return f"(Half.cell {self.name}.n {self.half()})"
         return f"(G.of_scalar ({self.scalar()}))"
 
     def semantic(self):
@@ -123,20 +149,19 @@ class Value:
     def copied_bytes(self):
         if self.kind == "aggregate":
             return replace(self, fields=tuple(v.copied_bytes() for v in self.fields))
-        if self.kind == "pointer":
+        if self.kind in {"pointer", "unit"}:
             return self
         if self.kind in {"u8", "bool"}:
-            encoded = f"(Exit.byte_store {self.representation()} (C.octet {self.name} omega))"
-        elif self.kind == "unit":
-            return self
-        elif self.kind == "u16":
+            return replace(self, encoded=f"(Exit.byte_store {self.representation()} {self.octet()})")
+        if self.kind == "u16":
             packed = f"(Half.copy_pack {self.packed})" if self.packed else (
-                f"(Half.pack {self.representation()} (Half.small {self.name} omega))")
+                f"(Half.pack {self.representation()} {self.half()})")
             return replace(self, packed=packed, encoded=f"(Half.unpack {packed})")
-        else:
-            packed = f"(Exit.copy_pack {self.packed})" if self.packed else f"(Exit.pack {self.representation()})"
-            return replace(self, packed=packed, encoded=f"(Exit.unpack {packed})")
-        return replace(self, encoded=encoded)
+        return self.copied_word()
+
+    def copied_word(self):
+        packed = f"(Exit.copy_pack {self.packed})" if self.packed else f"(Exit.pack {self.representation()})"
+        return replace(self, packed=packed, encoded=f"(Exit.unpack {packed})")
 
     def loaded(self):
         if self.kind == "aggregate":
@@ -147,10 +172,44 @@ class Value:
             return replace(self, encoded=f"(Exit.read {self.representation()})", packed=None)
         return replace(self, loads=self.loads + 1, packed=None)
 
+    def stored(self, addressed):
+        """Written to memory at its own size, and not to the slot of a local."""
+        if self.kind == "aggregate" or addressed and self.kind in {"u8", "bool"}:
+            return self.copied_bytes()
+        if addressed and self.kind == "u16":
+            packed = f"(Half.store {self.representation()} {self.half()})"
+            return replace(self, packed=packed, encoded=f"(Half.unpack {packed})")
+        return self.loaded()
+
+    def extended(self, source=None):
+        """Saved in a local of this kind, from a register that holds `source`."""
+        if self.kind == "bool":
+            return replace(self, encoded=f"(Exit.mask_bit {self.representation()} (C.is_bit {self.predicate}))")
+        if self.kind == "u8":
+            return replace(self, encoded=f"(Exit.narrow {(source or self).number()} {self.octet()})")
+        if self.kind == "u16":
+            return replace(self, packed=None, encoded=f"(Half.narrow {(source or self).number()} {self.half()})")
+        return replace((source or self).loaded(), name=self.name, kind=self.kind)
+
+    def inverted(self):
+        if self.kind == "u8":
+            return f"(I.narrow {self.representation()} {self.octet()})"
+        if self.kind == "u16":
+            return f"(Half.invert {self.representation()} {self.half()})"
+        return f"(I.invert {self.representation()})"
+
     def register(self):
         if self.encoded:
             return f"(Exit.loaded {self.encoded})"
-        return f"(R.normalize {self.loads + 1} {self.name}.n (C.small {self.name}))"
+        return f"(R.normalize {self.loads + 1} {self.name}.n {self.small()})"
+
+    def operand(self):
+        """The register as an operand of an arithmetic instruction."""
+        return self.register()
+
+    def count(self):
+        """The register as the count of a shift at another width."""
+        raise Unsupported("operands of different widths have no symbolic rules yet")
 
 
 def hints(outline):
@@ -186,7 +245,7 @@ def hints(outline):
 def calculate(op, a, b, ordered):
     """Choose a range rule, its proof arguments and a readable result term."""
     x, y = a.name, b.name
-    words = USIZES if a.kind == "usize" else WORDS
+    words = a.words
     width = words.bit_length() - 1
     if op == "mask":
         return min(a.cap, b.cap), "", f"bit_and {x} {y}"
@@ -202,7 +261,7 @@ def calculate(op, a, b, ordered):
             cap = ((a.cap - 1) >> b.minimum) + 1
             bound = f"(C.shift_bound {x}.cap {y}.n {cap} {b.minimum} grind_qf omega)"
             return cap, f" {cap} {count} {bound} omega", f"{x} / 2 ^ {y}"
-        return words, f" {count}", f"{x} * 2 ^ {y} % modulus"
+        return words, f" {count}", f"{x} * 2 ^ {y} % {'modulus' if words == WORDS else words}"
     if op in {"divide", "remainder"}:
         if not b.minimum:
             raise Unsupported("cannot prove a positive divisor")
@@ -281,6 +340,8 @@ def shape_of(parts, register):
         code, = stmt.args
         kinds = (("u32", 4, 4), ("u8", 1, 1), ("bool", 1, 1), ("unit", 0, 1),
                  ("pointer", register, register), ("pointer", register, register), ("u16", 2, 2))
+        if code == len(kinds) and register == 8:
+            return Shape("usize", 8, 8)
         if code == len(kinds):
             raise Unsupported("usize values wider than u32 have no symbolic rules yet")
         if not 0 <= code < len(kinds):
@@ -371,12 +432,17 @@ class Walk:
     by the kernel against the loaded code; this is not another emulator.
     """
     register = 4  # Bytes, also of a pointer.
+    value = Value
+    imports = ""
 
     def __init__(self, words):
         self.words = words
         self.decisions = []
         self.count = self.peak = 0
         self.instructions = self.follow()
+
+    def input(self):
+        return self.value("v0", WORDS, loads=1)
 
 
 class Split(Exception):
@@ -395,7 +461,8 @@ class Builder:
         self.guards = guard_locals
         self.callers = []
         self.env = "e"
-        self.values = {0: Value("v0", WORDS, loads=1)}
+        self.value = walk.value
+        self.values = {0: walk.input()}
         self.pointers = {}
         self.memory = {}
         self.locations = {}
@@ -586,14 +653,14 @@ class Builder:
         original = value = self.values[local]
         if value.constant is not None:
             return value.constant, "refl", None
-        if value.kind != "u32" or value.cap > count:
+        if value.kind not in {"u32", "usize"} or value.cap > count:
             raise Unsupported("cannot prove array index in bounds for every word input")
         # Split the proof on the index, without adding branches to the image.
         # Every possible value still needs its MIR and target certificate.
         while value.minimum + 1 < value.cap:
             n = value.minimum
-            name = self.number(str(n), f"C.literal {n} omega")
-            test, _ = self.condition("eq", value, Value(name, n + 1, n, minimum=n))
+            name = self.number(str(n), f"{value.calc}.literal {n} omega", value.calc)
+            test, _ = self.condition("eq", value, self.value(name, n + 1, n, minimum=n, kind=value.kind))
             value = self.values[local]
             if test == "true":
                 break
@@ -673,16 +740,6 @@ class Builder:
                            f"{len(shape.variants[0])} {moved} {own} {source} {here} (λ next. refl))")
         return moved, child, located
 
-    def stored(self, value):
-        if value.kind == "aggregate":
-            return value.copied_bytes()
-        if self.addressed and value.kind in {"u8", "bool"}:
-            return value.copied_bytes()
-        if self.addressed and value.kind == "u16":
-            packed = f"(Half.store {value.representation()} (Half.small {value.name} omega))"
-            return replace(value, packed=packed, encoded=f"(Half.unpack {packed})")
-        return value.loaded()
-
     def store_memory(self, p, shape, value):
         root, offset = self.location(p)
 
@@ -710,9 +767,9 @@ class Builder:
                 if variant is None:
                     raise Unsupported("read of uninitialized aggregate tag")
                 fields = tuple(get_at(at + shift, child) for shift, child in own.variants[variant])
-                return Value("", 1, kind="aggregate", shape=own, fields=fields, variant=variant)
+                return self.value("", 1, kind="aggregate", shape=own, fields=fields, variant=variant)
             if own.kind == "unit":
-                return Value("", 1, kind="unit")
+                return self.value("", 1, kind="unit")
             value = self.memory[root, at]
             if value.kind != own.kind:
                 raise Unsupported("read does not match its MIR storage type")
@@ -735,7 +792,7 @@ class Builder:
         members = "[ " + ", ".join(members) + " ]" if members else "[]"
         cell = self.bind(f"G.assemble {self.env}.base {ty} {variant}\n"
                          f"      {members} refl refl refl refl refl")
-        return Value("", 1, kind="aggregate", shape=shape, fields=fields, variant=variant, cell=cell)
+        return self.value("", 1, kind="aggregate", shape=shape, fields=fields, variant=variant, cell=cell)
 
     def tag_path(self, shape, variant):
         for _ in range(shape.tag[1]):
@@ -757,11 +814,11 @@ class Builder:
             if op == "writing":
                 value = self.values[i]
                 cell = value.as_cell()
-                self.store_memory(p, shape, self.stored(value))
+                self.store_memory(p, shape, value.stored(self.addressed))
                 return self.step(f"G.save {self.env} {self.state} (G.place_at {source}) {i} {p} {cell} "
                                  f"refl {located or '(λ next. refl)'} refl refl (refl, refl)")
             if op == "pointing":
-                value = Value(p, WORDS, kind="pointer", pointer=p, address=self.location(p),
+                value = self.value(p, WORDS, kind="pointer", pointer=p, address=self.location(p),
                               raw=self.layout(i).raw)
                 self.pointers[i] = p
                 self.values[i] = value
@@ -774,7 +831,7 @@ class Builder:
             if op == "reading_tag":
                 self.tag_path(shape, value.variant)
                 name = self.number(str(value.variant), f"C.literal {value.variant} omega")
-                result = Value(name, value.variant + 1, value.variant, minimum=value.variant)
+                result = self.value(name, value.variant + 1, value.variant, minimum=value.variant)
                 self.values[i] = result
                 start, size = shape.tag
                 at = self.bind(f"offset_by {p} {start}")
@@ -800,8 +857,8 @@ class Builder:
                              f"{p} {cell} refl refl refl {proof} (refl, refl) {same}")
         if op == "size_literal":
             i, j = args
-            name = self.number(str(j), f"C.literal {j} omega")
-            value = Value(name, j + 1, j, minimum=j)
+            value = self.value("", j + 1, j, minimum=j, kind=self.layout(i).kind)
+            value = replace(value, name=self.number(str(j), f"{value.calc}.literal {j} omega", value.calc))
             self.values[i] = value
         elif op in {"constructing", "repeated"}:
             i, j = args
@@ -818,7 +875,7 @@ class Builder:
                              f"(G.repeat_type (G.rhs {source})) {len(fields)} "
                              f"{self.values[j].as_cell()} refl refl refl)")
             value = self.make_aggregate(i, shape, variant, fields)
-            self.values[i] = replace(value, fields=tuple(self.stored(v) for v in value.fields))
+            self.values[i] = replace(value, fields=tuple(v.stored(self.addressed) for v in value.fields))
         elif op == "extracting":
             i, j, variant, index = args
             source_value = self.values[j]
@@ -831,7 +888,7 @@ class Builder:
             source_value = self.values[j]
             self.tag_path(source_value.shape, source_value.variant)
             name = self.number(str(source_value.variant), f"C.literal {source_value.variant} omega")
-            value = Value(name, source_value.variant + 1, source_value.variant, minimum=source_value.variant)
+            value = self.value(name, source_value.variant + 1, source_value.variant, minimum=source_value.variant)
             self.values[i] = value
         else:
             raise Unsupported(f"unsupported aggregate statement: {op}")
@@ -875,21 +932,22 @@ class Builder:
         return self.step(f"D2.direct {self.env} {start} {dst} {fid} {operands} {params} {caller_out} "
                          f"{trace}.post.world refl refl refl refl refl {returned} refl", at=start)
 
-    def number(self, expr, proof):
+    def number(self, expr, proof, calc="C"):
         name = f"v{len(self.answer)}"
-        self.math.extend(["", f"  abbrev {name} : C.Number", f"  {name} = {proof}"])
+        self.math.extend(["", f"  abbrev {name} : {calc}.Number", f"  {name} = {proof}"])
         self.answer.append(f"    let {name} : ℕ = {expr} in")
         return name
 
-    def operation(self, i, j, k, calc, a, b, proof, source):
+    def operation(self, i, j, k, calc, a, b, proof, source, right=None):
+        right = right or b.integer
         result = self.values[i]
         if i in self.plain_types[self.fid] and j in self.plain_types[self.fid]:
             return self.step(f"T.operation {self.env} {self.state} {i} {j} {k} {calc}.op ({a.scalar()}) "
-                             f"M.{b.kind} {b.name}.n ({result.scalar()}) refl refl refl refl {proof}")
+                             f"M.{right} {b.name}.n ({result.scalar()}) refl refl refl refl {proof}")
         ty = f"(G.input_type (G.rhs {source}))"
         typed = f"(G.typed {self.env}.base (G.retype {self.env}.base {ty} {a.as_cell()} refl) refl)"
         return self.step(f"G.operation {self.env} {self.state} {i} {j} {k} {calc}.op {ty} {a.as_cell()} "
-                         f"M.{b.kind} {b.name}.n {self.typed_cell(result, i)} refl refl refl {typed} refl refl {proof}")
+                         f"M.{right} {b.name}.n {self.typed_cell(result, i)} refl refl refl {typed} refl refl {proof}")
 
     def small_result(self, op, a, b, raw):
         x, y, n = a.name, b.name, raw.name
@@ -904,7 +962,7 @@ class Builder:
             base = f"({x}.n * 2 ^ {y}.n)"
             name = self.number(f"{x} * 2 ^ {y} % {limit}", f"{prefix}.low {base}")
             constant = None if raw.constant is None else raw.constant % limit
-            value = Value(name, limit, constant, kind=a.kind, encoded=f"({prefix}.truncate {base})")
+            value = self.value(name, limit, constant, kind=a.kind, encoded=f"({prefix}.truncate {base})")
         else:
             if raw.cap > limit:
                 raise Unsupported(f"cannot establish {a.kind} {op} without overflow")
@@ -934,37 +992,44 @@ class Builder:
                     self.contract_lemmas.append(f"bit_and-two-pow-sub-one {width} {other.name}.n")
                     if mask is a:
                         self.contract_lemmas.append(f"bit_and_comm {a.name}.n {b.name}.n")
+        right, operand = b.integer, None
+        if a.calc != b.calc:  # MIR lets the count of a shift have any integer type.
+            if op not in {"shl", "shr"}:
+                raise Unsupported(f"{op} needs operands of one width")
+            operand = b.count()
+            b = self.retyped(b, "usize" if a.kind == "usize" else "u32")
         cap, extra, expr = calculate(op, a, b, self.ordered)
         calc = f"c{len(self.answer)}"
-        self.math.extend(["", f"  abbrev {calc} : C.Calculation {a.name} {b.name}",
-                          f"  {calc} = C.{op} {a.name} {b.name}{extra}"])
-        name = self.number(expr, f"{calc}.value")
+        self.math.extend(["", f"  abbrev {calc} : {a.calc}.Calculation {a.name} {b.name}",
+                          f"  {calc} = {a.calc}.{op} {a.name} {b.name}{extra}"])
+        name = self.number(expr, f"{calc}.value", a.calc)
         constant = None
         if a.constant is not None and b.constant is not None:
             fn = {"mask": operator.and_, "combine": operator.or_, "toggle": operator.xor,
                   "plus": operator.add, "minus": operator.sub, "times": operator.mul,
                   "divide": operator.floordiv, "remainder": operator.mod,
                   "shl": operator.lshift, "shr": operator.rshift}
-            constant = fn[op](a.constant, b.constant) % WORDS
+            constant = fn[op](a.constant, b.constant) % a.words
         if constant is not None and cap != constant + 1:  # The kernel reduces the operation.
-            name = self.number(name, f"C.literal {constant} omega")
+            name = self.number(name, f"{a.calc}.literal {constant} omega", a.calc)
             cap = constant + 1
-        raw = Value(name, cap, constant, minimum=constant or 0)
+        raw = self.value(name, cap, constant, minimum=constant or 0,
+                         kind="usize" if a.kind == "usize" else "u32")
         if a.kind in {"u8", "u16"}:
             self.values[i], proof = self.small_result(op, a, b, raw)
         else:
             self.values[i], proof = raw, f"{calc}.correct"
         args = f"{a.name}.n {b.name}.n {name}.n"
-        step = self.operation(i, j, k, calc, a, b, proof, source)
+        step = self.operation(i, j, k, calc, a, b, proof, source, right)
 
         count, pc = next(self.instructions)
         inst, loaded, length = self.walk.binary(op, count, pc)
         start, end = f"before{calc}", f"after{calc}"
         self.route.extend([
             f"    let {start} = R.forward {self.path} {count - self.executed} refl in",
-            f"    let {end} = R.apply {start} {calc}.op {inst} {args} refl {loaded}",
-            f"        {a.register()} {b.register()}",
-            f"        (C.small {a.name}) (C.small {b.name}) (C.small {name}) {calc}.correct refl in",
+            f"    let {end} = R.apply{a.suffix} {start} {calc}.op {inst} {args} refl {loaded}",
+            f"        {a.operand()} {operand or b.operand()}",
+            f"        {a.small()} {b.small()} ({a.calc}.small {name}) {calc}.correct refl in",
         ])
         self.executed = count + length
         self.path = end
@@ -1011,7 +1076,7 @@ class Builder:
                 limit -= 1
             name = x.name
             if limit < x.cap:
-                name = self.number(name, f"C.tighten {name} {limit} (grind_qf {name}.below) omega")
+                name = self.number(name, f"{x.calc}.tighten {name} {limit} (grind_qf {name}.below) omega", x.calc)
             # A callee can establish bounds for an argument still live in
             # the caller (e.g. if fits(x) { x as u8 }).
             tables = [self.memory, self.values]
@@ -1026,8 +1091,8 @@ class Builder:
     def compare(self, op, i, j, k, source):
         a, b = self.values[j], self.values[k]
         calc = f"c{len(self.answer)}"
-        self.math.extend(["", f"  abbrev {calc} : C.Comparison {a.name} {b.name}",
-                          f"  {calc} = C.compare_{op} {a.name} {b.name}"])
+        self.math.extend(["", f"  abbrev {calc} : {a.calc}.Comparison {a.name} {b.name}",
+                          f"  {calc} = {a.calc}.compare_{op} {a.name} {b.name}"])
         test, proof = f"{calc}.test", f"{calc}.correct"
         condition = f"(C.{op} {a.name} {b.name})"
         if i in self.guard_locals or self.addressed:
@@ -1036,10 +1101,10 @@ class Builder:
                 self.math.extend(["", f"  fixed{calc} : {calc}.test ≡ {test}",
                                   f"  fixed{calc} = {reason}"])
                 reason = f"fixed{calc}"
-            proof = f"(C.decide {calc} {test} {reason})"
+            proof = f"({a.calc}.decide {calc} {test} {reason})"
             condition = test
         name = self.number(f"bit {condition}", f"C.flag {test}")
-        self.values[i] = Value(name, 2, kind="bool", predicate=test, condition=condition,
+        self.values[i] = self.value(name, 2, kind="bool", predicate=test, condition=condition,
                                encoded=f"(Exit.predicate {test})")
         args = f"{a.name}.n {b.name}.n {test}"
         step = self.operation(i, j, k, calc, a, b, proof, source)
@@ -1049,9 +1114,9 @@ class Builder:
         start, end = f"before{calc}", f"after{calc}"
         self.route.extend([
             f"    let {start} = R.forward {self.path} {count - self.executed} refl in",
-            f"    let {end} = R.compare {start} {calc}.op {instructions} {args} refl {loaded}",
-            f"        {a.register()} {b.register()}",
-            f"        (C.small {a.name}) (C.small {b.name}) {proof} refl in",
+            f"    let {end} = R.compare{a.suffix} {start} {calc}.op {instructions} {args} refl {loaded}",
+            f"        {a.operand()} {b.operand()}",
+            f"        {a.small()} {b.small()} {proof} refl in",
         ])
         self.executed = count + length
         self.path = end
@@ -1063,28 +1128,30 @@ class Builder:
             pred = {"true": "false", "false": "true"}.get(v.predicate, f"(not {v.predicate})")
             condition = f"(not {v.condition})"
             name = self.number(f"bit {condition}", f"C.flag {pred}")
-            value = Value(name, 2, kind="bool", predicate=pred, condition=condition,
+            value = self.value(name, 2, kind="bool", predicate=pred, condition=condition,
                           encoded=f"(I.flag {v.predicate} {v.representation()})")
             proof = "refl"
         else:
-            byte = v.kind == "u8"
-            limit = 256 if byte else 65536 if v.kind == "u16" else WORDS
-            name = self.number(f"{limit - 1} - {v.name}", f"I.flipped {limit} {v.name}.n omega omega")
-            if byte:
-                encoding = f"(I.narrow {v.representation()} (C.octet {v.name} omega))"
-                proof = f"(I.octet {v.name}.n (C.octet {v.name} omega))"
-            elif v.kind == "u16":
-                encoding = f"(Half.invert {v.representation()} (Half.small {v.name} omega))"
-                proof = f"(Half.inverted {v.name}.n (Half.small {v.name} omega))"
-            else:
-                encoding = f"(I.invert {v.representation()})"
-                proof = f"(I.wide {v.name}.n (C.small {v.name}))"
-            value = Value(name, limit, kind=v.kind, encoded=encoding)
+            limit = {"u8": 256, "u16": 65536}.get(v.kind, v.words)
+            name = self.number(f"{limit - 1} - {v.name}",
+                               f"I.flipped{v.suffix} {limit} {v.name}.n omega omega", v.calc)
+            proof = {"u8": f"(I.octet {v.name}.n {v.octet()})",
+                     "u16": f"(Half.inverted {v.name}.n {v.half()})",
+                     }.get(v.kind, f"(I.wide{v.suffix} {v.name}.n {v.small()})")
+            value = self.value(name, limit, kind=v.kind, encoded=v.inverted())
         self.values[i] = value
         ty = f"(G.input_type (G.rhs {source}))"
         typed = f"(G.typed {self.env}.base (G.retype {self.env}.base {ty} {v.as_cell()} refl) refl)"
         return self.step(f"G.invert {self.env} {self.state} {i} {j} {ty} {v.as_cell()} "
                          f"{self.typed_cell(value, i)} refl refl refl {typed} {proof}")
+
+    def retyped(self, v, kind):
+        """The same number as a value of another type, in the range module of that type."""
+        value = replace(v, kind=kind)
+        if value.calc == v.calc:
+            return value
+        rule = f"U.widen {v.name}" if value.calc == "U" else f"U.narrow {v.name} omega"
+        return replace(value, name=self.number(v.name, rule, value.calc))
 
     def cast(self, i, j, value, normalized, proof, source):
         input = self.values[j]
@@ -1101,7 +1168,7 @@ class Builder:
             if not 0 <= k < len(KINDS):
                 raise Unsupported("unknown borrowed scalar type")
             p = self.pointers[j]
-            self.values[i] = Value(p, WORDS, kind="pointer", pointer=p)
+            self.values[i] = self.value(p, WORDS, kind="pointer", pointer=p)
             self.pointers[i] = p
             return self.step(f"T.address {self.env} {self.state} {i} {j} {p} A.{KINDS[k]} "
                              f"refl refl (A.typed {self.env}.base ({self.values[i].scalar()}))")
@@ -1112,7 +1179,7 @@ class Builder:
         if op in BINARY:
             return self.binary(op, *args, source)
         if op == "unit_literal":
-            self.values[args[0]] = Value("", 1, kind="unit")
+            self.values[args[0]] = self.value("", 1, kind="unit")
             return self.step(f"T.unit_literal {self.env} {self.state} {args[0]} refl")
 
         i, j = args
@@ -1120,21 +1187,18 @@ class Builder:
         if op == "boolean":
             test = "true" if j else "false"
             name = self.number(str(j), f"C.flag {test}")
-            self.values[i] = Value(name, 2, j, kind="bool", predicate=test, condition=test,
+            self.values[i] = self.value(name, 2, j, kind="bool", predicate=test, condition=test,
                                    encoded=f"(Exit.predicate {test})")
             return self.step(f"T.boolean {args} {test} refl refl")
         if op in {"literal", "signed", "octet", "halfword"}:
             kind = {"literal": "u32", "signed": "i32", "octet": "u8", "halfword": "u16"}[op]
             name = self.number(str(j), f"C.literal {j} omega")
-            self.values[i] = Value(name, j + 1, j, minimum=j, kind=kind)
+            self.values[i] = self.value(name, j + 1, j, minimum=j, kind=kind)
             return self.step(f"T.literal {args} M.{kind} refl refl refl")
         elif op == "save":
             v = self.values[j]
-            stored = v.loaded()
-            if self.addressed and v.kind in {"u8", "bool"}:
-                stored = replace(v, encoded=f"(Exit.byte_store {v.representation()} (C.octet {v.name} omega))")
             if v.kind != "unit":
-                self.memory[self.location(self.pointers[i])] = stored
+                self.memory[self.location(self.pointers[i])] = v.stored(self.addressed)
             return self.step(f"T.save {args} {self.pointers[i]} ({v.scalar()}) refl refl (refl, refl)")
         elif op == "fetch":
             v = self.load_memory(self.pointers[j], self.layout(i))
@@ -1148,38 +1212,39 @@ class Builder:
             return self.step(f"T.fetch {args} {self.pointers[j]} ({v.scalar()}) refl refl (refl, refl) {same}")
         elif op in {"widen", "size_widen", "from_half"}:
             v = self.values[j]
-            value = replace(v.loaded(), kind="u32")
-            proof = "refl" if v.kind == "bool" else (
-                f"(G.cast_wide M.{v.kind} {v.name}.n (C.small {v.name}))")
-            return self.cast(i, j, value, "(M.int M.u32)", proof, source)
+            kind = self.layout(i).kind
+            if v.cap > replace(v, kind=kind).words:
+                raise Unsupported(f"cannot prove u32 cast for all words: upper bound is {v.cap - 1}")
+            value = self.retyped(v, kind)
+            rule = "usize" if kind == "usize" else "wide"
+            proof = "refl" if v.kind == "bool" else f"(G.cast_{rule} M.{v.integer} {v.name}.n {value.small()})"
+            return self.cast(i, j, value.extended(v), f"(M.int M.{value.integer})", proof, source)
         elif op == "to_half":
             v = self.values[j]
-            if v.kind not in {"u8", "u16", "u32", "bool"}:
+            if v.kind not in {"u8", "u16", "u32", "usize", "bool"}:
                 raise Unsupported("u16 casts need an unsigned integer or boolean")
             if v.cap > 65536:
                 raise Unsupported(f"cannot prove u16 cast for all words: upper bound is {v.cap - 1}")
-            value = replace(v, kind="u16", encoded=f"(Half.narrow {v.representation()} (Half.small {v.name} omega))")
-            proof = "refl" if v.kind == "bool" else (
-                f"(Half.cast M.{v.kind} {v.name}.n (Half.small {v.name} omega))")
-            return self.cast(i, j, value, "(M.int M.u16)", proof, source)
+            value = self.retyped(v, "u16")
+            proof = "refl" if v.kind == "bool" else f"(Half.cast M.{v.integer} {v.name}.n {value.half()})"
+            return self.cast(i, j, value.extended(v), "(M.int M.u16)", proof, source)
         elif op == "predicate":
             v = self.values[j]
             if v.predicate is None:
                 raise Unsupported("expected a comparison before the boolean cast")
-            value = replace(v, kind="u8", encoded=f"(Exit.narrow {v.representation()} (C.octet {v.name} omega))")
-            return self.cast(i, j, value, "(M.int M.u8)", "refl", source)
+            return self.cast(i, j, self.retyped(v, "u8").extended(v), "(M.int M.u8)", "refl", source)
         elif op in {"narrow", "size_narrow"}:
             v = self.values[j]
             if v.cap > 256:
                 raise Unsupported(f"cannot prove u8 cast for all words: upper bound is {v.cap - 1}")
-            value = replace(v, kind="u8", encoded=f"(Exit.narrow {v.representation()} (C.octet {v.name} omega))")
-            proof = f"(G.cast_octet M.{v.kind} {v.name}.n (C.octet {v.name} omega))"
-            return self.cast(i, j, value, "(M.int M.u8)", proof, source)
+            value = self.retyped(v, "u8")
+            proof = f"(G.cast_octet M.{v.integer} {v.name}.n {value.octet()})"
+            return self.cast(i, j, value.extended(v), "(M.int M.u8)", proof, source)
         else:
             v = self.values.get(j)
             if v is None and j in self.pointers:
                 p = self.pointers[j]
-                v = Value(p, WORDS, kind="pointer", pointer=p)
+                v = self.value(p, WORDS, kind="pointer", pointer=p)
             if v is None:
                 raise KeyError(j)
             if v.kind == "aggregate":
@@ -1192,21 +1257,14 @@ class Builder:
                 return self.step(f"G.set {self.env} {self.state} {i} (G.rhs {source}) "
                                  f"{self.typed_cell(v, i)} refl refl refl refl refl")
             if v.kind == "bool":
-                encoding = f"(Exit.mask_bit {v.representation()} (C.is_bit {v.predicate}))"
-                self.values[i] = replace(v, encoded=encoding)
+                self.values[i] = v.extended()
                 return self.step(f"G.set {self.env} {self.state} {i} (G.rhs {source}) {self.typed_cell(v, i)} "
                                  "refl refl refl refl refl")
             if v.kind == "unit":
                 self.values[i] = v
                 return self.step(f"G.set {self.env} {self.state} {i} (G.rhs {source}) {self.typed_cell(v, i)} "
                                  "refl refl refl refl refl")
-            if v.kind == "u8":
-                self.values[i] = replace(v, encoded=f"(Exit.narrow {v.representation()} (C.octet {v.name} omega))")
-            elif v.kind == "u16":
-                self.values[i] = replace(v, packed=None,
-                                         encoded=f"(Half.narrow {v.representation()} (Half.small {v.name} omega))")
-            else:
-                self.values[i] = v.loaded()
+            self.values[i] = v.extended()
             if i in self.plain_types[self.fid] and j in self.plain_types[self.fid]:
                 return self.step(f"T.copy {args} ({v.scalar()}).v (A.ty ({v.scalar()}).kind) "
                                  f"refl refl (A.typed {self.env}.base ({v.scalar()}))")
@@ -1247,7 +1305,7 @@ class Builder:
         requires = "".join(f" (h{g} : {g} x ≡ {str(b).lower()})" for g, b in self.decisions)
         contract_facts = ", ".join(
             [f"C.octet {v.name} omega"] +
-            [name + ".below" for name in re.findall(r"abbrev (v\d+) : C.Number", math)] +
+            [name + ".below" for name in re.findall(r"abbrev (v\d+) : [CU]\.Number", math)] +
             self.contract_lemmas)
         return f"""abbrev pub answer : ℕ → ℕ
 answer x =
@@ -1374,4 +1432,4 @@ satisfies s x h n given other =
 resources s x h = ((valid.3 s x h).1,
     {bound})
 """)
-    return Proof(IMPORTS.format(library=library), "\n".join(parts), max(c for c, _ in limits), max(p for _, p in limits))
+    return Proof((IMPORTS + walker.imports).format(library=library), "\n".join(parts), max(c for c, _ in limits), max(p for _, p in limits))
