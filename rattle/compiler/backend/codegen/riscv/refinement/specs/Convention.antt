@@ -1,0 +1,326 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The calling convention on RV64, for integers and memory. The parts on values and on ways in are those
+-- of `x64_refinement`'s `Convention`, where the comments say why there are two ways in.
+--
+-- It is LP64, the integer calling convention of the RISC-V ELF psABI, version 1.0 (8 November 2022),
+-- in `riscv-cc.adoc`. "Integer registers" below stands for its section "Register Convention, Integer
+-- Register Convention", and "Integer calls" for "Procedure Calling Convention, Integer Calling
+-- Convention". That version doesn't number its sections.
+--
+-- What the psABI leaves open, or has no word for:
+--
+-- - `t2` points at the generic arguments' tables. It is a temporary register, whose value on entry the
+--   psABI leaves unspecified.
+-- - `s11` is the stack's limit. A callee saves it, as the psABI says. C code doesn't set it, so an
+--   adapter has to before C calls Rattle.
+-- - `tp` is the thread pointer, as the psABI says.
+-- - Way 1, through a descriptor, where an argument over 8 bytes goes by address. Both ends are ours.
+-- - A value of size 0 isn't passed, as in C compilers that allow empty structs.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.riscv_assembler.specs.Instructions use
+    A0, A1, A2, A3, A4, A5, A6, A7, Gp, Ra, Register, S0, S1, S10, S11, S2, S3, S4, S5, S6, S7, S8, S9,
+    Sp, T2, Tp
+from Rattle.riscv_assembler.specs.Machine use Core, load, read
+from RattleDenotation.Program use Program
+from RattleFunction.Processor use Encoding, Routine, Setting, function
+from RattleLanguage.Bytes use Bytes, Range, end_of, in_range, range
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Syntax use
+    Function, FunctionId, Ty, i128, i16, i32, i8, raw_pointer, u128, u16, u32, u8
+from RattleLanguage.Types use Concrete, Declarations, maybe_uninit_of, scalar
+from RattleLanguage.Value use
+    Callee, Value, aggregate, any_bytes, bool, float, int, maybe_nan, ptr, unit
+from RattleTables.Table use descriptor
+from RattleTables.View use View
+from SailRV64.Bits use sign_extend
+from native.Bool use eqb, leb, ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, true
+from std.List use List, [], map, ◌∷◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+-- ## Values
+
+abbrev pub type_of : Value → Concrete
+type_of unit = scalar Ty.unit
+type_of (bool _) = scalar Ty.bool
+type_of (int ty _) = scalar (Ty.int ty)
+type_of (float format _) = scalar (Ty.float format)
+type_of (maybe_nan format _) = scalar (Ty.maybe_nan format)
+type_of (ptr _) = scalar raw_pointer
+type_of (any_bytes ty _) = maybe_uninit_of ty
+type_of (aggregate ty _ _) = ty
+
+abbrev pub type_size : Declarations → Concrete → ℕ
+type_size declarations ty = elim (layout_of declarations ty) [
+  | some layout ↦ layout.size
+  | none ↦ 0
+]
+
+abbrev pub type_align : Declarations → Concrete → ℕ
+type_align declarations ty = elim (layout_of declarations ty) [
+  | some layout ↦ layout.align
+  | none ↦ 1
+]
+
+-- `actual i` is the machine's copy of the value's byte `i`.
+pub record Holds (declarations : Declarations) (Stands : Encoding) (value : Value) (actual : ℕ → ℕ)
+    : Type 0 where
+  pub layout : Layout
+  pub nans : ℕ
+  pub bytes : Bytes
+  pub has_layout : layout_of declarations (type_of value) ≡ some layout
+  pub encodes : layout.encode nans value ≡ some bytes
+  pub each : (i : ℕ) → i < layout.size → Stands (bytes i) (actual i)
+
+abbrev pub word_bytes : (word i : ℕ) → ℕ
+word_bytes word i = word / 256 ^ i % 256
+
+abbrev pub bytes_from : (address : ℕ) (bytes : ℕ → ℕ) (i : ℕ) → ℕ
+bytes_from address bytes i = bytes (address + i)
+
+abbrev pub padded : (size : ℕ) → ℕ
+padded size = (size + 7) / 8 * 8
+
+-- "Integer calls": "integer scalars narrower than XLEN bits are widened according to the sign of their
+-- type up to 32 bits, then sign-extended to XLEN bits". A bool is 0 or 1 ("C/C++ type representations").
+-- The bits above any other value are arbitrary.
+abbrev pub widened : Concrete → (word : ℕ) → ℕ
+widened (scalar (Ty.int u8)) word = word % 2 ^ 8
+widened (scalar (Ty.int i8)) word = sign_extend 8 64 (word % 2 ^ 8)
+widened (scalar (Ty.int u16)) word = word % 2 ^ 16
+widened (scalar (Ty.int i16)) word = sign_extend 16 64 (word % 2 ^ 16)
+widened (scalar (Ty.int u32)) word = sign_extend 32 64 (word % 2 ^ 32)
+widened (scalar (Ty.int i32)) word = sign_extend 32 64 (word % 2 ^ 32)
+widened (scalar Ty.bool) word = word % 2 ^ 8
+widened _ word = word
+
+-- ## Signatures
+
+pub data Passing : Type 0 where
+  not_passed in_word by_address : Passing
+  in_two_words : (is_aligned : Bool) → Passing  -- to 16 bytes, if it is on the stack
+
+pub record Signature : Type 0 where
+  pub parameters : List Passing
+  pub result : Passing
+
+-- "Integer calls": up to XLEN bits in one register, up to 2×XLEN in two, and otherwise by reference.
+-- Floats are passed "the same way as aggregates of the same size".
+abbrev pub passing_by_size : (size align : ℕ) → Passing
+passing_by_size size align =
+    cond (eqb size 0) not_passed
+      (cond (leb size 8) in_word (cond (leb size 16) (in_two_words (leb 16 align)) by_address))
+
+-- "Values are returned in the same manner as a first named argument of the same type would be passed."
+abbrev pub direct_passing : Declarations → Concrete → Passing
+direct_passing declarations ty =
+    passing_by_size (type_size declarations ty) (type_align declarations ty)
+
+abbrev pub word_passing : Concrete → Passing
+word_passing (scalar (Ty.int u128)) = by_address
+word_passing (scalar (Ty.int i128)) = by_address
+word_passing (scalar _) = in_word
+word_passing _ = by_address
+
+abbrev pub signature_by :
+    (Concrete → Passing) → Declarations → (arguments : List Value) (result : Concrete) → Signature
+signature_by passing declarations arguments result = record {
+  parameters = map (λ value. passing (type_of value)) arguments;
+  result = direct_passing declarations result;
+}
+
+-- A generic function passes a value by address if its layout depends on a parameter, so its
+-- signature is `declared`. The linker's routines take and give words.
+abbrev pub signature_of :
+    Declarations
+    → (declared : FunctionId → Signature) → Routine → (arguments : List Value) → Signature
+signature_of declarations declared (function callee result zero) arguments =
+    cond (eqb (length callee.generic_args) 0)
+      (signature_by (direct_passing declarations) declarations arguments result)
+      (declared callee.id)
+signature_of declarations _ (function _ result (suc _)) arguments =
+    signature_by word_passing declarations arguments result
+signature_of declarations _ _ arguments =
+    signature_by word_passing declarations arguments (scalar Ty.unit)
+
+-- ## Where the arguments' words go
+
+-- "Integer calls": "eight argument registers, a0-a7, the first two of which are also used to return
+-- values".
+abbrev pub word_register : ℕ → Register
+word_register index = get_or [ A0, A1, A2, A3, A4, A5, A6 ] index A7
+
+pub data Slot : Type 0 where
+  word_slot stack_slot : (index : ℕ) → Slot
+
+-- How many slots of each kind are taken.
+pub record Taken : Type 0 where
+  pub words : ℕ
+  pub stack : ℕ
+
+abbrev pub next_slot : Taken → Slot
+next_slot taken = cond (ltb taken.words 8) (word_slot taken.words) (stack_slot taken.stack)
+
+abbrev pub take_next : Taken → Taken
+take_next taken =
+    cond (ltb taken.words 8) (record taken { words = taken.words + 1 })
+      (record taken { stack = taken.stack + 1 })
+
+-- "Aggregates or scalars passed on the stack are aligned to the greater of the type alignment and XLEN
+-- bits, but never more than the stack alignment." One that starts in `a7` has its end at the bottom.
+abbrev pub before_argument : Passing → Taken → Taken
+before_argument (in_two_words true) taken =
+    cond (ltb taken.words 8) taken (record taken { stack = (taken.stack + 1) / 2 * 2 })
+before_argument _ taken = taken
+
+abbrev pub after_argument : Passing → Taken → Taken
+after_argument not_passed taken = taken
+after_argument (in_two_words is_aligned) taken =
+    take_next (take_next (before_argument (in_two_words is_aligned) taken))
+after_argument _ taken = take_next taken
+
+abbrev pub after_arguments : List Passing → Taken → Taken
+after_arguments [] taken = taken
+after_arguments (first ∷ rest) taken = after_arguments rest (after_argument first taken)
+
+-- "The caller allocates memory for the return value, and passes the address as an implicit first
+-- parameter."
+abbrev pub taken_by_result : (result : Passing) → Taken
+taken_by_result by_address = record { words = 1; stack = 0 }
+taken_by_result _ = record { words = 0; stack = 0 }
+
+-- The slots of each argument's words, or of its address.
+abbrev pub slots_of : Passing → Taken → List Slot
+slots_of not_passed _ = []
+slots_of (in_two_words is_aligned) taken =
+    let first = before_argument (in_two_words is_aligned) taken in
+    [ next_slot first, next_slot (take_next first) ]
+slots_of _ taken = [ next_slot taken ]
+
+abbrev pub slots_from : List Passing → Taken → List (List Slot)
+slots_from [] _ = []
+slots_from (first ∷ rest) taken = slots_of first taken ∷ slots_from rest (after_argument first taken)
+
+abbrev pub slots : Signature → List (List Slot)
+slots signature = slots_from signature.parameters (taken_by_result signature.result)
+
+-- ## Calls
+
+-- The stack that lies below the limit, for the routines that don't check it.
+abbrev pub reserved_stack : Program → ℕ
+reserved_stack _ = 4112
+
+-- "Integer registers": those preserved across calls, but for `sp`. `gp` and `tp` "never change".
+abbrev pub callee_saved : List Register
+callee_saved = [ S0, S1, S2, S3, S4, S5, S6, S7, S8, S9, S10, S11, Gp, Tp ]
+
+-- Otherwise the callee faults once it has its frame.
+abbrev pub CountsAgree : Program → Callee → Type 0
+CountsAgree program callee =
+    (f : Function)
+    → program.functions callee.id ≡ some f
+    → length callee.generic_args ≡ f.generics.parameter_count
+
+-- A generic function gets its descriptor, however it is called.
+abbrev pub HasDescriptor : View → Callee → (address : ℕ) → Type 0
+HasDescriptor view callee address =
+    0 < length callee.generic_args → view.table_at address ≡ some (descriptor callee)
+
+-- One call, which starts with the core `start`.
+mod _ (setting : Setting) (signature : Signature) (start : Core) where
+  abbrev pub return_address : ℕ
+  return_address = read Ra start
+
+  -- "Integer calls": "The first argument passed on the stack is located at offset zero of the stack
+  -- pointer on function entry".
+  abbrev pub slot_word : Slot → ℕ
+  slot_word (word_slot index) = read (word_register index) start
+  slot_word (stack_slot index) = load 8 (read Sp start + 8 * index) start.bytes
+
+  abbrev pub first_taken : Taken
+  first_taken = taken_by_result signature.result
+
+  -- The callee may overwrite the words that are passed on the stack. The psABI also lets it change what
+  -- an address points to, so a caller mustn't count on that.
+  abbrev pub arguments_end : ℕ
+  arguments_end = read Sp start + 8 * (after_arguments signature.parameters first_taken).stack
+
+  -- Where a value that goes by address is, padded to whole words.
+  abbrev pub place_for : Concrete → (address : ℕ) → Range
+  place_for ty address = range address (padded (type_size setting.program.declarations ty))
+
+  abbrev pub result_place : (result : Concrete) → Range
+  result_place result = elim signature.result [
+    | by_address ↦ place_for result (read A0 start)
+    | _ ↦ range arguments_end 0
+  ]
+
+  mod _ (Stands : Encoding) (is_private : (address : ℕ) → Bool) where
+    -- These bytes are in a caller's frame, where MIR can't reach them.
+    pub record IsInCaller (part : Range) : Type 0 where
+      pub is_above : (arguments_end ≤ part.start) × (end_of part ≤ end_of setting.stack)
+      pub each : (address : ℕ) → in_range part address ≡ true → is_private address ≡ true
+
+    -- The model leaves misaligned accesses to the hart, so an address suits its type.
+    abbrev pub IsAlignedFor : Concrete → (address : ℕ) → Type 0
+    IsAlignedFor ty address =
+        (n : ℕ) × (address ≡ n * type_align setting.program.declarations ty)
+
+    -- An argument may share its place with the result, so the callee has to read it first.
+    abbrev pub HasArgument : Passing → Value → Taken → Type 0
+    HasArgument not_passed _ _ = Unit
+    HasArgument in_word value taken =
+        let word = slot_word (next_slot taken) in
+        (word ≡ widened (type_of value) word)
+        × Holds setting.program.declarations Stands value (word_bytes word)
+    HasArgument (in_two_words is_aligned) value taken =
+        let first = before_argument (in_two_words is_aligned) taken in
+        Holds setting.program.declarations Stands value (
+            word_bytes
+              (slot_word (next_slot first) + 2 ^ 64 * slot_word (next_slot (take_next first))))
+    HasArgument by_address value taken =
+        let address = slot_word (next_slot taken) in
+        IsInCaller (place_for (type_of value) address)
+        × IsAlignedFor (type_of value) address
+        × Holds setting.program.declarations Stands value (bytes_from address start.bytes)
+
+    abbrev pub HasArguments : List Passing → List Value → Taken → Type 0
+    HasArguments (passing ∷ others) (value ∷ rest) taken =
+        HasArgument passing value taken × HasArguments others rest (after_argument passing taken)
+    HasArguments _ _ _ = Unit
+
+    pub record IsStart (view : View) (callee : Callee) (arguments : List Value) (result : Concrete)
+        : Type 0 where
+      pub has_arguments : HasArguments signature.parameters arguments first_taken
+      pub has_descriptor :
+          CountsAgree setting.program callee → HasDescriptor view callee (read T2 start)
+      pub has_result_place : IsInCaller (result_place result)
+      pub is_result_aligned :
+          signature.result ≡ by_address → IsAlignedFor result (read A0 start)
+      -- `ret` can go there on a hart without the C extension too.
+      pub can_return : return_address % 4 ≡ 0
+      -- "The stack pointer shall be aligned to a 128-bit boundary upon procedure entry."
+      pub is_aligned : read Sp start % 16 ≡ 0
+      pub has_thread_pointer : read Tp start ≡ setting.thread_pointer % 2 ^ 64
+      pub has_limit : read S11 start ≡ setting.stack.start + reserved_stack setting.program
+      pub is_above_limit : read S11 start ≤ read Sp start
+
+  -- The bytes that a result comes back in. "Software should not assume that a0 will hold the address of
+  -- the return value on return."
+  abbrev pub result_bytes : Core → ℕ → ℕ
+  result_bytes s = elim signature.result [
+    | by_address ↦ bytes_from (read A0 start) s.bytes
+    | in_two_words _ ↦ word_bytes (read A0 s + 2 ^ 64 * read A1 s)
+    | _ ↦ word_bytes (read A0 s)
+  ]
+
+  pub record HasReturned (Stands : Encoding) (result : Value) (pc : ℕ) (s : Core) : Type 0 where
+    pub has_result : Holds setting.program.declarations Stands result (result_bytes s)
+    pub is_widened : signature.result ≡ in_word → read A0 s ≡ widened (type_of result) (read A0 s)
+    pub is_back : (pc ≡ return_address) × (read Sp s ≡ read Sp start)
+    pub keeps_registers : map (λ r. read r s) callee_saved ≡ map (λ r. read r start) callee_saved

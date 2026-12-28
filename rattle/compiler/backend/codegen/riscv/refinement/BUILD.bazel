@@ -1,0 +1,24 @@
+load("//bazel:rules.bzl", "rattle_library")
+load("//tests:defs.bzl", "theorem_test")
+
+rattle_library(
+    name = "riscv_refinement",
+    proves_on_build = False,
+    const_eval = True,
+    logic = "//compiler:riscv_logic",
+    threads = 8,
+    deps = [
+        "//compiler/backend/abi/layout",
+        "//compiler/backend/object",
+        "//compiler/backend/riscv/assembler:riscv_assembler",
+        "//compiler/mir",
+        "//library/std",
+    ],
+)
+
+theorem_test(
+    name = "riscv_refinement_test",
+    tags = ["manual"],
+    size = "small",
+    crate = ":riscv_refinement",
+)

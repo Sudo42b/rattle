@@ -1,0 +1,6 @@
+//! What the RISC-V baseline generator will be proved to do. It has no Rattle code.
+//!
+//! `specs/Convention.antt` is the ABI.
+
+#![targets("x86_64-linux")]
+#![total]

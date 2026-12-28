@@ -1,0 +1,61 @@
+-- Where some calls put their arguments. GCC 15.2.0 puts them in the same places with `-march=rv64im
+-- -mabi=lp64`.
+
+from Prim.Native.Nat use ℕ
+from Rattle.riscv_refinement.specs.Convention use
+    Passing, Slot, Taken, after_arguments, by_address, in_two_words, in_word, passing_by_size, slots,
+    stack_slot, taken_by_result, widened, word_slot
+from RattleLanguage.Syntax use Ty, i8, u16, u32
+from RattleLanguage.Types use scalar
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+abbrev seven : List Passing
+seven = [ in_word, in_word, in_word, in_word, in_word, in_word, in_word ]
+
+abbrev seven_slots : List (List Slot)
+seven_slots =
+    [ [ word_slot 0 ], [ word_slot 1 ], [ word_slot 2 ], [ word_slot 3 ], [ word_slot 4 ],
+      [ word_slot 5 ], [ word_slot 6 ] ]
+
+-- Seven longs, a `struct { long a, b; }` and a long
+pub splits_a_pair :
+    slots (record { parameters = seven ++ [ passing_by_size 16 8, in_word ]; result = in_word })
+    ≡ seven_slots ++ [ [ word_slot 7, stack_slot 0 ], [ stack_slot 1 ] ]
+splits_a_pair = refl
+
+-- The same with an `__int128`, whose end doesn't move up
+pub splits_a_long :
+    slots (record { parameters = seven ++ [ passing_by_size 16 16, in_word ]; result = in_word })
+    ≡ seven_slots ++ [ [ word_slot 7, stack_slot 0 ], [ stack_slot 1 ] ]
+splits_a_long = refl
+
+-- Nine longs, an `__int128` and a long
+pub aligns_a_long :
+    slots
+      (record {
+        parameters = seven ++ [ in_word, in_word, passing_by_size 16 16, in_word ];
+        result = in_word;
+      })
+    ≡ seven_slots
+      ++ [ [ word_slot 7 ], [ stack_slot 0 ], [ stack_slot 2, stack_slot 3 ], [ stack_slot 4 ] ]
+aligns_a_long = refl
+
+-- A result of 24 bytes, a long and the pair
+pub shifts_for_a_result :
+    slots (record { parameters = [ in_word, passing_by_size 16 8 ]; result = passing_by_size 24 8 })
+    ≡ [ [ word_slot 1 ], [ word_slot 2, word_slot 3 ] ]
+shifts_for_a_result = refl
+
+-- `(unsigned)0x80000001`, `(signed char)-1` and `(unsigned short)0xffff`
+pub widens_u32 : widened (scalar (Ty.int u32)) 0x80000001 ≡ 0xffffffff80000001
+unfolding SailRV64.Bits.sign_extend
+widens_u32 = refl
+
+pub widens_i8 : widened (scalar (Ty.int i8)) 0xff ≡ 0xffffffffffffffff
+unfolding SailRV64.Bits.sign_extend
+widens_i8 = refl
+
+pub widens_u16 : widened (scalar (Ty.int u16)) 0xffff ≡ 0xffff
+widens_u16 = refl
