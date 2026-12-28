@@ -1,0 +1,144 @@
+//! The instructions that we emit: those of `rv64-model`, less FENCE. Each works on all 64 bits
+//! unless its name says otherwise.
+//!
+//! Registers have their names in the standard calling convention. The destination comes first. An
+//! immediate is the instruction's field in two's complement, and an offset still has its bit 0.
+
+#[derive(Clone, Copy)]
+pub enum Register {
+    Zero = 0,
+    Ra = 1,
+    Sp = 2,
+    Gp = 3,
+    Tp = 4,
+    T0 = 5,
+    T1 = 6,
+    T2 = 7,
+    S0 = 8,
+    S1 = 9,
+    A0 = 10,
+    A1 = 11,
+    A2 = 12,
+    A3 = 13,
+    A4 = 14,
+    A5 = 15,
+    A6 = 16,
+    A7 = 17,
+    S2 = 18,
+    S3 = 19,
+    S4 = 20,
+    S5 = 21,
+    S6 = 22,
+    S7 = 23,
+    S8 = 24,
+    S9 = 25,
+    S10 = 26,
+    S11 = 27,
+    T3 = 28,
+    T4 = 29,
+    T5 = 30,
+    T6 = 31,
+}
+
+#[derive(Clone, Copy)]
+pub enum UpperOp {
+    Lui,
+    Auipc,
+}
+
+#[derive(Clone, Copy)]
+pub enum BranchOp {
+    Beq,
+    Bne,
+    Blt,
+    Bge,
+    Bltu,
+    Bgeu,
+}
+
+#[derive(Clone, Copy)]
+pub enum ImmOp {
+    Addi,
+    Slti,
+    Sltiu,
+    Xori,
+    Ori,
+    Andi,
+}
+
+#[derive(Clone, Copy)]
+pub enum ShiftOp {
+    Slli,
+    Srli,
+    Srai,
+}
+
+#[derive(Clone, Copy)]
+pub enum Op {
+    Add,
+    Sub,
+    Sll,
+    Slt,
+    Sltu,
+    Xor,
+    Srl,
+    Sra,
+    Or,
+    And,
+}
+
+#[derive(Clone, Copy)]
+pub enum WordOp {
+    Addw,
+    Subw,
+    Sllw,
+    Srlw,
+    Sraw,
+}
+
+#[derive(Clone, Copy)]
+pub enum WordShiftOp {
+    Slliw,
+    Srliw,
+    Sraiw,
+}
+
+#[derive(Clone, Copy)]
+pub enum MulOp {
+    Mul,
+    Mulh,
+    Mulhsu,
+    Mulhu,
+}
+
+#[derive(Clone, Copy)]
+pub enum Width {
+    Bits8,
+    Bits16,
+    Bits32,
+    Bits64,
+}
+
+/// A `bool` says whether the numbers are unsigned.
+#[derive(Clone, Copy)]
+pub enum Instruction {
+    Upper(UpperOp, Register, u32),
+    Jal(Register, u32),
+    Jalr(Register, Register, u32),
+    Branch(BranchOp, Register, Register, u32),
+    OpImm(ImmOp, Register, Register, u32),
+    Shift(ShiftOp, Register, Register, u32),
+    Reg(Op, Register, Register, Register),
+    Load(Register, bool, Width, Register, u32),
+    /// Stores the first register, at the second plus the offset.
+    Store(Width, Register, Register, u32),
+    Addiw(Register, Register, u32),
+    RegWord(WordOp, Register, Register, Register),
+    ShiftWord(WordShiftOp, Register, Register, u32),
+    Multiply(MulOp, Register, Register, Register),
+    Div(bool, Register, Register, Register),
+    Rem(bool, Register, Register, Register),
+    Mulw(Register, Register, Register),
+    Divw(bool, Register, Register, Register),
+    Remw(bool, Register, Register, Register),
+}

@@ -1,0 +1,14 @@
+-- The types of `src/instruction.rt`, gathered in one module. Some share a variant's name with
+-- `SailRV64.Syntax`, so other modules write that one as `S.name`.
+
+pub from Rattle.riscv_assembler.types use
+    A0, A1, A2, A3, A4, A5, A6, A7, Add, Addi, Addiw, Addw, And, Andi, Auipc, Beq, Bge, Bgeu, Bits16,
+    Bits32, Bits64, Bits8, Blt, Bltu, Bne, Branch, Div, Divw, Gp, Jal, Jalr, Load, Lui, Mul, Mulh,
+    Mulhsu, Mulhu, Multiply, Mulw, OpImm, Or, Ori, Ra, Reg, RegWord, Rem, Remw, S0, S1, S10, S11, S2,
+    S3, S4, S5, S6, S7, S8, S9, Shift, ShiftWord, Sll, Slli, Slliw, Sllw, Slt, Slti, Sltiu, Sltu, Sp,
+    Sra, Srai, Sraiw, Sraw, Srl, Srli, Srliw, Srlw, Store, Sub, Subw, T0, T1, T2, T3, T4, T5, T6, Tp,
+    Upper, Xor, Xori, Zero, instruction-BranchOp as BranchOp, instruction-ImmOp as ImmOp,
+    instruction-Instruction as Instruction, instruction-MulOp as MulOp, instruction-Op as Op,
+    instruction-Register as Register, instruction-ShiftOp as ShiftOp,
+    instruction-UpperOp as UpperOp, instruction-Width as Width, instruction-WordOp as WordOp,
+    instruction-WordShiftOp as WordShiftOp

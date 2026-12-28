@@ -1,0 +1,144 @@
+-- Each of our instructions is one of the model's, which says what its word is.
+
+from Prim.Native.Nat use ℕ
+from Rattle.object.specs.Code use little_endian
+from Rattle.base.specs.Text use Bytes
+from Rattle.riscv_assembler.specs.Instructions use
+    A0, A1, A2, A3, A4, A5, A6, A7, Add, Addi, Addiw, Addw, And, Andi, Auipc, Beq, Bge, Bgeu, Bits16,
+    Bits32, Bits64, Bits8, Blt, Bltu, Bne, Branch, BranchOp, Div, Divw, Gp, ImmOp, Instruction, Jal,
+    Jalr, Load, Lui, Mul, MulOp, Mulh, Mulhsu, Mulhu, Multiply, Mulw, Op, OpImm, Or, Ori, Ra, Reg,
+    RegWord, Register, Rem, Remw, S0, S1, S10, S11, S2, S3, S4, S5, S6, S7, S8, S9, Shift, ShiftOp,
+    ShiftWord, Sll, Slli, Slliw, Sllw, Slt, Slti, Sltiu, Sltu, Sp, Sra, Srai, Sraiw, Sraw, Srl, Srli,
+    Srliw, Srlw, Store, Sub, Subw, T0, T1, T2, T3, T4, T5, T6, Tp, Upper, UpperOp, Width, WordOp,
+    WordShiftOp, Xor, Xori, Zero
+use SailRV64.Encode as Model
+use SailRV64.Subset
+use SailRV64.Syntax as S
+from std.Bool use true
+from std.Path use ◌≡◌
+
+abbrev pub number : Register → ℕ
+number Zero = 0
+number Ra = 1
+number Sp = 2
+number Gp = 3
+number Tp = 4
+number T0 = 5
+number T1 = 6
+number T2 = 7
+number S0 = 8
+number S1 = 9
+number A0 = 10
+number A1 = 11
+number A2 = 12
+number A3 = 13
+number A4 = 14
+number A5 = 15
+number A6 = 16
+number A7 = 17
+number S2 = 18
+number S3 = 19
+number S4 = 20
+number S5 = 21
+number S6 = 22
+number S7 = 23
+number S8 = 24
+number S9 = 25
+number S10 = 26
+number S11 = 27
+number T3 = 28
+number T4 = 29
+number T5 = 30
+number T6 = 31
+
+abbrev pub to_upper : UpperOp → S.Uop
+to_upper Lui = S.LUI
+to_upper Auipc = S.AUIPC
+
+abbrev pub to_branch : BranchOp → S.Bop
+to_branch Beq = S.BEQ
+to_branch Bne = S.BNE
+to_branch Blt = S.BLT
+to_branch Bge = S.BGE
+to_branch Bltu = S.BLTU
+to_branch Bgeu = S.BGEU
+
+abbrev pub to_imm : ImmOp → S.Iop
+to_imm Addi = S.ADDI
+to_imm Slti = S.SLTI
+to_imm Sltiu = S.SLTIU
+to_imm Xori = S.XORI
+to_imm Ori = S.ORI
+to_imm Andi = S.ANDI
+
+abbrev pub to_shift : ShiftOp → S.Sop
+to_shift Slli = S.SLLI
+to_shift Srli = S.SRLI
+to_shift Srai = S.SRAI
+
+abbrev pub to_op : Op → S.Rop
+to_op Add = S.ADD
+to_op Sub = S.SUB
+to_op Sll = S.SLL
+to_op Slt = S.SLT
+to_op Sltu = S.SLTU
+to_op Xor = S.XOR
+to_op Srl = S.SRL
+to_op Sra = S.SRA
+to_op Or = S.OR
+to_op And = S.AND
+
+abbrev pub to_word_op : WordOp → S.Ropw
+to_word_op Addw = S.ADDW
+to_word_op Subw = S.SUBW
+to_word_op Sllw = S.SLLW
+to_word_op Srlw = S.SRLW
+to_word_op Sraw = S.SRAW
+
+abbrev pub to_word_shift : WordShiftOp → S.Sopw
+to_word_shift Slliw = S.SLLIW
+to_word_shift Srliw = S.SRLIW
+to_word_shift Sraiw = S.SRAIW
+
+abbrev pub to_mul : MulOp → S.MulOp
+to_mul Mul = S.low_signed
+to_mul Mulh = S.high_signed
+to_mul Mulhsu = S.high_mixed
+to_mul Mulhu = S.high_unsigned
+
+abbrev pub to_width : Width → S.Width
+to_width Bits8 = S.byte
+to_width Bits16 = S.half
+to_width Bits32 = S.word
+to_width Bits64 = S.double
+
+-- The model puts the operands in the order of the word's fields, so the destination comes last.
+abbrev pub to_model : Instruction → S.Instruction
+to_model (Upper op d imm) = S.UTYPE imm (number d) (to_upper op)
+to_model (Jal d offset) = S.JAL offset (number d)
+to_model (Jalr d a offset) = S.JALR offset (number a) (number d)
+to_model (Branch op a b offset) = S.BTYPE offset (number b) (number a) (to_branch op)
+to_model (OpImm op d a imm) = S.ITYPE imm (number a) (number d) (to_imm op)
+to_model (Shift op d a count) = S.SHIFTIOP count (number a) (number d) (to_shift op)
+to_model (Reg op d a b) = S.RTYPE (number b) (number a) (number d) (to_op op)
+to_model (Load d is_unsigned w a offset) = S.LOAD offset (number a) (number d) is_unsigned (to_width w)
+to_model (Store w from a offset) = S.STORE offset (number from) (number a) (to_width w)
+to_model (Addiw d a imm) = S.ADDIW imm (number a) (number d)
+to_model (RegWord op d a b) = S.RTYPEW (number b) (number a) (number d) (to_word_op op)
+to_model (ShiftWord op d a count) = S.SHIFTIWOP count (number a) (number d) (to_word_shift op)
+to_model (Multiply op d a b) = S.MUL (number b) (number a) (number d) (to_mul op)
+to_model (Div is_unsigned d a b) = S.DIV (number b) (number a) (number d) is_unsigned
+to_model (Rem is_unsigned d a b) = S.REM (number b) (number a) (number d) is_unsigned
+to_model (Mulw d a b) = S.MULW (number b) (number a) (number d)
+to_model (Divw is_unsigned d a b) = S.DIVW (number b) (number a) (number d) is_unsigned
+to_model (Remw is_unsigned d a b) = S.REMW (number b) (number a) (number d) is_unsigned
+
+-- The operands fit, and the word isn't one that Sail reads as another extension's.
+abbrev pub IsSupported : Instruction → Type 0
+IsSupported i = Subset.supported (to_model i) ≡ true
+
+abbrev pub word : Instruction → ℕ
+word i = Model.encode (to_model i)
+
+abbrev pub encode : Instruction → Bytes
+encode i = little_endian 4 (word i)

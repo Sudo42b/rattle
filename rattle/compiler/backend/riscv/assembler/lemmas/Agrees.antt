@@ -1,0 +1,171 @@
+-- A step of the model of RV64, at one of our instructions, does as `Machine` says.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌
+from Rattle.riscv_assembler.specs.Encoding use
+    IsSupported, number, to_branch, to_model, word
+from Rattle.riscv_assembler.specs.Follows use Allows, Hart, Rights, run
+from Rattle.riscv_assembler.specs.Instructions use
+    Addiw, Auipc, Branch, Div, Divw, Instruction, Jal, Jalr, Load, Lui, Multiply, Mulw, OpImm, Reg,
+    RegWord, Rem, Remw, Shift, ShiftWord, Store, Upper
+from Rattle.riscv_assembler.specs.Machine use
+    CanExecute, Core, access_of, destination, execute, next, read, read_number, stored,
+    write_number
+from RattleFunction.Processor use writes
+from RattleLanguage.Bytes use range
+from SailRV64.Bits use add_bits, sign_extend, slice
+use SailRV64.Execute as Model
+from SailRV64.Execute use jump_to, taken
+from SailRV64.Program use
+    Program, X, ask, barrier, fetch, read_memory, read_next_pc, read_pc, read_reg, request, ret, set_X,
+    stop, write_memory, write_next_pc, write_pc, write_reg, ◌>>=◌
+from SailRV64.RoundTrip use decode_encode
+
+from std.Bool use Bool, cond, false, true
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+mod _ (rights : Rights) where
+  abbrev then_run : (Hart → Option Hart) → Option Hart → Option Hart
+  then_run _ none = none
+  then_run k (some h) = k h
+
+  either : (b : Bool) (f : Option Hart → Option Hart) {x y x' y' : Option Hart}
+      → x ≡ f x'
+      → y ≡ f y'
+      → cond b x y ≡ f (cond b x' y')
+  either true _ same _ = same
+  either false _ _ same = same
+
+  runs_bind : (m : Program Unit) (k : Unit {0} → Program Unit) (h : Hart)
+      → run rights (m >>= k) h ≡ then_run (run rights (k tt)) (run rights m h)
+  unfolding ◌>>=◌
+  runs_bind (ret _) k h = refl
+  runs_bind (stop _) k h = refl
+  runs_bind (ask (read_reg r) m) k h = runs_bind (m _) k h
+  runs_bind (ask (write_reg r v) m) k h = runs_bind (m tt) k _
+  runs_bind (ask read_pc m) k h = runs_bind (m _) k h
+  runs_bind (ask read_next_pc m) k h = runs_bind (m _) k h
+  runs_bind (ask (write_pc v) m) k h = runs_bind (m tt) k _
+  runs_bind (ask (write_next_pc v) m) k h = runs_bind (m tt) k _
+  runs_bind (ask (fetch a) m) k h = runs_bind (m _) k h
+  runs_bind (ask (read_memory a n) m) k h = runs_bind (m _) k h
+  runs_bind (ask (write_memory a n v) m) k h =
+      either (rights.allows (writes (range a n))) (then_run (run rights (k tt)))
+        (runs_bind (m true) k
+          (record h { core = record h.core { bytes = stored n a v h.core.bytes } }))
+        (runs_bind (m false) k h)
+  runs_bind (ask (barrier _ _) m) k h = runs_bind (m tt) k h
+
+  gets : (n : ℕ) (k : ℕ → Program Unit) (h : Hart)
+      → run rights (X n >>= k) h ≡ run rights (k (read_number n h.core)) h
+  unfolding ◌>>=◌
+  gets zero k h = refl
+  gets (suc n) k h = refl
+
+  puts : (n v : ℕ) (h : Hart)
+      → run rights (set_X n v) h ≡ some (record h { core = write_number n v h.core })
+  puts zero v h = refl
+  puts (suc n) v h = refl
+
+  jumps : (zca : Bool) (target : ℕ) (h : Hart)
+      → target % 4 ≡ 0
+      → run rights (jump_to zca target) h ≡ some (record h { next_pc = target })
+  unfolding jump_to
+  jumps zca target h aligned = rw even refl
+    where
+      even : slice target 1 1 ≡ 0
+      even = omega aligned
+
+  -- The hart before the instruction at `here`, once it is fetched.
+  abbrev at : (here : ℕ) → Core → Hart
+  at here s = record { core = s; pc = here; next_pc = next here }
+
+  abbrev after : Instruction → (here : ℕ) → Core → Hart
+  after i here s =
+      record { core = execute i here s; pc = here; next_pc = destination i here s }
+
+  one : (a d : ℕ) (f : ℕ → ℕ) (h : Hart)
+      → run rights (X a >>= λ x. set_X d (f x)) h
+        ≡ some (record h { core = write_number d (f (read_number a h.core)) h.core })
+  one a d f h = gets a (λ x. set_X d (f x)) h ∙ puts d _ h
+
+  two : (a b d : ℕ) (f : ℕ → ℕ → ℕ) (h : Hart)
+      → run rights (X a >>= λ x. X b >>= λ y. set_X d (f x y)) h
+        ≡ some
+          (record h {
+            core = write_number d (f (read_number a h.core) (read_number b h.core)) h.core;
+          })
+  two a b d f h =
+      gets a (λ x. X b >>= λ y. set_X d (f x y)) h
+      ∙ gets b (λ y. set_X d (f (read_number a h.core) y)) h
+      ∙ puts d _ h
+
+  pub executes : (zca : Bool) (i : Instruction) (here : ℕ) (s : Core)
+      → CanExecute i here s
+      → Allows rights (access_of i s)
+      → run rights (Model.execute zca (to_model i)) (at here s) ≡ some (after i here s)
+  unfolding Model.execute ◌>>=◌
+  executes zca (Upper Lui d imm) here s _ _ = puts (number d) _ _
+  executes zca (Upper Auipc d imm) here s _ _ = puts (number d) _ _
+  executes zca (Jal d offset) here s can _ =
+      runs_bind (jump_to zca _) (λ _. set_X (number d) (next here)) (at here s)
+      ∙ ap (then_run _) (jumps zca _ (at here s) can)
+      ∙ puts (number d) _ _
+  executes zca (Jalr d a offset) here s can _ =
+      gets (number a) _ (at here s)
+      ∙ runs_bind (jump_to zca _) (λ _. set_X (number d) (next here)) (at here s)
+      ∙ ap (then_run _) (jumps zca _ (at here s) can)
+      ∙ puts (number d) _ _
+  executes zca (Branch op a b offset) here s can _ =
+      gets (number a) _ (at here s) ∙ gets (number b) _ (at here s) ∙ goes _ refl
+    where
+      goes : (takes : Bool)
+          → taken (to_branch op) (read a s) (read b s) ≡ takes
+          → run rights
+              (cond (taken (to_branch op) (read a s) (read b s))
+                (request read_pc >>= λ pc. jump_to zca (add_bits 64 pc (sign_extend 13 64 offset)))
+                (ret tt))
+              (at here s)
+            ≡ some (after (Branch op a b offset) here s)
+      goes true is =
+          let target = add_bits 64 here (sign_extend 13 64 offset) in
+          rw is
+            (jumps zca target (at here s)
+              (ap (λ b. cond b target (next here) % 4) (sym is) ∙ can is))
+      goes false is = rw is refl
+  executes zca (OpImm op d a imm) here s _ _ = one (number a) (number d) _ _
+  executes zca (Shift op d a count) here s _ _ = one (number a) (number d) _ _
+  executes zca (Reg op d a b) here s _ _ = two (number a) (number b) (number d) _ _
+  executes zca (Load d is_unsigned w a offset) here s _ allowed =
+      gets (number a) _ (at here s) ∙ rw allowed (puts (number d) _ _)
+  executes zca (Store w from a offset) here s _ allowed =
+      gets (number from) _ (at here s) ∙ gets (number a) _ (at here s) ∙ rw allowed refl
+  executes zca (Addiw d a imm) here s _ _ = one (number a) (number d) _ _
+  executes zca (RegWord op d a b) here s _ _ = two (number a) (number b) (number d) _ _
+  executes zca (ShiftWord op d a count) here s _ _ = one (number a) (number d) _ _
+  executes zca (Multiply op d a b) here s _ _ = two (number a) (number b) (number d) _ _
+  executes zca (Div is_unsigned d a b) here s _ _ = two (number a) (number b) (number d) _ _
+  executes zca (Rem is_unsigned d a b) here s _ _ = two (number a) (number b) (number d) _ _
+  executes zca (Mulw d a b) here s _ _ = two (number a) (number b) (number d) _ _
+  executes zca (Divw is_unsigned d a b) here s _ _ = two (number a) (number b) (number d) _ _
+  executes zca (Remw is_unsigned d a b) here s _ _ = two (number a) (number b) (number d) _ _
+
+  -- The word at `here` is this instruction's, so the model fetches it, decodes it and does this.
+  pub steps : (zca : Bool) (i : Instruction) (here before : ℕ) (s : Core)
+      → rights.code here ≡ some (word i)
+      → IsSupported i
+      → CanExecute i here s
+      → Allows rights (access_of i s)
+      → run rights (Model.step zca) (record { core = s; pc = here; next_pc = before })
+        ≡ some
+          (record {
+            core = execute i here s;
+            pc = destination i here s;
+            next_pc = destination i here s;
+          })
+  unfolding Model.step ◌>>=◌
+  steps zca i here before s is_there supported can allowed =
+      rw is_there
+        (rw (decode_encode (to_model i) supported)
+          (runs_bind (Model.execute zca (to_model i)) _ (at here s)
+            ∙ ap (then_run _) (executes zca i here s can allowed)))

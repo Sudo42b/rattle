@@ -1,0 +1,52 @@
+-- A hart that answers the model's requests with the registers and the memory of `Machine`.
+--
+-- The model leaves memory to the hart. This one has flat memory, and `Rights` says which accesses and
+-- fetches it lets through: translation, protection and misaligned addresses are behind that. An
+-- access that it refuses is a trap, where the model stops.
+
+from Prim.Native.Nat use ℕ
+from Rattle.riscv_assembler.specs.Machine use Core, load, read_number, stored, write_number
+from RattleFunction.Processor use Access, reads, writes
+from RattleLanguage.Bytes use range
+from SailRV64.Program use
+    Program, ask, barrier, fetch, read_memory, read_next_pc, read_pc, read_reg, ret, stop,
+    write_memory, write_next_pc, write_pc, write_reg
+from std.Bool use Bool, cond, false, true
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record Rights : Type 0 where
+  pub code : (address : ℕ) → Option ℕ  -- the word there, if it may be fetched
+  pub allows : Access → Bool
+
+pub record Hart : Type 0 where
+  pub core : Core
+  pub pc : ℕ
+  pub next_pc : ℕ
+
+abbrev pub Allows : Rights → Option Access → Type 0
+Allows _ none = Unit
+Allows rights (some made) = rights.allows made ≡ true
+
+-- The hart once the program is done, or `none` if it stopped at a trap.
+abbrev pub run : {A : Type 0} → Rights → Program A → Hart → Option Hart
+run _ (ret _) h = some h
+run _ (stop _) _ = none
+run rights (ask (read_reg r) k) h = run rights (k (read_number r h.core)) h
+run rights (ask (write_reg r v) k) h =
+    run rights (k tt) (record h { core = write_number r v h.core })
+run rights (ask read_pc k) h = run rights (k h.pc) h
+run rights (ask read_next_pc k) h = run rights (k h.next_pc) h
+run rights (ask (write_pc v) k) h = run rights (k tt) (record h { pc = v })
+run rights (ask (write_next_pc v) k) h = run rights (k tt) (record h { next_pc = v })
+run rights (ask (fetch a) k) h = run rights (k (rights.code a)) h
+run rights (ask (read_memory a n) k) h =
+    run rights
+      (k (cond (rights.allows (reads (range a n))) (some (load n a h.core.bytes)) none))
+      h
+run rights (ask (write_memory a n v) k) h =
+    cond (rights.allows (writes (range a n)))
+      (run rights (k true)
+        (record h { core = record h.core { bytes = stored n a v h.core.bytes } }))
+      (run rights (k false) h)
+run rights (ask (barrier _ _) k) h = run rights (k tt) h

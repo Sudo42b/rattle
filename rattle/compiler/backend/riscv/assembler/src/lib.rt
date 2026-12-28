@@ -1,0 +1,12 @@
+//! Turns RV64IM instructions into code.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod encode;
+mod instruction;
+
+pub use encode::encode;
+pub use instruction::{
+    BranchOp, ImmOp, Instruction, MulOp, Op, Register, ShiftOp, UpperOp, Width, WordOp, WordShiftOp,
+};

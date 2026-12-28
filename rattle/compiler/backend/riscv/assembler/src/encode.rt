@@ -1,0 +1,294 @@
+//! Turns an instruction into its word, as the model's `encode` defines.
+
+ghost { from Rattle.riscv_assembler.specs.Encoding use IsSupported, encode, number, word };
+ghost {
+  from Rattle.riscv_assembler.specs.Encoding use
+    to_branch, to_imm, to_mul, to_op, to_shift, to_upper, to_width, to_word_op, to_word_shift
+};
+ghost { use SailRV64.Encode as Model };
+
+use crate::instruction::Instruction::*;
+use crate::instruction::{
+    BranchOp, ImmOp, Instruction, MulOp, Op, Register, ShiftOp, UpperOp, Width, WordOp, WordShiftOp,
+};
+
+pub fn encode(out: &mut Vec<u8>, instruction: Instruction)
+    requires { IsSupported instruction }
+    ensures { out.new ≡ out.old ++ encode instruction }
+{
+    out.extend_from_slice(&word(instruction).to_le_bytes());
+}
+
+fn word(instruction: Instruction) -> u32
+    requires { IsSupported instruction }
+    ensures { result ≡ word instruction }
+{
+    match instruction {
+        Upper(op, d, imm) => join(
+            imm / 8192,
+            imm / 256 % 32,
+            imm / 8 % 32,
+            imm % 8,
+            number(d),
+            upper_opcode(op),
+        ),
+        Jal(d, offset) => join(
+            offset / 1048576 % 2 * 64 + offset / 32 % 64,
+            offset / 2 % 16 * 2 + offset / 2048 % 2,
+            offset / 32768 % 32,
+            offset / 4096 % 8,
+            number(d),
+            0b1101111,
+        ),
+        Jalr(d, a, offset) => with_immediate(offset, a, 0, d, 0b1100111),
+        Branch(op, a, b, offset) => join(
+            offset / 4096 % 2 * 64 + offset / 32 % 64,
+            number(b),
+            number(a),
+            branch_code(op),
+            offset / 2 % 16 * 2 + offset / 2048 % 2,
+            0b1100011,
+        ),
+        OpImm(op, d, a, imm) => with_immediate(imm, a, imm_code(op), d, 0b0010011),
+        Shift(op, d, a, count) => join(
+            shift_high(op) + count / 32,
+            count % 32,
+            number(a),
+            shift_code(op),
+            number(d),
+            0b0010011,
+        ),
+        Reg(op, d, a, b) => with_registers(op_high(op), b, a, op_code(op), d, 0b0110011),
+        Load(d, is_unsigned, width, a, offset) => with_immediate(
+            offset,
+            a,
+            bit(is_unsigned) * 4 + width_code(width),
+            d,
+            0b0000011,
+        ),
+        Store(width, from, a, offset) => join(
+            offset / 32,
+            number(from),
+            number(a),
+            width_code(width),
+            offset % 32,
+            0b0100011,
+        ),
+        Addiw(d, a, imm) => with_immediate(imm, a, 0, d, 0b0011011),
+        RegWord(op, d, a, b) => {
+            with_registers(word_op_high(op), b, a, word_op_code(op), d, 0b0111011)
+        }
+        ShiftWord(op, d, a, count) => join(
+            word_shift_high(op),
+            count,
+            number(a),
+            word_shift_code(op),
+            number(d),
+            0b0011011,
+        ),
+        Multiply(op, d, a, b) => with_registers(1, b, a, mul_code(op), d, 0b0110011),
+        Div(is_unsigned, d, a, b) => {
+            with_registers(1, b, a, 4 + bit(is_unsigned), d, 0b0110011)
+        }
+        Rem(is_unsigned, d, a, b) => {
+            with_registers(1, b, a, 6 + bit(is_unsigned), d, 0b0110011)
+        }
+        Mulw(d, a, b) => with_registers(1, b, a, 0, d, 0b0111011),
+        Divw(is_unsigned, d, a, b) => {
+            with_registers(1, b, a, 4 + bit(is_unsigned), d, 0b0111011)
+        }
+        Remw(is_unsigned, d, a, b) => {
+            with_registers(1, b, a, 6 + bit(is_unsigned), d, 0b0111011)
+        }
+    }
+}
+
+fn join(f7: u32, rs2: u32, rs1: u32, f3: u32, rd: u32, opcode: u32) -> u32
+    requires { (f7 < 128) × (rs2 < 32) × (rs1 < 32) × (f3 < 8) × (rd < 32) × (opcode < 128) }
+    ensures { result ≡ Model.join (Model.pack f7 rs2 rs1 f3 rd opcode) }
+{
+    f7 * 33554432 + rs2 * 1048576 + rs1 * 32768 + f3 * 4096 + rd * 128 + opcode
+}
+
+fn with_immediate(imm: u32, a: Register, f3: u32, d: Register, opcode: u32) -> u32
+    requires { (imm < 4096) × (f3 < 8) × (opcode < 128) }
+    ensures { result ≡ Model.join (Model.pack_imm imm (number a) f3 (number d) opcode) }
+{
+    join(imm / 32, imm % 32, number(a), f3, number(d), opcode)
+}
+
+fn with_registers(f7: u32, b: Register, a: Register, f3: u32, d: Register, opcode: u32) -> u32
+    requires { (f7 < 128) × (f3 < 8) × (opcode < 128) }
+    ensures { result ≡ Model.join (Model.pack f7 (number b) (number a) f3 (number d) opcode) }
+{
+    join(f7, number(b), number(a), f3, number(d), opcode)
+}
+
+fn number(r: Register) -> u32
+    ensures value { result ≡ number r }
+    ensures range { result < 32 }
+{
+    r as u32
+}
+
+fn bit(b: bool) -> u32
+    ensures value { result ≡ Model.bool_bit b }
+    ensures range { result < 2 }
+{
+    if b { 1 } else { 0 }
+}
+
+fn upper_opcode(op: UpperOp) -> u32
+    ensures value { result ≡ Model.encdec_uop (to_upper op) }
+    ensures range { result < 128 }
+{
+    match op {
+        UpperOp::Lui => 0b0110111,
+        UpperOp::Auipc => 0b0010111,
+    }
+}
+
+fn branch_code(op: BranchOp) -> u32
+    ensures value { result ≡ Model.encdec_bop (to_branch op) }
+    ensures range { result < 8 }
+{
+    match op {
+        BranchOp::Beq => 0,
+        BranchOp::Bne => 1,
+        BranchOp::Blt => 4,
+        BranchOp::Bge => 5,
+        BranchOp::Bltu => 6,
+        BranchOp::Bgeu => 7,
+    }
+}
+
+fn imm_code(op: ImmOp) -> u32
+    ensures value { result ≡ Model.encdec_iop (to_imm op) }
+    ensures range { result < 8 }
+{
+    match op {
+        ImmOp::Addi => 0,
+        ImmOp::Slti => 2,
+        ImmOp::Sltiu => 3,
+        ImmOp::Xori => 4,
+        ImmOp::Ori => 6,
+        ImmOp::Andi => 7,
+    }
+}
+
+fn shift_code(op: ShiftOp) -> u32
+    ensures value { result ≡ Model.encdec_sop (to_shift op) }
+    ensures range { result < 8 }
+{
+    match op {
+        ShiftOp::Slli => 1,
+        ShiftOp::Srli => 5,
+        ShiftOp::Srai => 5,
+    }
+}
+
+fn shift_high(op: ShiftOp) -> u32
+    ensures value { result ≡ Model.sop_f7 (to_shift op) }
+    ensures range { result < 33 }
+{
+    match op {
+        ShiftOp::Srai => 32,
+        _ => 0,
+    }
+}
+
+fn op_code(op: Op) -> u32
+    ensures value { result ≡ Model.rop_f3 (to_op op) }
+    ensures range { result < 8 }
+{
+    match op {
+        Op::Add => 0,
+        Op::Sub => 0,
+        Op::Sll => 1,
+        Op::Slt => 2,
+        Op::Sltu => 3,
+        Op::Xor => 4,
+        Op::Srl => 5,
+        Op::Sra => 5,
+        Op::Or => 6,
+        Op::And => 7,
+    }
+}
+
+fn op_high(op: Op) -> u32
+    ensures value { result ≡ Model.rop_f7 (to_op op) }
+    ensures range { result < 33 }
+{
+    match op {
+        Op::Sub | Op::Sra => 32,
+        _ => 0,
+    }
+}
+
+fn word_op_code(op: WordOp) -> u32
+    ensures value { result ≡ Model.ropw_f3 (to_word_op op) }
+    ensures range { result < 8 }
+{
+    match op {
+        WordOp::Addw => 0,
+        WordOp::Subw => 0,
+        WordOp::Sllw => 1,
+        WordOp::Srlw => 5,
+        WordOp::Sraw => 5,
+    }
+}
+
+fn word_op_high(op: WordOp) -> u32
+    ensures value { result ≡ Model.ropw_f7 (to_word_op op) }
+    ensures range { result < 33 }
+{
+    match op {
+        WordOp::Subw | WordOp::Sraw => 32,
+        _ => 0,
+    }
+}
+
+fn word_shift_code(op: WordShiftOp) -> u32
+    ensures value { result ≡ Model.sopw_f3 (to_word_shift op) }
+    ensures range { result < 8 }
+{
+    match op {
+        WordShiftOp::Slliw => 1,
+        WordShiftOp::Srliw => 5,
+        WordShiftOp::Sraiw => 5,
+    }
+}
+
+fn word_shift_high(op: WordShiftOp) -> u32
+    ensures value { result ≡ Model.sopw_f7 (to_word_shift op) }
+    ensures range { result < 33 }
+{
+    match op {
+        WordShiftOp::Sraiw => 32,
+        _ => 0,
+    }
+}
+
+fn mul_code(op: MulOp) -> u32
+    ensures value { result ≡ Model.encdec_mul_op (to_mul op) }
+    ensures range { result < 8 }
+{
+    match op {
+        MulOp::Mul => 0,
+        MulOp::Mulh => 1,
+        MulOp::Mulhsu => 2,
+        MulOp::Mulhu => 3,
+    }
+}
+
+fn width_code(op: Width) -> u32
+    ensures value { result ≡ Model.width_enc (to_width op) }
+    ensures range { result < 4 }
+{
+    match op {
+        Width::Bits8 => 0,
+        Width::Bits16 => 1,
+        Width::Bits32 => 2,
+        Width::Bits64 => 3,
+    }
+}

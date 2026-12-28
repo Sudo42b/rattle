@@ -1,0 +1,17 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
+use Rattle.goal_lemmas.specs.Bridge {𝓁} as bridge
+pub from Rattle.goal_lemmas.specs.Bridge use usual as default_tactic
+from Rattle.object.specs.Lemmas.Bytes use little_endian-4
+use Rattle.riscv_assembler.crate.needs {𝓁} as goal
+from SailRV64.Encode use encode
+
+pub encode-encode-returns : goal.encode-encode-returns-goal
+encode-encode-returns known = rw (little_endian-4,
+    bridge.appended known.extend_from_slice.ensures.value,
+    bridge.as_bytes_4 known.to_le_bytes.ensures.value,
+    known.word.ensures.value)
+
+pub encode-word-returns : goal.encode-word-returns-goal
+unfolding encode
+encode-word-returns known = grind_qf

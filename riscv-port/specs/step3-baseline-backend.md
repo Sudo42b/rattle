@@ -1,6 +1,6 @@
 # 3단계: baseline 생성기를 RISC-V로 포팅
 
-상태: **진행 중** (3.1, 3.2 완료). 선행 조건인 2단계는 2026-12-27에 끝났다. 브랜치: `rv64-embedded`.
+상태: **진행 중** (3.1~3.3 완료). 선행 조건인 2단계는 2026-12-27에 끝났다. 브랜치: `rv64-embedded`.
 
 ## 목표
 
@@ -37,9 +37,9 @@ MIR을 rv64 기계어로 내리는 baseline 생성기를 만들고, x86 baseline
 |---|---|---|
 | 3.1 (완료, `logs/step3b-x86-baseline.md`) | 빌드 장비에서 x86 기준 컴파일러를 그대로 빌드 | `rattle/build/rattle` 생성, 예제 하나 실행 |
 | 3.2 (완료) | 위 미확인 항목 확인 후 이 spec 갱신 | 파일 목록이 "x86 의존 / 무관"으로 나뉜 표 |
-| 3.3 | `backend/riscv/`에 `inst`, `encode`, `machine`, `theory/performs`에 해당하는 rv64 버전 작성 (2.4 `Subset` 범위) | 각 `Inst`의 `exec`와 모델의 일치 정리가 `antt check` 통과 |
+| 3.3 (완료, `logs/step3b-riscv-assembler.md`) | `backend/riscv/`에 `inst`, `encode`, `machine`, `theory/performs`에 해당하는 rv64 버전 작성 (2.4 `Subset` 범위) | 각 `Inst`의 `exec`와 모델의 일치 정리가 `antt check` 통과 |
 | 3.4 | rv64 `Convention` 작성. RISC-V psABI(LP64D)를 근거로 삼고, 근거 문서와 절 번호를 파일에 적는다 | 문서 근거가 붙은 ABI 정의 |
-| 3.5 | baseline 생성기의 rv64 판: MIR 각 부분 → rv64 코드 (`Internal`에 해당) | 생성기 빌드 성공 |
+| 3.5 | rv64의 라벨과 재배치, 그리고 baseline 생성기의 rv64 판: MIR 각 부분 → rv64 코드 (`Internal`에 해당) | 생성기 빌드 성공 |
 | 3.6 | 3.5가 MIR을 refine한다는 증명 (`IsCompiled`의 rv64 판) | `antt check` 통과 |
 | 3.7 | 생성 코드를 1단계 Lean 에뮬레이터와 실제 rv64 하드웨어(또는 QEMU)에서 실행해 MIR 인터프리터와 비교 | 테스트 결과 기록 |
 

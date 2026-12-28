@@ -51,6 +51,17 @@ rattle_logic(
     visibility = ["//visibility:public"],
 )
 
+# For the RISC-V assembler, whose encoding is stated with the model of RV64.
+rattle_logic(
+    name = "riscv_logic",
+    tags = ["manual"],
+    base = ":front_logic",
+    libraries = {
+        "//rv64-model": "SailRV64",
+    },
+    visibility = ["//visibility:public"],
+)
+
 rattle_logic(
     name = "logic",
     tags = ["manual"],

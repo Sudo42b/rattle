@@ -1,0 +1,130 @@
+-- What our instructions do, on a machine that is smaller than the model of RV64: each gives one new
+-- state, with no effects in between.
+--
+-- It isn't trusted: `Lemmas.Agrees` proves that a step of the model does the same. The numbers that
+-- an instruction computes are the model's own functions of its operands.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌
+from Rattle.riscv_assembler.specs.Encoding use
+    number, to_branch, to_imm, to_mul, to_op, to_shift, to_width, to_word_op, to_word_shift
+from Rattle.riscv_assembler.specs.Instructions use
+    Addiw, Auipc, Branch, Div, Divw, Instruction, Jal, Jalr, Load, Lui, Multiply, Mulw, OpImm, Reg,
+    RegWord, Register, Rem, Remw, Shift, ShiftWord, Store, Upper, Width
+from RattleFunction.Processor use Access, reads, writes
+from RattleLanguage.Bytes use range
+from SailRV64.Bits use add_bits, sign_extend, truncate, xlen
+from SailRV64.Execute use
+    bytes, div_value, extend_value, iop_value, mul_value, mulw_value, rem_value, rop_value,
+    ropw_value, sop_value, sopw_value, taken
+from native.Bool use eqb
+from std.Bool use cond, true
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## Words in memory, low byte first
+
+unfoldable pub load : (count address : ℕ) (bytes : ℕ → ℕ) → ℕ
+load zero address bytes = 0
+load (suc count) address bytes = bytes address % 256 + 256 * load count (address + 1) bytes
+
+-- The memory once a word's low `count` bytes are stored.
+unfoldable pub stored : (count address word : ℕ) (bytes : ℕ → ℕ) → ℕ → ℕ
+stored zero address word bytes a = bytes a
+stored (suc count) address word bytes a =
+    cond (eqb a address) (word % 256) (stored count (address + 1) (word / 256) bytes a)
+
+-- ## States
+
+pub record Core : Type 0 where
+  -- By number. What it says of register 0 means nothing.
+  pub register : ℕ → ℕ
+  pub bytes : (address : ℕ) → ℕ
+
+abbrev pub read_number : ℕ → Core → ℕ
+read_number zero _ = 0
+read_number (suc n) s = s.register (suc n)
+
+abbrev pub write_number : ℕ → (word : ℕ) → Core → Core
+write_number zero _ s = s
+write_number (suc n) word s =
+    record s { register = λ other. cond (eqb other (suc n)) word (s.register other) }
+
+abbrev pub read : Register → Core → ℕ
+read r = read_number (number r)
+
+abbrev pub set : Register → (word : ℕ) → Core → Core
+set r = write_number (number r)
+
+-- ## Instructions
+
+-- The low 32 bits, as a signed number.
+abbrev pub low_word : ℕ → ℕ
+low_word n = sign_extend 32 xlen n
+
+abbrev pub next : (here : ℕ) → ℕ
+next here = add_bits xlen here 4
+
+-- A base and the 12 bits of an offset.
+abbrev pub effective : Register → (offset : ℕ) → Core → ℕ
+effective a offset s = add_bits xlen (read a s) (sign_extend 12 xlen offset)
+
+abbrev pub size : Width → ℕ
+size w = bytes (to_width w)
+
+abbrev pub on_words : (ℕ → ℕ → ℕ) → (a b : ℕ) → ℕ
+on_words f a b = low_word (f (truncate 32 a) (truncate 32 b))
+
+-- The state after the instruction at `here`.
+abbrev pub execute : Instruction → (here : ℕ) → Core → Core
+execute (Upper Lui d imm) _ s = set d (low_word (imm * 4096)) s
+execute (Upper Auipc d imm) here s = set d (add_bits xlen here (low_word (imm * 4096))) s
+execute (Jal d _) here s = set d (next here) s
+execute (Jalr d _ _) here s = set d (next here) s
+execute (Branch _ _ _ _) _ s = s
+execute (OpImm op d a imm) _ s =
+    set d (iop_value (to_imm op) (read a s) (sign_extend 12 xlen imm)) s
+execute (Shift op d a count) _ s = set d (sop_value (to_shift op) (read a s) count) s
+execute (Reg op d a b) _ s = set d (rop_value (to_op op) (read a s) (read b s)) s
+execute (Load d is_unsigned w a offset) _ s =
+    set d (extend_value is_unsigned (to_width w) (load (size w) (effective a offset s) s.bytes)) s
+execute (Store w from a offset) _ s = record s {
+  bytes =
+      stored (size w) (effective a offset s) (truncate (size w * 8) (read from s)) s.bytes;
+}
+execute (Addiw d a imm) _ s = set d (low_word (truncate 32 (effective a imm s))) s
+execute (RegWord op d a b) _ s =
+    set d (on_words (ropw_value (to_word_op op)) (read a s) (read b s)) s
+execute (ShiftWord op d a count) _ s =
+    set d (low_word (sopw_value (to_word_shift op) (truncate 32 (read a s)) count)) s
+execute (Multiply op d a b) _ s = set d (mul_value (to_mul op) (read a s) (read b s)) s
+execute (Div is_unsigned d a b) _ s = set d (div_value xlen is_unsigned (read a s) (read b s)) s
+execute (Rem is_unsigned d a b) _ s = set d (rem_value xlen is_unsigned (read a s) (read b s)) s
+execute (Mulw d a b) _ s = set d (on_words mulw_value (read a s) (read b s)) s
+execute (Divw is_unsigned d a b) _ s =
+    set d (on_words (div_value 32 is_unsigned) (read a s) (read b s)) s
+execute (Remw is_unsigned d a b) _ s =
+    set d (on_words (rem_value 32 is_unsigned) (read a s) (read b s)) s
+
+-- Where execution goes on.
+abbrev pub destination : Instruction → (here : ℕ) → Core → ℕ
+destination (Jal _ offset) here _ = add_bits xlen here (sign_extend 21 xlen offset)
+destination (Jalr _ a offset) _ s = effective a offset s / 2 * 2
+destination (Branch op a b offset) here s =
+    cond (taken (to_branch op) (read a s) (read b s))
+      (add_bits xlen here (sign_extend 13 xlen offset)) (next here)
+destination _ here _ = next here
+
+abbrev pub access_of : Instruction → Core → Option Access
+access_of (Load _ _ w a offset) s = some (reads (range (effective a offset s) (size w)))
+access_of (Store w _ a offset) s = some (writes (range (effective a offset s) (size w)))
+access_of _ _ = none
+
+-- Nothing else traps, if the instruction may make its access. Without the C extension, a jump that is
+-- taken needs a multiple of four.
+abbrev pub CanExecute : Instruction → (here : ℕ) → Core → Type 0
+CanExecute (Jal d offset) here s = destination (Jal d offset) here s % 4 ≡ 0
+CanExecute (Jalr d a offset) here s = destination (Jalr d a offset) here s % 4 ≡ 0
+CanExecute (Branch op a b offset) here s =
+    taken (to_branch op) (read a s) (read b s) ≡ true
+    → destination (Branch op a b offset) here s % 4 ≡ 0
+CanExecute _ _ _ = Unit
