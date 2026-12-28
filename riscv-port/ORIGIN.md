@@ -14,5 +14,6 @@
 |---|---|---|---|
 | https://github.com/SmitVadodariya/rattle | `universal/rv64-typed-port` / `bdbccd7e64` | RV64 LP64D ABI 테스트 사례 | Linux 대상, 기계 검증된 증명 없음 (`universal/ports/rv64/README.md`) |
 | https://github.com/mingyang91/rcore-rattle-sail | `6bfa6b3` | sail-riscv → Lean 4.35.0 → AnTT 번역의 버전 조합 | 자체 코드 라이선스 없음, 의존하는 lean-sail도 라이선스 없음 (`NOTICE.md`). 코드 복사 금지 |
+| https://github.com/BasisResearch/ship-your-interpreter | `main` / `fb07094` (조회 2026-12-28) | 3b와 4단계의 설계 참고: 작은 머신과 Sail 모델의 연결(`Vsa/Compiler/{Machine,Lift}.lean`), Sail 상태의 조건(`Vsa/Sim/GoodState.lean`) | Lean 4. 모든 브랜치에 라이선스 파일이 없음. 저작자가 라이선스를 붙이거나 허락하기 전에는 코드 복사 금지. `riscv-lean/`은 외부에서 가져온 코드이고, 일부 파일 머리에 BSD-2-Clause 또는 Apache-2.0 표기가 있음 |
 
 rcore-rattle-sail이 `versions.sh`에 적은 조합: sail-riscv `23337e32c831e3cb569f5c3ffd7e3bfea1c62524` (0.17.1), Sail `e2275f8877e82c6d9ca1039d8ee1559603ea80a7`, lean-sail `e4745c82fe329f162700020dcd31da6b342473b9` (v10), Lean 4.35.0. 이 조합이 이 저장소의 2단계에서 동작하는지는 **미확인**이다.
