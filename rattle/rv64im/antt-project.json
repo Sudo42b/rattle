@@ -12,6 +12,7 @@
     "RattleMachine": "../logic/semantics/machine",
     "RattleMachineTests": "../logic/semantics/machine/tests",
     "RattleTypeCheck": "../logic/guarantees/typecheck",
+    "SailRV64": "../rv64-model",
     "RattleTrees": "../logic/semantics/trees",
     "RattleIntegers": "../logic/semantics/integers",
     "std": "../antt/lib",

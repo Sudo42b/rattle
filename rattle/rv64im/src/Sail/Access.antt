@@ -1,0 +1,441 @@
+-- Loads and stores
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from RattleLanguage.Options use only_if, ◌>>=◌ as ◌>>=?◌
+from RattleRV64.Assembler use stack_low, stack_top
+from RattleRV64.Machine use
+    State, Step, byte_at, dest, finisher, halt, load_word, low_word, modulus, next, preserve_word,
+    put_byte, put_bytes, read_bytes, reduce, register, sext, stack_access, store, write
+from RattleRV64.Sail.Fits use Fits, bytes_fit, word_fits
+from RattleRV64.Sail.Handler use load, perform, run, save, saved
+from RattleRV64.Sail.Moves use later, leave, reads
+from RattleRV64.Sail.Steps use at_mailbox, carry, kept, under
+from RattleRV64.Sail.Values use sext_12, sext_16, sext_32, sext_8
+from RattleRV64.Target use mailbox
+from RattleReference.Prelude use if◌then◌else◌
+from SailRV64.Bits use add_bits, sign_extend, truncate
+from SailRV64.Decode use width_of
+from SailRV64.Execute use bytes, execute, extend_value, or_stop
+from SailRV64.Program use
+    Program, X, fault, read_memory, request, ret, set_X, stop, write_memory, ◌>>=◌
+from SailRV64.Syntax use LOAD, STORE, Width, byte, double, half, word
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use []
+from std.Option use Option, map, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The mailbox lies above the stack.
+apart : (s : State) (n : ℕ) → 0 < n → stack_access s mailbox n n ≡ false
+apart s n h = go (register s 2)
+  where
+    go : (o : Option ℕ)
+        → elim o [
+          | some sp ↦
+              leb stack_low sp
+              && leb sp mailbox
+              && leb (mailbox + n) stack_top
+              && eqb (mailbox % n) 0
+          | none ↦ false
+        ]
+          ≡ false
+    go none = refl
+    go (some sp) = grind
+
+mod _ (s : State) (fits : Fits s) (rd : ℕ) where
+  -- `Machine`'s load, from its address on
+  abbrev pub loaded : (g address : ℕ) → Option Step
+  loaded g address =
+      let size = 2 ^ (g % 4) in
+      let extend = λ (v : ℕ). cond (leb 3 g) v (sext (size * 8) v) in
+      let put = λ (v : ℕ). some (dest s (s.pc + 4) rd v) in
+      if eqb address mailbox && (eqb g 4 || eqb g 2 || eqb g 3)
+      then s.initial.input >>=? (λ x. put (extend (x % 2 ^ (size * 8))))
+      else if not (stack_access s address size size) then none
+      else if eqb g 3 then load_word s (address - stack_low) >>=? put
+      else if eqb g 4 then byte_at s (address - stack_low) >>=? put
+      else (read_bytes s (address - stack_low) size >>=? λ x. put (extend x))
+
+  -- and the model's
+  abbrev answered : Bool → Width → ℕ → Option Step
+  answered u width address =
+      load s address (bytes width) >>=? λ v. some (dest s (s.pc + 4) rd (extend_value u width v))
+
+  abbrev put : ℕ → Option Step
+  put v = some (dest s (s.pc + 4) rd v)
+
+  -- What the stack holds, and then the mailbox
+  settled : (o : Option ℕ) (f g : ℕ → ℕ)
+      → ((v : ℕ) → o ≡ some v → f v ≡ g v)
+      → (o >>=? λ v. put (f v)) ≡ (o >>=? λ v. put (g v))
+  settled none f g h = refl
+  settled (some v) f g h = ap put (h v refl)
+
+  posted : (o : Option ℕ) (n : ℕ) (f g : ℕ → ℕ)
+      → ((v : ℕ) → v < 2 ^ n → f v ≡ g v)
+      → (o >>=? λ x. put (f (x % 2 ^ n))) ≡ (map (◌% 2 ^ n) o >>=? λ v. put (g v))
+  posted none n f g h = refl
+  posted (some x) n f g h = ap put (h (x % 2 ^ n) (native.Nat.mod-lt x (native.Bits.two-pow-pos n)))
+
+  single : (k : ℕ) → read_bytes s k 1 ≡ byte_at s k
+  single k = go (byte_at s k)
+    where
+      go : (o : Option ℕ) → (o >>=? λ low. some (low + 0)) ≡ o
+      go none = refl
+      go (some v) = ap some omega
+
+  whole : (v : ℕ) → v < modulus → v ≡ extend_value false double v
+  unfolding sign_extend
+  whole v h = grind
+
+  -- One case for each width: `t` tells the mailbox, `u` the stack.
+  case_byte : (a : ℕ) → loaded 0 a ≡ cond (eqb a mailbox) none (answered false byte a)
+  case_byte a = go (eqb a mailbox) (stack_access s a 1 1) refl refl
+    where
+      go : (t u : Bool)
+          → eqb a mailbox ≡ t
+          → stack_access s a 1 1 ≡ u
+          → loaded 0 a ≡ cond (eqb a mailbox) none (answered false byte a)
+      go true u p q = let e : a ≡ mailbox = grind in rw (e, apart s 1 omega) refl
+      go false false p q = rw (p, q) refl
+      go false true p q = rw (p, q) (settled _ _ _ λ v h. sext_8 v (bytes_fit s fits 1 _ v h))
+
+  case_half : (a : ℕ) → loaded 1 a ≡ answered false half a
+  case_half a = go (eqb a mailbox) (stack_access s a 2 2) refl refl
+    where
+      go : (t u : Bool)
+          → eqb a mailbox ≡ t
+          → stack_access s a 2 2 ≡ u
+          → loaded 1 a ≡ answered false half a
+      go true u p q = let e : a ≡ mailbox = grind in rw (e, apart s 2 omega) refl
+      go false false p q = rw (p, q) refl
+      go false true p q = rw (p, q) (settled _ _ _ λ v h. sext_16 v (bytes_fit s fits 2 _ v h))
+
+  case_word : (a : ℕ) → loaded 2 a ≡ answered false word a
+  case_word a = go (eqb a mailbox) (stack_access s a 4 4) refl refl
+    where
+      go : (t u : Bool)
+          → eqb a mailbox ≡ t
+          → stack_access s a 4 4 ≡ u
+          → loaded 2 a ≡ answered false word a
+      go true u p q = rw p (posted s.initial.input 32 _ _ sext_32)
+      go false false p q = rw (p, q) refl
+      go false true p q = rw (p, q) (settled _ _ _ λ v h. sext_32 v (bytes_fit s fits 4 _ v h))
+
+  case_double : (a : ℕ) → loaded 3 a ≡ answered false double a
+  case_double a = go (eqb a mailbox) (stack_access s a 8 8) refl refl
+    where
+      go : (t u : Bool)
+          → eqb a mailbox ≡ t
+          → stack_access s a 8 8 ≡ u
+          → loaded 3 a ≡ answered false double a
+      go true u p q = rw p (posted s.initial.input 64 _ _ whole)
+      go false false p q = rw (p, q) refl
+      go false true p q = rw (p, q) (settled _ _ _ λ v h. whole v (word_fits s fits _ v h))
+
+  case_byte_u : (a : ℕ) → loaded 4 a ≡ answered true byte a
+  case_byte_u a = go (eqb a mailbox) (stack_access s a 1 1) refl refl
+    where
+      go : (t u : Bool)
+          → eqb a mailbox ≡ t
+          → stack_access s a 1 1 ≡ u
+          → loaded 4 a ≡ answered true byte a
+      go true u p q = rw p (posted s.initial.input 8 _ _ λ v _. refl)
+      go false false p q = rw (p, q) refl
+      go false true p q = rw (p, q) (ap (◌>>=? put) (sym (single (a - stack_low))))
+
+  case_half_u : (a : ℕ) → loaded 5 a ≡ answered true half a
+  case_half_u a = go (eqb a mailbox) (stack_access s a 2 2) refl refl
+    where
+      go : (t u : Bool)
+          → eqb a mailbox ≡ t
+          → stack_access s a 2 2 ≡ u
+          → loaded 5 a ≡ answered true half a
+      go true u p q = let e : a ≡ mailbox = grind in rw (e, apart s 2 omega) refl
+      go false false p q = rw (p, q) refl
+      go false true p q = rw (p, q) refl
+
+  case_word_u : (a : ℕ) → loaded 6 a ≡ cond (eqb a mailbox) none (answered true word a)
+  case_word_u a = go (eqb a mailbox) (stack_access s a 4 4) refl refl
+    where
+      go : (t u : Bool)
+          → eqb a mailbox ≡ t
+          → stack_access s a 4 4 ≡ u
+          → loaded 6 a ≡ cond (eqb a mailbox) none (answered true word a)
+      go true u p q = let e : a ≡ mailbox = grind in rw (e, apart s 4 omega) refl
+      go false false p q = rw (p, q) refl
+      go false true p q = rw (p, q) refl
+
+  -- ── From the instruction on
+  load_fits : (w : Width) (a v : ℕ) → load s a (bytes w) ≡ some v → v < 2 ^ (bytes w * 8)
+  load_fits w a v h = go w (eqb a mailbox) (stack_access s a (bytes w) (bytes w)) h
+    where
+      input_fits : (n : ℕ) (o : Option ℕ) → map (◌% 2 ^ n) o ≡ some v → v < 2 ^ n
+      input_fits n none e = absurd cc
+      input_fits n (some x) e =
+          let q : x % 2 ^ n ≡ v = cc in rw q at (native.Nat.mod-lt x (native.Bits.two-pow-pos n))
+
+      go : (w : Width) (t u : Bool)
+          → cond t (cond (eqb (bytes w) 2) none (map (◌% 2 ^ (bytes w * 8)) s.initial.input)) (
+              cond u
+                (cond
+                  (eqb (bytes w) 8)
+                  (load_word s (a - stack_low))
+                  (read_bytes s (a - stack_low) (bytes w)))
+                none)
+            ≡ some v
+          → v < 2 ^ (bytes w * 8)
+      go byte true _ e = input_fits 8 _ e
+      go half true _ e = absurd cc
+      go word true _ e = input_fits 32 _ e
+      go double true _ e = input_fits 64 _ e
+      go w false false e = absurd cc
+      go byte false true e = bytes_fit s fits 1 _ v e
+      go half false true e = bytes_fit s fits 2 _ v e
+      go word false true e = bytes_fit s fits 4 _ v e
+      go double false true e = word_fits s fits _ v e
+
+  extended_fits :
+      (u : Bool) (w : Width) (v : ℕ) → v < 2 ^ (bytes w * 8) → extend_value u w v < modulus
+  unfolding sign_extend
+  extended_fits true byte v h = omega
+  extended_fits true half v h = omega
+  extended_fits true word v h = omega
+  extended_fits true double v h = omega
+  extended_fits false byte v h = grind
+  extended_fits false half v h = grind
+  extended_fits false word v h = grind
+  extended_fits false double v h = grind
+
+  loads : (imm rs1 : ℕ) (u : Bool) (w : Width)
+      → (register s rs1 >>=? λ a. answered u w (add_bits 64 a (sign_extend 12 64 imm)))
+        ≡ perform true (LOAD imm rs1 rd u w) s
+  unfolding execute ◌>>=◌
+  loads imm rs1 u w =
+      (λ i. register s rs1 >>=? λ a.
+      taken (add_bits 64 a (sign_extend 12 64 imm))
+        (load s (add_bits 64 a (sign_extend 12 64 imm)) (bytes w)) refl i)
+      ∙ sym (
+          reads s (later s) rs1
+            (λ a. do
+              v ← request (read_memory (add_bits 64 a (sign_extend 12 64 imm)) (bytes w))
+              or_stop fault v λ v. set_X rd (extend_value u w v))
+            leave)
+    where
+      taken : (a : ℕ) (o : Option ℕ)
+          → load s a (bytes w) ≡ o
+          → (o >>=? λ v. put (extend_value u w v))
+            ≡ run [] (or_stop fault o (λ v. set_X rd (extend_value u w v)) >>= leave) s (later s)
+      taken a none _ = refl
+      taken a (some v) h = kept s fits rd _ (extended_fits u w v (load_fits w a v h))
+
+  guarded : (imm rs1 : ℕ) (f : ℕ → Option Step)
+      → (register s rs1 >>=? λ a.
+          cond (eqb (add_bits 64 a (sign_extend 12 64 imm)) mailbox) none (f a))
+        ≡ cond (at_mailbox s imm rs1) none (register s rs1 >>=? f)
+  guarded imm rs1 f = go (register s rs1)
+    where
+      go : (o : Option ℕ)
+          → (o >>=? λ a. cond (eqb (add_bits 64 a (sign_extend 12 64 imm)) mailbox) none (f a))
+            ≡ cond
+                (elim o [
+                  | some a ↦ eqb (add_bits 64 a (sign_extend 12 64 imm)) mailbox
+                  | none ↦ false
+                ])
+                none
+                (o >>=? f)
+      go none = refl
+      go (some a) = refl
+
+  abbrev reached : (imm rs1 g : ℕ) → Option Step
+  reached imm rs1 g = register s rs1 >>=? λ a. loaded g (add_bits 64 a (sign_extend 12 64 imm))
+
+  by_width : (imm rs1 g : ℕ)
+      → g < 7
+      → reached imm rs1 g ≡ carry true s (LOAD imm rs1 rd (eqb (g / 4) 1) (width_of (g % 4)))
+  by_width imm rs1 zero _ =
+      (λ i. register s rs1 >>=? λ a. case_byte (add_bits 64 a (sign_extend 12 64 imm)) i)
+      ∙ guarded imm rs1 _
+      ∙ ap (cond (at_mailbox s imm rs1) none) (loads imm rs1 false byte)
+  by_width imm rs1 (suc zero) _ =
+      (λ i. register s rs1 >>=? λ a. case_half (add_bits 64 a (sign_extend 12 64 imm)) i)
+      ∙ loads imm rs1 false half
+  by_width imm rs1 (suc (suc zero)) _ =
+      (λ i. register s rs1 >>=? λ a. case_word (add_bits 64 a (sign_extend 12 64 imm)) i)
+      ∙ loads imm rs1 false word
+  by_width imm rs1 (suc (suc (suc zero))) _ =
+      (λ i. register s rs1 >>=? λ a. case_double (add_bits 64 a (sign_extend 12 64 imm)) i)
+      ∙ loads imm rs1 false double
+  by_width imm rs1 (suc (suc (suc (suc zero)))) _ =
+      (λ i. register s rs1 >>=? λ a. case_byte_u (add_bits 64 a (sign_extend 12 64 imm)) i)
+      ∙ loads imm rs1 true byte
+  by_width imm rs1 (suc (suc (suc (suc (suc zero))))) _ =
+      (λ i. register s rs1 >>=? λ a. case_half_u (add_bits 64 a (sign_extend 12 64 imm)) i)
+      ∙ loads imm rs1 true half
+  by_width imm rs1 (suc (suc (suc (suc (suc (suc zero)))))) _ =
+      (λ i. register s rs1 >>=? λ a. case_word_u (add_bits 64 a (sign_extend 12 64 imm)) i)
+      ∙ guarded imm rs1 _
+      ∙ ap (cond (at_mailbox s imm rs1) none) (loads imm rs1 true word)
+  by_width imm rs1 (suc (suc (suc (suc (suc (suc (suc g))))))) h = absurd omega
+
+  pub load_fields : (imm rs1 g : ℕ)
+      → imm < 4096
+      → g < 7
+      → (register s rs1 >>=? λ a. loaded g (reduce (a + sext 12 imm)))
+        ≡ carry true s (LOAD imm rs1 rd (eqb (g / 4) 1) (width_of (g % 4)))
+  unfolding add_bits
+  load_fields imm rs1 g h k =
+      (λ i. register s rs1 >>=? λ a. loaded g (reduce (a + sext_12 imm h i))) ∙ by_width imm rs1 g k
+
+-- ── Stores
+mod _ (v m : ℕ) (pos : 0 < m) where
+  parted : v ≡ v % (256 * m) + 256 * (m * (v / (256 * m)))
+  parted = omega (native.Nat.mod-add-div v (256 * m))
+
+  low_digit : v % 256 ≡ v % (256 * m) % 256
+  low_digit =
+      ap (◌% 256) parted
+      ∙ native.Nat.add-mul-mod_self_left (v % (256 * m)) 256 (m * (v / (256 * m)))
+
+  high_digits : v / 256 % m ≡ v % (256 * m) / 256
+  high_digits =
+      ap (λ x. x / 256 % m) parted
+      ∙ ap (◌% m)
+          (native.Nat.add-mul-div_left (v % (256 * m)) (m * (v / (256 * m))) {y = 256} omega)
+      ∙ native.Nat.add-mul-mod_self_left (v % (256 * m) / 256) m (v / (256 * m))
+      ∙ native.Nat.mod-eq_of_lt fits
+    where
+      fits : v % (256 * m) / 256 < m
+      fits =
+          (native.Nat.div-lt_iff_lt-mul {k = 256} omega).1
+            (omega (native.Nat.mod-lt v {m = 256 * m} omega))
+
+power_pos : (n : ℕ) → 0 < 256 ^ n
+power_pos zero = omega
+power_pos (suc n) = omega (power_pos n, native.Nat.pow-suc 256 n)
+
+truncated : (s : State) (k n v : ℕ) → put_bytes s k n v ≡ put_bytes s k n (v % 256 ^ n)
+truncated s k zero v = refl
+truncated s k (suc n) v =
+    truncated (put_byte s k v) (suc k) n (v / 256)
+    ∙ (λ i.
+        put_bytes
+          (record s {
+            stack = (put_byte s k v).stack;
+            partial = write (preserve_word s k) k (low_digit v (256 ^ n) pos i);
+          })
+          (suc k) n (high_digits v (256 ^ n) pos i))
+    ∙ ap (λ m. put_bytes s k (suc n) (v % m)) (sym (native.Nat.pow-succ' 256 n))
+  where
+    pos : 0 < 256 ^ n
+    pos = power_pos n
+
+moved : (s : State) (p k n v : ℕ)
+    → put_bytes (record s { pc = p }) k n v ≡ record (put_bytes s k n v) { pc = p }
+moved s p k zero v = refl
+moved s p k (suc n) v = moved (put_byte s k v) p (suc k) n (v / 256)
+
+ends : (v : ℕ) (k : State → Option Step) → finisher v ≡ saved (finisher v) k
+ends v k = go (eqb v 0x5555) (eqb (v % 65536) 0x3333 && ltb 0 (v / 65536) && ltb (v / 65536) 256)
+  where
+    go : (t u : Bool)
+        → (if t then some (halt 0) else only_if u (halt (v / 65536)))
+          ≡ saved (if t then some (halt 0) else only_if u (halt (v / 65536))) k
+    go true _ = refl
+    go false true = refl
+    go false false = refl
+
+mod _ (s : State) (fits : Fits s) (inside : s.pc + 4 < modulus) where
+  abbrev moves : State → Option Step
+  moves t = some (next (record t { pc = later s }))
+
+  same_pc : s.pc + 4 ≡ later s
+  unfolding add_bits
+  same_pc = sym (native.Nat.mod-eq_of_lt inside)
+
+  abbrev stored : (n address value : ℕ) → Option Step
+  stored n a v = store (record s { pc = s.pc + 4 }) a n v
+
+  scattered : (n a v : ℕ)
+      → next (put_bytes (record s { pc = s.pc + 4 }) (a - stack_low) n v)
+        ≡ next (record (put_bytes s (a - stack_low) n (v % 256 ^ n)) { pc = later s })
+  scattered n a v = ap next (
+      moved s (s.pc + 4) (a - stack_low) n v ∙ λ i. record (truncated s (a - stack_low) n v i) {
+        pc = same_pc i;
+      })
+
+  stores_at : (w : Width) (a v : ℕ)
+      → v < modulus
+      → stored (bytes w) a v ≡ saved (save s a (bytes w) (truncate (bytes w * 8) v)) moves
+  stores_at w a v h = go w (stack_access s a (bytes w) (bytes w)) refl
+    where
+      go : (w : Width) (u : Bool)
+          → stack_access s a (bytes w) (bytes w) ≡ u
+          → stored (bytes w) a v ≡ saved (save s a (bytes w) (truncate (bytes w * 8) v)) moves
+      go byte true p = rw p (ap some (scattered 1 a v))
+      go half true p = rw p (ap some (scattered 2 a v))
+      go word true p = rw p (ap some (scattered 4 a v))
+      go double true p = rw p λ i. some (next (record s {
+        pc = same_pc i;
+        stack = write s.stack ((a - stack_low) / 8) (sym (native.Nat.mod-eq_of_lt h) i);
+      }))
+      go byte false p = rw p refl
+      go half false p = rw p refl
+      go double false p = rw p refl
+      go word false p = rw p (fin (eqb a 0x100000))
+        where
+          fin : (t : Bool)
+              → (only_if t (low_word v) >>=? finisher)
+                ≡ saved (cond t (finisher (truncate 32 v)) none) moves
+          fin true = ends (low_word v) moves
+          fin false = refl
+
+  storing : (imm rs2 rs1 : ℕ) (w : Width)
+      → imm < 4096
+      → (register s rs1 >>=? λ a.
+          register s rs2 >>=? λ v. stored (bytes w) (reduce (a + sext 12 imm)) v)
+        ≡ perform true (STORE imm rs2 rs1 w) s
+  unfolding execute add_bits ◌>>=◌
+  storing imm rs2 rs1 w h =
+      under s fits rs1 _ _ (λ a _. under s fits rs2 _ _ λ v k.
+        (λ i. stored (bytes w) (reduce (a + sext_12 imm h i)) v)
+        ∙ stores_at w (reduce (a + sign_extend 12 64 imm)) v k
+        ∙ tail a v
+            (save s (reduce (a + sign_extend 12 64 imm)) (bytes w) (truncate (bytes w * 8) v)))
+      ∙ swap (register s rs1) (register s rs2)
+      ∙ (λ i. register s rs2 >>=? λ v. sym (reads s (later s) rs1 (rest v) leave) i)
+      ∙ sym (reads s (later s) rs2 (λ v. X rs1 >>= rest v) leave)
+    where
+      rest : ℕ → ℕ → Program (Unit {0})
+      rest v a = do
+        ok ← request (
+            write_memory (add_bits 64 a (sign_extend 12 64 imm)) (bytes w)
+              (truncate (bytes w * 8) v))
+        cond ok (ret tt) (stop fault)
+
+      F : ℕ → ℕ → Option Step
+      F a v = run [] (rest v a >>= leave) s (later s)
+
+      tail : (a v : ℕ) (o : Option Step)
+          → saved o moves
+            ≡ saved o λ t. run [] (cond true (ret tt) (stop fault) >>= leave) t (later s)
+      tail a v none = refl
+      tail a v (some (next t)) = refl
+      tail a v (some (halt c)) = refl
+
+      swap : (o q : Option ℕ) → (o >>=? λ a. q >>=? λ v. F a v) ≡ (q >>=? λ v. o >>=? λ a. F a v)
+      swap none none = refl
+      swap none (some v) = refl
+      swap (some a) none = refl
+      swap (some a) (some v) = refl
+
+  pub store_fields : (imm rs2 rs1 g : ℕ)
+      → imm < 4096
+      → g < 4
+      → (register s rs1 >>=? λ a. register s rs2 >>=? λ v.
+          store (record s { pc = s.pc + 4 }) (reduce (a + sext 12 imm)) (2 ^ g) v)
+        ≡ carry true s (STORE imm rs2 rs1 (width_of g))
+  store_fields imm rs2 rs1 zero h _ = storing imm rs2 rs1 byte h
+  store_fields imm rs2 rs1 (suc zero) h _ = storing imm rs2 rs1 half h
+  store_fields imm rs2 rs1 (suc (suc zero)) h _ = storing imm rs2 rs1 word h
+  store_fields imm rs2 rs1 (suc (suc (suc zero))) h _ = storing imm rs2 rs1 double h
+  store_fields imm rs2 rs1 (suc (suc (suc (suc g)))) _ k = absurd omega

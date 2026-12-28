@@ -21,7 +21,7 @@ mod _ {A : Type 0} where
   opened empty = ([], empty, empty)
   opened (branch own even odd) = (own, even, odd)
 
-  abbrev change_within : (depth : ℕ) → (List A → List A) → Trie A → ℕ → Trie A
+  abbrev pub change_within : (depth : ℕ) → (List A → List A) → Trie A → ℕ → Trie A
   change_within zero _ trie _ = trie
   change_within (suc depth) f trie key =
       let (own, even, odd) = opened trie in

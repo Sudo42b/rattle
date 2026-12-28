@@ -1,0 +1,192 @@
+-- LUI, AUIPC, FENCE, the jumps and the branches
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌
+from RattleLanguage.Options use ◌>>=◌ as ◌>>=?◌
+from RattleRV64.Machine use State, branch, dest, modulus, next, reduce, register, sext, write
+from RattleRV64.Sail.Fits use Fits
+from RattleRV64.Sail.Handler use run
+from RattleRV64.Sail.Moves use later, leave, nothing, reads, writes
+from RattleRV64.Sail.Steps use carry, kept, under
+from RattleRV64.Sail.Tables use branches
+from RattleRV64.Sail.Values use sext_12, sext_13, sext_21, sext_32
+from SailRV64.Bits use add_bits, sign_extend, slice
+from SailRV64.Decode use apply, bop_of
+from SailRV64.Execute use execute, jump_to, taken
+from SailRV64.Program use
+    Program, X, barrier, misaligned, read_pc, request, ret, set_X, stop, write_next_pc, ◌>>=◌
+from SailRV64.Syntax use AUIPC, BTYPE, Bop, FENCE, JAL, JALR, LUI, UTYPE
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use []
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+upper_fits : (n : ℕ) → n < 4294967296 → sign_extend 32 64 n < modulus
+unfolding sign_extend
+upper_fits n h = grind
+
+jumped : (s : State) (later target rd v : ℕ)
+    → run [] ((jump_to true target >>= λ _. set_X rd v) >>= leave) s later
+      ≡ some (next (record s { pc = target; regs = cond (eqb rd 0) s.regs (write s.regs rd v) }))
+unfolding jump_to ◌>>=◌
+jumped s later target rd v = go (eqb (slice target 1 1) 1)
+  where
+    go : (t : Bool)
+        → run []
+            ((cond (t && false) (stop (misaligned target)) (request (write_next_pc target)) >>= λ _.
+                set_X rd v)
+              >>= leave)
+            s later
+          ≡ some (next
+              (record s { pc = target; regs = cond (eqb rd 0) s.regs (write s.regs rd v) }))
+    go true = writes s target rd v
+    go false = writes s target rd v
+
+arrived : (s : State) (later target : ℕ)
+    → run [] (jump_to true target >>= leave) s later ≡ some (next (record s { pc = target }))
+unfolding jump_to ◌>>=◌
+arrived s later target = go (eqb (slice target 1 1) 1)
+  where
+    go : (t : Bool)
+        → run []
+            (cond (t && false) (stop (misaligned target)) (request (write_next_pc target))
+              >>= leave)
+            s later
+          ≡ some (next (record s { pc = target }))
+    go true = refl
+    go false = refl
+
+mod _ (s : State) (fits : Fits s) where
+  pub lui : (imm rd : ℕ)
+      → imm < 1048576
+      → some (dest s (s.pc + 4) rd (sext 32 (imm * 4096))) ≡ carry true s (UTYPE imm rd LUI)
+  unfolding execute
+  lui imm rd h =
+      ap (λ v. some (dest s (s.pc + 4) rd v)) (sext_32 (imm * 4096) omega)
+      ∙ kept s fits rd _ (upper_fits _ omega)
+
+  pub auipc : (imm rd : ℕ)
+      → imm < 1048576
+      → some (dest s (s.pc + 4) rd (s.pc + sext 32 (imm * 4096)))
+        ≡ carry true s (UTYPE imm rd AUIPC)
+  unfolding execute add_bits ◌>>=◌
+  auipc imm rd h =
+      ap (λ v. some (dest s (s.pc + 4) rd (s.pc + v))) (sext_32 (imm * 4096) omega)
+      ∙ ap
+          (λ v. some (next (record s {
+            pc = reduce (s.pc + 4);
+            regs = cond (eqb rd 0) s.regs (write s.regs rd v);
+          })))
+          (sym (native.Nat.mod-mod (s.pc + sign_extend 32 64 (imm * 4096)) modulus))
+      ∙ kept s fits rd (add_bits 64 s.pc (sign_extend 32 64 (imm * 4096))) omega
+
+  pub jal : (imm rd : ℕ)
+      → imm < 2097152
+      → some (dest s (s.pc + sext 21 imm) rd (s.pc + 4)) ≡ carry true s (JAL imm rd)
+  unfolding execute add_bits ◌>>=◌
+  jal imm rd h =
+      ap (λ v. some (dest s (s.pc + v) rd (s.pc + 4))) (sext_21 imm h)
+      ∙ sym (jumped s (later s) (add_bits 64 s.pc (sign_extend 21 64 imm)) rd (later s))
+
+  pub jalr : (imm rs1 rd : ℕ)
+      → imm < 4096
+      → (register s rs1 >>=? λ a. some (dest s (reduce (a + sext 12 imm) / 2 * 2) rd (s.pc + 4)))
+        ≡ carry true s (JALR imm rs1 rd)
+  unfolding execute add_bits ◌>>=◌
+  jalr imm rs1 rd h =
+      (λ i. register s rs1 >>=? λ a. some (next
+          (record s { pc = even a i; regs = cond (eqb rd 0) s.regs (write s.regs rd (later s)) })))
+      ∙ (λ i. register s rs1 >>=? λ a.
+          sym (jumped s (later s) (add_bits 64 a (sign_extend 12 64 imm) / 2 * 2) rd (later s)) i)
+      ∙ sym (
+          reads s (later s) rs1
+            (λ a. jump_to true (add_bits 64 a (sign_extend 12 64 imm) / 2 * 2) >>= λ _.
+              set_X rd (later s))
+            leave)
+    where
+      halved : (x : ℕ) → reduce x / 2 * 2 % modulus ≡ reduce x / 2 * 2
+      halved x = omega
+
+      even : (a : ℕ)
+          → reduce (reduce (a + sext 12 imm) / 2 * 2) ≡ reduce (a + sign_extend 12 64 imm) / 2 * 2
+      even a = halved (a + sext 12 imm) ∙ ap (λ v. reduce (a + v) / 2 * 2) (sext_12 imm h)
+
+  branch_runs : (imm rs2 rs1 : ℕ) (op : Bop)
+      → ((t : Bool)
+          → some (dest s (cond t (s.pc + sext 13 imm) (s.pc + 4)) 0 0)
+            ≡ run []
+                (cond t
+                    (do pc ← request read_pc; jump_to true (add_bits 64 pc (sign_extend 13 64 imm)))
+                    (ret tt)
+                  >>= leave)
+                s
+                (later s))
+      → (register s rs1 >>=? λ a. register s rs2 >>=? λ b.
+          some (dest s (cond (taken op a b) (s.pc + sext 13 imm) (s.pc + 4)) 0 0))
+        ≡ carry true s (BTYPE imm rs2 rs1 op)
+  unfolding execute
+  branch_runs imm rs2 rs1 op went =
+      (λ i. register s rs1 >>=? λ a. register s rs2 >>=? λ b. went (taken op a b) i)
+      ∙ (λ i. register s rs1 >>=? λ a. sym (reads s (later s) rs2 (rest a) leave) i)
+      ∙ sym (reads s (later s) rs1 (λ a. X rs2 >>= rest a) leave)
+    where
+      rest : ℕ → ℕ → Program (Unit {0})
+      rest a b =
+          cond (taken op a b)
+            (do pc ← request read_pc; jump_to true (add_bits 64 pc (sign_extend 13 64 imm)))
+            (ret tt)
+
+  went : (imm : ℕ)
+      → imm < 8192
+      → (t : Bool)
+      → some (dest s (cond t (s.pc + sext 13 imm) (s.pc + 4)) 0 0)
+        ≡ run []
+            (cond t
+                (do pc ← request read_pc; jump_to true (add_bits 64 pc (sign_extend 13 64 imm)))
+                (ret tt)
+              >>= leave)
+            s
+            (later s)
+  unfolding add_bits ◌>>=◌
+  went imm h true =
+      ap (λ v. some (dest s (s.pc + v) 0 0)) (sext_13 imm h)
+      ∙ sym (arrived s (later s) (add_bits 64 s.pc (sign_extend 13 64 imm)))
+  went imm h false = refl
+
+  pub branching : (imm rs2 rs1 g : ℕ)
+      → imm < 8192
+      → g < 8
+      → (register s rs1 >>=? λ a. register s rs2 >>=? λ b.
+          branch g a b >>=? λ take. some (dest s (cond take (s.pc + sext 13 imm) (s.pc + 4)) 0 0))
+        ≡ (apply (BTYPE imm rs2 rs1) (bop_of g) >>=? carry true s)
+  branching imm rs2 rs1 g h k =
+      under s fits rs1 _ _ (λ a ha. under s fits rs2 _ _ λ b hb.
+        ap (◌>>=? λ take. some (dest s (cond take (s.pc + sext 13 imm) (s.pc + 4)) 0 0))
+          (branches g a b k ha hb))
+      ∙ each (bop_of g)
+    where
+      each : (o : Option Bop)
+          → (register s rs1 >>=? λ a. register s rs2 >>=? λ b.
+              apply (λ op. taken op a b) o >>=? λ take.
+              some (dest s (cond take (s.pc + sext 13 imm) (s.pc + 4)) 0 0))
+            ≡ (apply (BTYPE imm rs2 rs1) o >>=? carry true s)
+      each none =
+          sym (nothing (register s rs1) ∙ λ i. register s rs1 >>=? λ _. nothing (register s rs2) i)
+      each (some op) = branch_runs imm rs2 rs1 op (went imm h)
+
+  pub fence : (fm pred succ rs rd : ℕ)
+      → cond (eqb rd 0 && eqb rs 0 && eqb fm 0) (some (dest s (s.pc + 4) 0 0)) none
+        ≡ carry true s (FENCE fm pred succ rs rd)
+  unfolding execute add_bits ◌>>=◌
+  fence fm pred succ rs rd =
+      go (eqb rd 0 && eqb rs 0 && eqb fm 0) (eqb (pred % 4) 0 || eqb (succ % 4) 0)
+    where
+      go : (t u : Bool)
+          → cond t (some (dest s (s.pc + 4) 0 0)) none
+            ≡ cond (not t) none (
+                run []
+                  (cond u (ret tt) (request (barrier (pred % 4) (succ % 4))) >>= leave)
+                  s
+                  (later s))
+      go true true = refl
+      go true false = refl
+      go false _ = refl

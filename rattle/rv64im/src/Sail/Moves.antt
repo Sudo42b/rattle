@@ -1,0 +1,52 @@
+-- How a run of the Sail model goes: a register is read, a value is written,
+-- and the PC moves on.
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from RattleLanguage.Options use ◌>>=◌ as ◌>>=?◌
+from RattleRV64.Machine use State, dest, modulus, next, reduce, register, write
+from RattleRV64.Sail.Handler use run
+from SailRV64.Bits use add_bits
+from SailRV64.Program use Program, X, read_next_pc, request, set_X, write_pc, ◌>>=◌
+from native.Bool use eqb
+from std.Bool use cond, false
+from std.List use []
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The end of `step`: the PC takes what the instruction left
+abbrev pub leave : Unit {0} → Program (Unit {0})
+leave _ = do later ← request read_next_pc; request (write_pc later)
+
+pub nothing : {A B : Type 0} (x : Option A) → ◌≡◌ {A = Option B} none (x >>=? λ _. none)
+nothing none = refl
+nothing (some _) = refl
+
+mod _ {A : Type 0} (s : State) (later : ℕ) where
+  unfolding ◌>>=◌
+
+  pub reads : (r : ℕ) (f : ℕ → Program A) (k : A → Program Unit)
+      → run [] (X r >>= f >>= k) s later ≡ (register s r >>=? λ v. run [] (f v >>= k) s later)
+  reads zero f k = refl
+  reads (suc r) f k = refl
+
+pub writes : (s : State) (later rd v : ℕ)
+    → run [] (set_X rd v >>= leave) s later
+      ≡ some (next (record s { pc = later; regs = cond (eqb rd 0) s.regs (write s.regs rd v) }))
+unfolding ◌>>=◌
+writes s later zero v = refl
+writes s later (suc r) v =
+    ap (λ t. some (next (record s { pc = later; regs = cond t s.regs (write s.regs (suc r) v) })))
+      {x = false} {y = eqb (suc r) 0} grind
+
+pub puts : (s : State) (later pc rd v : ℕ)
+    → reduce pc ≡ later
+    → v < modulus
+    → some (dest s pc rd v) ≡ run [] (set_X rd v >>= leave) s later
+puts s later pc rd v h small =
+    (λ i. some (next (record s {
+      pc = h i;
+      regs = cond (eqb rd 0) s.regs (write s.regs rd (native.Nat.mod-eq_of_lt small i));
+    })))
+    ∙ sym (writes s later rd v)
+
+abbrev pub later : State → ℕ
+later s = add_bits 64 s.pc 4

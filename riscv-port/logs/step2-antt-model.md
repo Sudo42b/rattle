@@ -72,7 +72,7 @@
 - 모델과 Sail의 일치는 시험한 입력에서만 확인했다. 증명이 아니다.
 - `zca = false`일 때의 점프 트랩은 비교하지 않았다. 생성한 모델은 Zca가 켜져 있다.
 - landing pad가 켜진 상태, Machine 모드가 아닌 상태, 인터럽트가 걸린 상태는 비교하지 않았다. 모델 범위 밖이다.
-- `rattle/rv64im/src/Machine.antt`가 이 모델과 일치하는지는 증명하지 않았다 (3a.6).
+- `rattle/rv64im/src/Machine.antt`가 이 모델과 일치하는지는 이 단계에서 증명하지 않았다. 3a.6에서 증명했다 (`step3a6-agreement.md`).
 
 ## 회귀
 

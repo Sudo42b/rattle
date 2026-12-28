@@ -1,0 +1,369 @@
+-- A whole step, from the fetch on
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌
+from RattleLanguage.Options use only_if, ◌>>=◌ as ◌>>=?◌
+from RattleRV64.Assembler use base, stack_low
+use RattleRV64.Machine as Machine
+from RattleRV64.Machine use State, Step, advance, halt, modulus, next, register, step
+from RattleRV64.Sail.Agreement use agrees
+from RattleRV64.Sail.Fits use Fits
+from RattleRV64.Sail.Handler use perform, run, save, saved
+from RattleRV64.Sail.Moves use later, leave, reads, writes
+from RattleRV64.Sail.Steps use carry, narrower
+from SailRV64.Bits use add_bits, sign_extend, slice
+from SailRV64.Decode use decode, decode_fields, elsewhere, keep
+from SailRV64.Encode use split
+use SailRV64.Execute as Execute
+from SailRV64.Execute use execute, jump_to, or_stop, taken
+from SailRV64.Program use
+    Answer, Program, X, ask, barrier, fault, fetch, misaligned, read_memory, read_next_pc, read_pc,
+    read_reg, request, ret, set_X, stop, undecoded, write_memory, write_next_pc, write_pc,
+    write_reg, ◌>>=◌, ◌>>◌
+from SailRV64.Syntax use
+    ADDIW, AUIPC, BTYPE, DIV, DIVW, FENCE, ITYPE, Instruction, JAL, JALR, LOAD, LUI, MUL, MULW, REM,
+    REMW, RTYPE, RTYPEW, SHIFTIOP, SHIFTIWOP, STORE, UTYPE
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, []
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- An instruction fetches nothing, so the image does not matter to it.
+data Never : Type 0 where
+
+abbrev Quiet : {A : Type 0} → Program A → Type 0
+Quiet (ret _) = Unit {0}
+Quiet (stop _) = Unit {0}
+Quiet (ask (fetch _) _) = Never
+Quiet (ask q k) = (a : Answer q) → Quiet (k a)
+
+quiet_then : {A B : Type 0} (p : Program A) (f : A → Program B)
+    → Quiet p
+    → ((a : A) → Quiet (f a))
+    → Quiet (p >>= f)
+unfolding ◌>>=◌
+quiet_then (ret a) f _ h = h a
+quiet_then (stop _) f _ h = tt
+quiet_then (ask (fetch _) k) f p h = elim p [ ]
+quiet_then (ask (read_reg _) k) f p h = λ a. quiet_then (k a) f (p a) h
+quiet_then (ask (write_reg _ _) k) f p h = λ a. quiet_then (k a) f (p a) h
+quiet_then (ask read_pc k) f p h = λ a. quiet_then (k a) f (p a) h
+quiet_then (ask read_next_pc k) f p h = λ a. quiet_then (k a) f (p a) h
+quiet_then (ask (write_pc _) k) f p h = λ a. quiet_then (k a) f (p a) h
+quiet_then (ask (write_next_pc _) k) f p h = λ a. quiet_then (k a) f (p a) h
+quiet_then (ask (read_memory _ _) k) f p h = λ a. quiet_then (k a) f (p a) h
+quiet_then (ask (write_memory _ _ _) k) f p h = λ a. quiet_then (k a) f (p a) h
+quiet_then (ask (barrier _ _) k) f p h = λ a. quiet_then (k a) f (p a) h
+
+any_image : {A : Type 0} (image : List ℕ) (p : Program A)
+    → Quiet p
+    → (s : State) (l : ℕ) → run image p s l ≡ run [] p s l
+any_image image (ret a) _ s l = refl
+any_image image (stop _) _ s l = refl
+any_image image (ask (fetch _) k) h s l = elim h [ ]
+any_image image (ask (read_reg r) k) h s l =
+    λ i. register s r >>=? λ v. any_image image (k v) (h v) s l i
+any_image image (ask (write_reg r v) k) h s l = any_image image (k tt) (h tt) _ l
+any_image image (ask read_pc k) h s l = any_image image (k s.pc) (h _) s l
+any_image image (ask read_next_pc k) h s l = any_image image (k l) (h _) s l
+any_image image (ask (write_pc v) k) h s l = any_image image (k tt) (h _) _ l
+any_image image (ask (write_next_pc v) k) h s l = any_image image (k tt) (h _) s v
+any_image image (ask (read_memory a n) k) h s l = any_image image (k _) (h _) s l
+any_image image (ask (write_memory a n v) k) h s l =
+    λ i. saved (save s a n v) λ t. any_image image (k true) (h true) t l i
+any_image image (ask (barrier _ _) k) h s l = any_image image (k tt) (h _) s l
+
+quiet_X : (r : ℕ) → Quiet (X r)
+quiet_X zero = tt
+quiet_X (suc r) = λ _. tt
+
+quiet_set : (r v : ℕ) → Quiet (set_X r v)
+quiet_set zero v = tt
+quiet_set (suc r) v = λ _. tt
+
+quiet_jump : (zca : Bool) (t : ℕ) → Quiet (jump_to zca t)
+unfolding jump_to
+quiet_jump zca t = go (eqb (slice t 1 1) 1 && not zca)
+  where
+    go : (b : Bool) → Quiet (cond b (stop (misaligned t)) (request (write_next_pc t)))
+    go true = tt
+    go false = λ _. tt
+
+quiet_one : (rs1 : ℕ) (f : ℕ → Program (Unit {0})) → ((a : ℕ) → Quiet (f a)) → Quiet (X rs1 >>= f)
+quiet_one rs1 f h = quiet_then (X rs1) f (quiet_X rs1) h
+
+quiet : (zca : Bool) (i : Instruction) → Quiet (execute zca i)
+unfolding execute ◌>>=◌
+quiet zca (UTYPE imm rd LUI) = quiet_set rd _
+quiet zca (UTYPE imm rd AUIPC) = λ _. quiet_set rd _
+quiet zca (JAL imm rd) = λ _ _. quiet_then (jump_to zca _) _ (quiet_jump zca _) λ _. quiet_set rd _
+quiet zca (JALR imm rs1 rd) =
+    λ _. quiet_one rs1 _ λ a. quiet_then (jump_to zca _) _ (quiet_jump zca _) λ _. quiet_set rd _
+quiet zca (BTYPE imm rs2 rs1 op) = quiet_one rs1 _ λ a. quiet_one rs2 _ λ b. go (taken op a b)
+  where
+    go : (t : Bool)
+        → Quiet (
+            cond t
+              (do pc ← request read_pc; jump_to zca (add_bits 64 pc (sign_extend 13 64 imm)))
+              (ret tt))
+    go true = λ _. quiet_jump zca _
+    go false = tt
+quiet zca (ITYPE imm rs1 rd op) = quiet_one rs1 _ λ _. quiet_set rd _
+quiet zca (SHIFTIOP shamt rs1 rd op) = quiet_one rs1 _ λ _. quiet_set rd _
+quiet zca (RTYPE rs2 rs1 rd op) = quiet_one rs1 _ λ _. quiet_one rs2 _ λ _. quiet_set rd _
+quiet zca (LOAD imm rs1 rd u width) = quiet_one rs1 _ λ a v. go v
+  where
+    go : (o : Option ℕ) → Quiet (or_stop fault o λ v. set_X rd (Execute.extend_value u width v))
+    go none = tt
+    go (some v) = quiet_set rd _
+quiet zca (STORE imm rs2 rs1 width) = quiet_one rs2 _ λ v. quiet_one rs1 _ λ a ok. go ok
+  where
+    go : (t : Bool) → Quiet {A = Unit {0}} (cond t (ret tt) (stop fault))
+    go true = tt
+    go false = tt
+quiet zca (ADDIW imm rs1 rd) = quiet_one rs1 _ λ _. quiet_set rd _
+quiet zca (RTYPEW rs2 rs1 rd op) = quiet_one rs1 _ λ _. quiet_one rs2 _ λ _. quiet_set rd _
+quiet zca (SHIFTIWOP shamt rs1 rd op) = quiet_one rs1 _ λ _. quiet_set rd _
+quiet zca (FENCE fm p q rs rd) = go (eqb (p % 4) 0 || eqb (q % 4) 0)
+  where
+    go : (t : Bool) → Quiet (cond t (ret tt) (request (barrier (p % 4) (q % 4))))
+    go true = tt
+    go false = λ _. tt
+quiet zca (MUL rs2 rs1 rd op) = quiet_one rs1 _ λ _. quiet_one rs2 _ λ _. quiet_set rd _
+quiet zca (DIV rs2 rs1 rd u) = quiet_one rs1 _ λ _. quiet_one rs2 _ λ _. quiet_set rd _
+quiet zca (REM rs2 rs1 rd u) = quiet_one rs1 _ λ _. quiet_one rs2 _ λ _. quiet_set rd _
+quiet zca (MULW rs2 rs1 rd) = quiet_one rs1 _ λ _. quiet_one rs2 _ λ _. quiet_set rd _
+quiet zca (DIVW rs2 rs1 rd u) = quiet_one rs1 _ λ _. quiet_one rs2 _ λ _. quiet_set rd _
+quiet zca (REMW rs2 rs1 rd u) = quiet_one rs1 _ λ _. quiet_one rs2 _ λ _. quiet_set rd _
+
+-- ── What a fetch says of the PC and of the word
+fetched :
+    (o : Option ℕ) (b : ℕ → Bool) (w : ℕ) → (o >>=? λ v. only_if (b v) v) ≡ some w → b w ≡ true
+fetched none b w h = absurd cc
+fetched (some v) b w h = go (b v) refl h
+  where
+    go : (t : Bool) → b v ≡ t → only_if t v ≡ some w → b w ≡ true
+    go true e k = let q : v ≡ w = cc in rw q at e
+    go false e k = absurd cc
+
+within : (pc w : ℕ)
+    → (leb base pc && ltb pc stack_low && eqb (pc % 4) 0 && ltb w 4294967296) ≡ true
+    → pc + 4 < modulus × w < 4294967296
+within pc w h = grind
+
+-- What `Machine` does not take from the model at the word it fetches: a word
+-- that Sail reads as a hint, and what `narrower` lists.
+abbrev pub Shared : List ℕ → State → Type 0
+Shared image s =
+    (w : ℕ) (i : Instruction)
+    → Machine.fetch image s.pc ≡ some w
+    → decode_fields (split w) ≡ some i
+    → elsewhere i ≡ false × narrower s i ≡ false
+
+-- ── Without the C extension a jump has to go to a word.
+abbrev pub Aligned : Step → Type 0
+Aligned (halt _) = Unit {0}
+Aligned (next t) = t.pc % 4 ≡ 0
+
+-- What the first does and is aligned, the second does.
+abbrev Meets : Option Step → Option Step → Type 0
+Meets o p = (r : Step) → o ≡ some r → Aligned r → p ≡ some r
+
+same : (o : Option Step) → Meets o o
+same o r h _ = h
+
+each : (o : Option ℕ) (f g : ℕ → Option Step)
+    → ((v : ℕ) → Meets (f v) (g v))
+    → Meets (o >>=? f) (o >>=? g)
+each none f g h = same none
+each (some v) f g h = h v
+
+through : {o p x y : Option Step} → o ≡ x → p ≡ y → Meets x y → Meets o p
+through h k m r e a = k ∙ m r (sym h ∙ e) a
+
+mod _ (s : State) where
+  jumps : (l t : ℕ) (around : Program (Unit {0}) → Program (Unit {0})) (u : State)
+      → run [] (around (request (write_next_pc t))) s l ≡ some (next u)
+      → u.pc ≡ t
+      → Meets (run [] (around (jump_to true t)) s l) (run [] (around (jump_to false t)) s l)
+  unfolding jump_to
+  jumps l t around u h at_t = go (eqb (slice t 1 1) 1) refl
+    where
+      go : (b : Bool)
+          → eqb (slice t 1 1) 1 ≡ b
+          → Meets
+              (run []
+                (around (cond (b && false) (stop (misaligned t)) (request (write_next_pc t))))
+                s l)
+              (run []
+                (around (cond (b && true) (stop (misaligned t)) (request (write_next_pc t))))
+                s l)
+      go false _ = same _
+      go true e = λ r k a. elim (never grind r k a) [ ]
+        where
+          never :
+              t / 2 % 2 ≡ 1
+              → (r : Step) → run [] (around (request (write_next_pc t))) s l ≡ some r
+              → Aligned r
+              → Never
+          never odd (halt c) k _ = absurd cc
+          never odd (next v) k a =
+              let q : u ≡ v = cc in let p : v.pc ≡ t = sym (ap (λ x. x.pc) q) ∙ at_t in absurd omega
+
+  performs : (i : Instruction) → Meets (perform true i s) (perform false i s)
+  unfolding execute ◌>>=◌
+  performs (JAL imm rd) =
+      let l = add_bits 64 s.pc 4 in
+      jumps l (add_bits 64 s.pc (sign_extend 21 64 imm)) (λ m. (m >>= λ _. set_X rd l) >>= leave) _
+        (writes s _ rd l) refl
+  performs (JALR imm rs1 rd) =
+      let l = add_bits 64 s.pc 4 in
+      let to = λ (a : ℕ). add_bits 64 a (sign_extend 12 64 imm) / 2 * 2 in
+      through (reads s l rs1 (λ a. jump_to true (to a) >>= λ _. set_X rd l) leave)
+        (reads s l rs1 (λ a. jump_to false (to a) >>= λ _. set_X rd l) leave)
+        (each (register s rs1) _ _
+          λ a. jumps l (to a) (λ m. (m >>= λ _. set_X rd l) >>= leave) _ (writes s _ rd l) refl)
+  performs (BTYPE imm rs2 rs1 op) =
+      through (reads s l rs1 (λ a. X rs2 >>= arm true a) leave)
+        (reads s l rs1 (λ a. X rs2 >>= arm false a) leave)
+        (each (register s rs1) _ _ λ a.
+          through (reads s l rs2 (arm true a) leave) (reads s l rs2 (arm false a) leave)
+            (each (register s rs2) _ _ λ b. choose (taken op a b)))
+    where
+      l : ℕ
+      l = add_bits 64 s.pc 4
+
+      arm : Bool → ℕ → ℕ → Program (Unit {0})
+      arm zca a b =
+          cond (taken op a b)
+            (do pc ← request read_pc; jump_to zca (add_bits 64 pc (sign_extend 13 64 imm))) (ret tt)
+
+      choose : (t : Bool)
+          → Meets
+              (run []
+                (cond t
+                    (do pc ← request read_pc; jump_to true (add_bits 64 pc (sign_extend 13 64 imm)))
+                    (ret tt)
+                  >>= leave)
+                s l)
+              (run []
+                (cond t
+                    (do
+                      pc ← request read_pc
+                      jump_to false (add_bits 64 pc (sign_extend 13 64 imm)))
+                    (ret tt)
+                  >>= leave)
+                s l)
+      choose true =
+          jumps l (add_bits 64 s.pc (sign_extend 13 64 imm)) (λ m. m >>= leave) _ refl refl
+      choose false = same _
+  performs (UTYPE imm rd LUI) = same _
+  performs (UTYPE imm rd AUIPC) = same _
+  performs (ITYPE imm rs1 rd op) = same _
+  performs (SHIFTIOP shamt rs1 rd op) = same _
+  performs (RTYPE rs2 rs1 rd op) = same _
+  performs (LOAD imm rs1 rd u width) = same _
+  performs (STORE imm rs2 rs1 width) = same _
+  performs (ADDIW imm rs1 rd) = same _
+  performs (RTYPEW rs2 rs1 rd op) = same _
+  performs (SHIFTIWOP shamt rs1 rd op) = same _
+  performs (FENCE fm p q rs rd) = same _
+  performs (MUL rs2 rs1 rd op) = same _
+  performs (DIV rs2 rs1 rd u) = same _
+  performs (REM rs2 rs1 rd u) = same _
+  performs (MULW rs2 rs1 rd) = same _
+  performs (DIVW rs2 rs1 rd u) = same _
+  performs (REMW rs2 rs1 rd u) = same _
+
+mod _ (image : List ℕ) (s : State) (l : ℕ) where
+  abbrev rest : Bool → Instruction → Program (Unit {0})
+  rest zca i = execute zca i >>= leave
+
+  imaged : (zca : Bool) (i : Instruction) → perform zca i s ≡ run image (rest zca i) s (later s)
+  unfolding ◌>>=◌
+  imaged zca i = sym (
+      any_image image (rest zca i) (quiet_then (execute zca i) leave (quiet zca i) λ _ _ _. tt) s
+        (later s))
+
+  -- One step of `Machine`, fetch included, is one step of the Sail model.
+  pub advance_agrees : Fits s → Shared image s → advance image s ≡ run image (Execute.step true) s l
+  unfolding Execute.step decode ◌>>=◌
+  advance_agrees fits shared = go (Machine.fetch image s.pc) refl
+    where
+      go : (o : Option ℕ)
+          → Machine.fetch image s.pc ≡ o
+          → (o >>=? step s)
+            ≡ run image
+                (or_stop fault o λ w. or_stop (undecoded w) (keep (decode_fields (split w))) λ i. do
+                  request (write_next_pc (add_bits 64 s.pc 4))
+                  execute true i
+                  after ← request read_next_pc
+                  request (write_pc after))
+                s l
+      go none _ = refl
+      go (some w) e = agrees s fits inside.0 w inside.1 ∙ next_word (decode_fields (split w)) refl
+        where
+          inside : s.pc + 4 < modulus × w < 4294967296
+          inside = within s.pc w (
+              fetched _
+                (λ v. leb base s.pc && ltb s.pc stack_low && eqb (s.pc % 4) 0 && ltb v 4294967296) w
+                e)
+
+          next_word : (o : Option Instruction)
+              → decode_fields (split w) ≡ o
+              → (o >>=? carry true s)
+                ≡ run image
+                    (or_stop (undecoded w) (keep o) λ i. do
+                      request (write_next_pc (add_bits 64 s.pc 4))
+                      execute true i
+                      after ← request read_next_pc
+                      request (write_pc after))
+                    s l
+          next_word none _ = refl
+          next_word (some i) q = let h = shared w i e q in rw (h.0, h.1) (imaged true i)
+
+  -- The same step without the C extension, as long as it leads to a word.
+  -- `Machine` fetches from no other address.
+  pub word_aligned : (r : Step)
+      → run image (Execute.step true) s l ≡ some r
+      → Aligned r
+      → run image (Execute.step false) s l ≡ some r
+  unfolding Execute.step decode ◌>>=◌
+  word_aligned = go (Machine.fetch image s.pc)
+    where
+      go : (o : Option ℕ)
+          → Meets
+              (run image
+                (or_stop fault o λ w. or_stop (undecoded w) (keep (decode_fields (split w))) λ i. do
+                  request (write_next_pc (add_bits 64 s.pc 4))
+                  execute true i
+                  after ← request read_next_pc
+                  request (write_pc after))
+                s l)
+              (run image
+                (or_stop fault o λ w. or_stop (undecoded w) (keep (decode_fields (split w))) λ i. do
+                  request (write_next_pc (add_bits 64 s.pc 4))
+                  execute false i
+                  after ← request read_next_pc
+                  request (write_pc after))
+                s l)
+      go none = same _
+      go (some w) = word (keep (decode_fields (split w)))
+        where
+          word : (o : Option Instruction)
+              → Meets
+                  (run image
+                    (or_stop (undecoded w) o λ i. do
+                      request (write_next_pc (add_bits 64 s.pc 4))
+                      execute true i
+                      after ← request read_next_pc
+                      request (write_pc after))
+                    s l)
+                  (run image
+                    (or_stop (undecoded w) o λ i. do
+                      request (write_next_pc (add_bits 64 s.pc 4))
+                      execute false i
+                      after ← request read_next_pc
+                      request (write_pc after))
+                    s l)
+          word none = same _
+          word (some i) = through (sym (imaged true i)) (sym (imaged false i)) (performs s i)

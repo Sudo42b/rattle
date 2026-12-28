@@ -1,0 +1,163 @@
+-- The registers of a state have 64 bits, and so do the doublewords of its
+-- stack; its single bytes have 8.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from RattleLanguage.Options use ◌>>=◌ as ◌>>=?◌
+from RattleRV64.Machine use
+    Initial, State, any_partial, byte_at, digit, load_word, modulus, read_bytes, reduce, register,
+    start, write
+from RattleReference.Tries use Trie, at, branch, change_within, empty
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, map, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev pub Head : (ℕ → Type 0) → List ℕ → Type 0
+Head P [] = Unit {0}
+Head P (x ∷ _) = P x
+
+abbrev pub Each : (ℕ → Type 0) → Trie ℕ → Type 0
+Each P empty = Unit {0}
+Each P (branch own even odd) = Head P own × Each P even × Each P odd
+
+pub at_each : (P : ℕ → Type 0) (t : Trie ℕ) → Each P t → (k : ℕ) → Head P (at t k)
+at_each P empty h k = tt
+at_each P (branch own even odd) h zero = h.0
+at_each P (branch own even odd) h (suc k) =
+    go (k % 2) (at_each P even h.1 (k / 2)) (at_each P odd h.2 (k / 2))
+  where
+    go : (bit : ℕ)
+        → Head P (at even (k / 2))
+        → Head P (at odd (k / 2))
+        → Head P (elim bit [ zero ↦ at even (k / 2) | suc _ ↦ at odd (k / 2) ])
+    go zero e _ = e
+    go (suc _) _ o = o
+
+abbrev changed : (depth : ℕ) → (List ℕ → List ℕ) → (own : List ℕ) (even odd : Trie ℕ) → ℕ → Trie ℕ
+changed depth f own even odd key = elim key [
+  | zero ↦ branch (f own) even odd
+  | suc rest ↦ elim (rest % 2) [
+    | zero ↦ branch own (change_within depth f even (rest / 2)) odd
+    | suc _ ↦ branch own even (change_within depth f odd (rest / 2))
+  ]
+]
+
+pub change_each : (P : ℕ → Type 0) (f : List ℕ → List ℕ)
+    → ((l : List ℕ) → Head P l → Head P (f l))
+    → (depth : ℕ) (t : Trie ℕ) → Each P t
+    → (k : ℕ) → Each P (change_within depth f t k)
+change_each P f g zero t h k = h
+change_each P f g (suc depth) empty h k =
+    parts k (change_each P f g depth empty tt) (change_each P f g depth empty tt)
+  where
+    parts : (k : ℕ)
+        → ((j : ℕ) → Each P (change_within depth f empty j))
+        → ((j : ℕ) → Each P (change_within depth f empty j))
+        → Each P (changed depth f [] empty empty k)
+    parts zero _ _ = (g [] tt, tt, tt)
+    parts (suc k) e o = go (k % 2)
+      where
+        go : (bit : ℕ)
+            → Each P (elim bit [
+              | zero ↦ branch [] (change_within depth f empty (k / 2)) empty
+              | suc _ ↦ branch [] empty (change_within depth f empty (k / 2))
+            ])
+        go zero = (tt, e (k / 2), tt)
+        go (suc _) = (tt, tt, o (k / 2))
+change_each P f g (suc depth) (branch own even odd) h k =
+    parts k (change_each P f g depth even h.1) (change_each P f g depth odd h.2)
+  where
+    parts : (k : ℕ)
+        → ((j : ℕ) → Each P (change_within depth f even j))
+        → ((j : ℕ) → Each P (change_within depth f odd j))
+        → Each P (changed depth f own even odd k)
+    parts zero _ _ = (g own h.0, h.1, h.2)
+    parts (suc k) e o = go (k % 2)
+      where
+        go : (bit : ℕ)
+            → Each P (elim bit [
+              | zero ↦ branch own (change_within depth f even (k / 2)) odd
+              | suc _ ↦ branch own even (change_within depth f odd (k / 2))
+            ])
+        go zero = (h.0, e (k / 2), h.2)
+        go (suc _) = (h.0, h.1, o (k / 2))
+
+pub record Fits (s : State) : Type 0 where
+  pub regs : Each (◌< modulus) s.regs
+  pub words : Each (◌< modulus) s.stack
+  pub bytes : Each (◌< 256) s.partial
+
+pub start_fits : (initial : Initial) → Fits (start initial)
+start_fits initial = record { regs = tt; words = tt; bytes = tt }
+
+pub write_each : (P : ℕ → Type 0) (t : Trie ℕ) → Each P t → (k v : ℕ) → P v → Each P (write t k v)
+write_each P t h k v small = change_each P (λ _. [ v ]) (λ _ _. small) 64 t h k
+
+mod _ (s : State) (fits : Fits s) where
+  reduced : (o : Option ℕ) (v : ℕ) → map reduce o ≡ some v → v < modulus
+  reduced none v h = absurd cc
+  reduced (some n) v h = let e : n % modulus ≡ v = cc in omega
+
+  pub register_fits : (r v : ℕ) → register s r ≡ some v → v < modulus
+  register_fits zero v h = let e : 0 ≡ v = cc in omega
+  register_fits (suc r) v h = go (at s.regs (suc r)) (at_each _ s.regs fits.regs (suc r)) h
+    where
+      go : (l : List ℕ)
+          → Head (◌< modulus) l
+          → elim l [ [] ↦ map reduce (s.initial.registers (suc r)) | n ∷ _ ↦ some n ] ≡ some v
+          → v < modulus
+      go [] _ e = reduced _ v e
+      go (n ∷ _) k e = let q : n ≡ v = cc in rw q at k
+
+  pub byte_fits : (k v : ℕ) → byte_at s k ≡ some v → v < 256
+  byte_fits k v h =
+      go (at s.stack (k / 8)) (at s.partial k) (s.initial.memory (k / 8))
+        (at_each _ s.partial fits.bytes k) h
+    where
+      go : (l m : List ℕ) (o : Option ℕ)
+          → Head (◌< 256) m
+          → elim l [
+            | n ∷ _ ↦ some (digit n (k % 8))
+            | [] ↦ elim m [ n ∷ _ ↦ some n | [] ↦ map (λ n. digit (reduce n) (k % 8)) o ]
+          ]
+            ≡ some v
+          → v < 256
+      go (n ∷ _) m o _ e =
+          let q : digit n (k % 8) ≡ v = cc in let l : digit n (k % 8) < 256 = omega in rw q at l
+      go [] (n ∷ _) o small e = let q : n ≡ v = cc in rw q at small
+      go [] [] none _ e = absurd cc
+      go [] [] (some n) _ e =
+          let q : digit (reduce n) (k % 8) ≡ v = cc in
+          let l : digit (reduce n) (k % 8) < 256 = omega in rw q at l
+
+  pub bytes_fit : (n k v : ℕ) → read_bytes s k n ≡ some v → v < 256 ^ n
+  bytes_fit zero k v h = let e : 0 ≡ v = cc in omega
+  bytes_fit (suc n) k v h =
+      go (byte_at s k) (read_bytes s (suc k) n) refl refl h (bytes_fit n (suc k))
+    where
+      go : (low high : Option ℕ)
+          → byte_at s k ≡ low
+          → read_bytes s (suc k) n ≡ high
+          → (low >>=? λ l. high >>=? λ h. some (l + 256 * h)) ≡ some v
+          → ((u : ℕ) → read_bytes s (suc k) n ≡ some u → u < 256 ^ n)
+          → v < 256 ^ suc n
+      go none high _ _ e _ = absurd cc
+      go (some l) none _ _ e _ = absurd cc
+      go (some l) (some u) p q e rest =
+          let r : l + 256 * u ≡ v = cc in
+          omega (byte_fits k l p, rest u q, native.Nat.pow-suc 256 n)
+
+  pub word_fits : (k v : ℕ) → load_word s k ≡ some v → v < modulus
+  word_fits k v h =
+      go (at s.stack (k / 8)) (any_partial s k 8) (at_each _ s.stack fits.words (k / 8)) h
+    where
+      go : (l : List ℕ) (b : Bool)
+          → Head (◌< modulus) l
+          → elim l [
+            | n ∷ _ ↦ some n
+            | [] ↦ cond b (read_bytes s k 8) (map reduce (s.initial.memory (k / 8)))
+          ]
+            ≡ some v
+          → v < modulus
+      go (n ∷ _) _ small e = let q : n ≡ v = cc in rw q at small
+      go [] true _ e = bytes_fit 8 k v e
+      go [] false _ e = reduced (s.initial.memory (k / 8)) v e

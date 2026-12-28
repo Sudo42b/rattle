@@ -19,10 +19,10 @@ from std.Option use Option, get_or, map, none, some
 
 pub from RattleEmbedded.Word bits64 use modulus
 
-abbrev reduce : ℕ → ℕ
+abbrev pub reduce : ℕ → ℕ
 reduce n = n % modulus
 
-abbrev signed_lt : ℕ → ℕ → Bool
+abbrev pub signed_lt : ℕ → ℕ → Bool
 signed_lt a b = ltb (bit_xor a 9223372036854775808) (bit_xor b 9223372036854775808)
 
 -- Sign-extend the low `width` bits to a whole register. The bias moves the
@@ -49,21 +49,21 @@ mod _ (size : ℕ) where
   abbrev magnitude : ℕ → ℕ
   magnitude n = cond (negative n) (negate n) n
 
-  abbrev signed_div : ℕ → ℕ → ℕ
+  abbrev pub signed_div : ℕ → ℕ → ℕ
   signed_div a b =
       let q = magnitude a / magnitude b in
       cond (eqb b 0) (2 ^ size - 1) (cond (beq (negative a) (negative b)) q (negate q))
 
-  abbrev signed_rem : ℕ → ℕ → ℕ
+  abbrev pub signed_rem : ℕ → ℕ → ℕ
   signed_rem a b =
       let r = magnitude a % magnitude b in cond (eqb b 0) a (cond (negative a) (negate r) r)
 
-abbrev arshift : ℕ → ℕ → ℕ
+abbrev pub arshift : ℕ → ℕ → ℕ
 arshift a k = sext (64 - k) (a / 2 ^ k)
 
 -- OP and OP-IMM reuse the same base ALU. Only the register form has
 -- SUB and the M extension. Reserved shift encodings have no successor.
-abbrev operation : (f g a b : ℕ) → Option ℕ
+abbrev pub operation : (f g a b : ℕ) → Option ℕ
 operation f g a b =
     let k = b % 64 in
     if eqb f 0
@@ -94,7 +94,7 @@ operation f g a b =
 
 -- OP-32 on the low words of its operands, before the result is extended.
 -- It has fewer operations: no MULH, comparison or bitwise form.
-abbrev word_operation : (f g a b : ℕ) → Option ℕ
+abbrev pub word_operation : (f g a b : ℕ) → Option ℕ
 word_operation f g a b =
     let k = b % 32 in
     if eqb f 0
@@ -114,11 +114,11 @@ word_operation f g a b =
     else if eqb g 7 then some (cond (eqb b 0) a (a % b))
     else none
 
-abbrev operation32 : (f g a b : ℕ) → Option ℕ
+abbrev pub operation32 : (f g a b : ℕ) → Option ℕ
 operation32 f g a b = map sext_word (word_operation f g (low_word a) (low_word b))
 
 -- The upper six bits of a shift immediate select it; the lower six count.
-abbrev immediate : (g a n : ℕ) → Option ℕ
+abbrev pub immediate : (g a n : ℕ) → Option ℕ
 immediate g a n =
     let s = n / 64 in
     if eqb g 1 then only_if (eqb s 0) (reduce (a * 2 ^ (n % 64)))
@@ -128,14 +128,14 @@ immediate g a n =
       else none
     else operation 0 g a (sext 12 n)
 
-abbrev immediate32 : (f g a n : ℕ) → Option ℕ
+abbrev pub immediate32 : (f g a n : ℕ) → Option ℕ
 immediate32 f g a n =
     if eqb g 0 then some (sext_word (a + sext 12 n))
     else if eqb g 1 then only_if (eqb f 0) (sext_word (low_word a * 2 ^ (n % 32)))
     else if eqb g 5 && (eqb f 0 || eqb f 32) then operation32 f 5 a (n % 32)
     else none
 
-abbrev branch : (g a b : ℕ) → Option Bool
+abbrev pub branch : (g a b : ℕ) → Option Bool
 branch g a b =
     if eqb g 0 then some (eqb a b)
     else if eqb g 1 then some (not (eqb a b))
@@ -172,13 +172,13 @@ register s (suc i) = read s.initial.registers s.regs (suc i)
 abbrev pub write : Trie ℕ → ℕ → ℕ → Trie ℕ
 write slots address value = change (λ _. [ value ]) slots address
 
-abbrev stack_access : State → (address size align : ℕ) → Bool
+abbrev pub stack_access : State → (address size align : ℕ) → Bool
 stack_access s a size align = elim (register s 2) [
   | some sp ↦ leb stack_low sp && leb sp a && leb (a + size) stack_top && eqb (a % align) 0
   | none ↦ std.Bool.false
 ]
 
-abbrev digit : (word offset : ℕ) → ℕ
+abbrev pub digit : (word offset : ℕ) → ℕ
 digit n k = n / 256 ^ k % 256
 
 -- Observations for function-level certificates, relative to stack_low.
@@ -191,14 +191,14 @@ byte_at s offset = elim (at s.stack (offset / 8)) [
   ]
 ]
 
-abbrev read_bytes : State → (offset size : ℕ) → Option ℕ
+abbrev pub read_bytes : State → (offset size : ℕ) → Option ℕ
 read_bytes _ _ zero = some 0
 read_bytes s offset (suc size) = do
   low ← byte_at s offset
   high ← read_bytes s (suc offset) size
   some (low + 256 * high)
 
-abbrev any_partial : State → (offset size : ℕ) → Bool
+abbrev pub any_partial : State → (offset size : ℕ) → Bool
 any_partial _ _ zero = std.Bool.false
 any_partial s offset (suc size) =
     not (eqb (native.List.length (at s.partial offset)) 0) || any_partial s (suc offset) size
@@ -210,35 +210,35 @@ load_word s offset = elim (at s.stack (offset / 8)) [
       (map reduce (s.initial.memory (offset / 8)))
 ]
 
-abbrev write_bytes : Trie ℕ → (offset size value : ℕ) → Trie ℕ
+abbrev pub write_bytes : Trie ℕ → (offset size value : ℕ) → Trie ℕ
 write_bytes slots _ zero _ = slots
 write_bytes slots offset (suc size) n =
     write_bytes (write slots offset (n % 256)) (suc offset) size (n / 256)
 
-abbrev preserve_word : State → ℕ → Trie ℕ
+abbrev pub preserve_word : State → ℕ → Trie ℕ
 preserve_word s offset = elim (at s.stack (offset / 8)) [
   | [] ↦ s.partial
   | n ∷ _ ↦ write_bytes s.partial (offset / 8 * 8) 8 n
 ]
 
-abbrev put_byte : State → (offset value : ℕ) → State
+abbrev pub put_byte : State → (offset value : ℕ) → State
 put_byte s offset n = record s {
   stack = change (λ _. []) s.stack (offset / 8);
   partial = write (preserve_word s offset) offset (n % 256);
 }
 
-abbrev put_bytes : State → (offset size value : ℕ) → State
+abbrev pub put_bytes : State → (offset size value : ℕ) → State
 put_bytes s _ zero _ = s
 put_bytes s offset (suc size) n = put_bytes (put_byte s offset n) (suc offset) size (n / 256)
 
 -- The finisher takes a word. A doubleword reaches only the stack.
-abbrev finisher : ℕ → Option Step
+abbrev pub finisher : ℕ → Option Step
 finisher n =
     if eqb n 0x5555 then some (halt 0)
     else only_if (eqb (n % 65536) 0x3333 && ltb 0 (n / 65536) && ltb (n / 65536) 256)
         (halt (n / 65536))
 
-abbrev store : State → (addr size value : ℕ) → Option Step
+abbrev pub store : State → (addr size value : ℕ) → Option Step
 store state addr size value =
     if stack_access state addr size size
     then some (next
@@ -247,11 +247,11 @@ store state addr size value =
        else put_bytes state (addr - stack_low) size value))
     else only_if (eqb size 4 && eqb addr 0x100000) (low_word value) >>= finisher
 
-abbrev dest : State → (pc rd value : ℕ) → Step
+abbrev pub dest : State → (pc rd value : ℕ) → Step
 dest s pc rd v =
     next (record s { pc = reduce pc; regs = cond (eqb rd 0) s.regs (write s.regs rd (reduce v)) })
 
-abbrev field : (n start count : ℕ) → ℕ
+abbrev pub field : (n start count : ℕ) → ℕ
 field n start count = n / 2 ^ start % 2 ^ count
 
 abbrev pub step : State → ℕ → Option Step

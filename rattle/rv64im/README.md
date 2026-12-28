@@ -31,8 +31,32 @@ calling convention tests also use `riscv64-unknown-elf-gcc`. The tests were run 
   the old one. Later branch facts about one of the two do not reach the other.
 - Integers have up to 64 bits, and `usize` has 64.
 - The decoder, stepper and board model in [`Machine.antt`](src/Machine.antt)
-  are written by hand and trusted, as in `rv32im`. The tests compare them
-  with GNU `as` and QEMU; no theorem relates them to the Sail model.
+  are written by hand, as in `rv32im`. The tests compare them with GNU `as`
+  and QEMU, and [`Sail`](src/Sail.antt) proves that the decoder and the stepper
+  agree with [`../rv64-model`](../rv64-model), which follows the Sail model.
+
+## Agreement with the Sail model
+
+`advance_agrees` in [`Whole.antt`](src/Sail/Whole.antt): from a state whose registers and
+stack fit their widths, one `advance` of `Machine` equals one `step` of the model, fetch
+and PC included, and one refuses where the other does. `start_fits` and `advance_fits` give
+that condition for every state reached from the start. `word_aligned` carries a step over to
+a machine without the C extension, such as the one the tests run, if it leads to a
+multiple of four. `Machine` fetches from no other address.
+
+The theorem leaves out two kinds of words, listed in its hypothesis `Shared`:
+
+- Those that Sail reads as `lpad`, `prefetch.*`, `ntl.*`, `fence.tso` or `pause`. `Machine`
+  runs all but `fence.tso` as the plain AUIPC, ORI, ADD or FENCE.
+- Those that the model runs and `Machine` refuses: a FENCE with a nonzero `fm`, `rs1` or
+  `rd`, and an LB or LWU of the mailbox.
+
+It says nothing about:
+
+- Memory. Sail leaves it to the machine, so [`Handler.antt`](src/Sail/Handler.antt)
+  answers the model's requests with `Machine`'s own registers, stack, mailbox and finisher.
+- Traps. Both sides stop, and the cause is not compared.
+- The model against Sail itself, which `../rv64-model` tests but does not prove.
 
 ## Registers and stack
 

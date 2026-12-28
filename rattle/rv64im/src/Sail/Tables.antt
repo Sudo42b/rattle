@@ -1,0 +1,354 @@
+-- The function fields select the same operation in both decoders.
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from RattleLanguage.Options use only_if
+from RattleRV64.Machine use
+    arshift, branch, immediate, immediate32, low_word, modulus, operation, operation32, reduce,
+    sext, sext_word, signed_lt, word_operation
+from RattleRV64.Sail.Values use
+    div_32, div_64, div_fits, div_unsigned, less, mul_high, mul_low, mul_mixed, mul_unsigned,
+    mul_word_parts, rem_32, rem_64, rem_fits, rem_unsigned, sext_12, sext_low, shift_32, shift_64,
+    to_bits_fits
+from RattleReference.Prelude use if◌then◌else◌
+from SailRV64.Bits use
+    add_bits, bool_to_bits, shift_left, shift_right, shift_right_arith, sign_extend, slice,
+    sub_bits, truncate
+from SailRV64.Decode use apply, bop_of, iop_of, or_else, rop_of, ropw_of, sop_of, sopw_of, when
+from SailRV64.Execute use
+    div_value, iop_value, mul_value, mulw_value, rem_value, rop_value, ropw_value, sop_value,
+    sopw_value, taken
+from SailRV64.Syntax use
+    ADD, ADDI, ADDW, AND, ANDI, Iop, MulOp, OR, ORI, Rop, Ropw, SLL, SLLI, SLLIW, SLLW, SLT, SLTI,
+    SLTIU, SLTU, SRA, SRAI, SRAIW, SRAW, SRL, SRLI, SRLIW, SRLW, SUB, SUBW, Sop, Sopw, XOR, XORI,
+    high_mixed, high_signed, high_unsigned, low_signed
+from native.Bits use bit_and-le_left, bit_or-lt-two-pow, bit_xor-lt-two-pow
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Option use Option, map, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+count_6 : (b : ℕ) → b % 64 ≡ slice b 0 6
+count_6 b = omega
+
+count_5 : (b : ℕ) → b % 32 ≡ slice b 0 5
+count_5 b = omega
+
+-- `muldiv` with the operands in place of the registers
+abbrev pub muldiv_value : (a b g : ℕ) → ℕ
+muldiv_value a b g = cond (eqb g 0) (mul_value low_signed a b) (
+    cond (eqb g 1) (mul_value high_signed a b) (
+      cond (eqb g 2) (mul_value high_mixed a b) (
+        cond (eqb g 3) (mul_value high_unsigned a b) (
+          cond (eqb g 4) (div_value 64 false a b) (
+            cond (eqb g 5) (div_value 64 true a b)
+              (cond (eqb g 6) (rem_value 64 false a b) (rem_value 64 true a b)))))))
+
+mod _ (a b : ℕ) (ha : a < modulus) (hb : b < modulus) where
+  pub base : (g : ℕ) → g < 8 → operation 0 g a b ≡ apply (λ op. rop_value op a b) (rop_of 0 g)
+  unfolding rop_value add_bits bool_to_bits shift_left shift_right
+  base zero _ = refl
+  base (suc zero) _ = ap (λ k. some (a * 2 ^ k % modulus)) (count_6 b)
+  base (suc (suc zero)) _ = ap (λ t. some (cond t 1 0)) (less a b ha hb)
+  base (suc (suc (suc zero))) _ = refl
+  base (suc (suc (suc (suc zero)))) _ = refl
+  base (suc (suc (suc (suc (suc zero))))) _ = ap (λ k. some (a / 2 ^ k)) (count_6 b)
+  base (suc (suc (suc (suc (suc (suc zero)))))) _ = refl
+  base (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = refl
+  base (suc (suc (suc (suc (suc (suc (suc (suc g)))))))) h = absurd omega
+
+  pub other : (g : ℕ) → g < 8 → operation 32 g a b ≡ apply (λ op. rop_value op a b) (rop_of 32 g)
+  unfolding rop_value sub_bits
+  other zero _ = refl
+  other (suc zero) _ = refl
+  other (suc (suc zero)) _ = refl
+  other (suc (suc (suc zero))) _ = refl
+  other (suc (suc (suc (suc zero)))) _ = refl
+  other (suc (suc (suc (suc (suc zero))))) _ =
+      ap some (shift_64 a (b % 64) ha omega ∙ ap (shift_right_arith 64 a) (count_6 b))
+  other (suc (suc (suc (suc (suc (suc zero)))))) _ = refl
+  other (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = refl
+  other (suc (suc (suc (suc (suc (suc (suc (suc g)))))))) h = absurd omega
+
+  pub multiply : (g : ℕ) → g < 8 → operation 1 g a b ≡ some (muldiv_value a b g)
+  multiply zero _ = mul_low a b ha hb
+  multiply (suc zero) _ = mul_high a b ha hb
+  multiply (suc (suc zero)) _ = mul_mixed a b ha hb
+  multiply (suc (suc (suc zero))) _ = mul_unsigned a b ha hb
+  multiply (suc (suc (suc (suc zero)))) _ = ap some (div_64 a b ha hb)
+  multiply (suc (suc (suc (suc (suc zero))))) _ = ap some (div_unsigned 64 a ha b)
+  multiply (suc (suc (suc (suc (suc (suc zero)))))) _ = ap some (rem_64 a b ha hb)
+  multiply (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = ap some (rem_unsigned 64 a ha b)
+  multiply (suc (suc (suc (suc (suc (suc (suc (suc g)))))))) h = absurd omega
+
+abbrev pub extend : ℕ → ℕ
+extend = sign_extend 32 64
+
+abbrev pub muldivw_value : (a b g : ℕ) → Option ℕ
+muldivw_value a b g = cond (eqb g 0) (some (extend (mulw_value a b))) (
+    cond (eqb g 4) (some (extend (div_value 32 false a b))) (
+      cond (eqb g 5) (some (extend (div_value 32 true a b))) (
+        cond (eqb g 6) (some (extend (rem_value 32 false a b)))
+          (cond (eqb g 7) (some (extend (rem_value 32 true a b))) none))))
+
+-- The same on the low words
+mod _ (a b : ℕ) (ha : a < 4294967296) (hb : b < 4294967296) where
+  pub base_word : (g : ℕ)
+      → g < 8
+      → map sext_word (word_operation 0 g a b)
+        ≡ apply (λ op. extend (ropw_value op a b)) (ropw_of 0 g)
+  unfolding ropw_value add_bits shift_left shift_right
+  base_word zero _ = ap some (sext_low (a + b))
+  base_word (suc zero) _ =
+      ap some (sext_low _) ∙ ap (λ k. some (extend (a * 2 ^ k % 4294967296))) (count_5 b)
+  base_word (suc (suc zero)) _ = refl
+  base_word (suc (suc (suc zero))) _ = refl
+  base_word (suc (suc (suc (suc zero)))) _ = refl
+  base_word (suc (suc (suc (suc (suc zero))))) _ =
+      ap some (sext_low _)
+      ∙ ap (λ x. some (extend x))
+          (native.Nat.mod-eq_of_lt (omega (native.Nat.div-le_self a (2 ^ (b % 32))))
+            ∙ ap (λ k. a / 2 ^ k) (count_5 b))
+  base_word (suc (suc (suc (suc (suc (suc zero)))))) _ = refl
+  base_word (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = refl
+  base_word (suc (suc (suc (suc (suc (suc (suc (suc g)))))))) h = absurd omega
+
+  pub other_word : (g : ℕ)
+      → g < 8
+      → map sext_word (word_operation 32 g a b)
+        ≡ apply (λ op. extend (ropw_value op a b)) (ropw_of 32 g)
+  unfolding ropw_value sub_bits
+  other_word zero _ = ap some (sext_low _)
+  other_word (suc zero) _ = refl
+  other_word (suc (suc zero)) _ = refl
+  other_word (suc (suc (suc zero))) _ = refl
+  other_word (suc (suc (suc (suc zero)))) _ = refl
+  other_word (suc (suc (suc (suc (suc zero))))) _ =
+      ap some
+        (shift_32 a (b % 32) ha omega ∙ ap (λ k. extend (shift_right_arith 32 a k)) (count_5 b))
+  other_word (suc (suc (suc (suc (suc (suc zero)))))) _ = refl
+  other_word (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = refl
+  other_word (suc (suc (suc (suc (suc (suc (suc (suc g)))))))) h = absurd omega
+
+  settle : (x y : ℕ) → x ≡ y → y < 4294967296 → sext_word x ≡ extend y
+  settle x y e h = sext_low x ∙ ap extend (ap (◌% 4294967296) e ∙ native.Nat.mod-eq_of_lt h)
+
+  pub multiply_word : (g : ℕ) → g < 8 → map sext_word (word_operation 1 g a b) ≡ muldivw_value a b g
+  multiply_word zero _ =
+      ap some (sext_low (a * b) ∙ ap extend (mul_word_parts a b omega omega ha hb))
+  multiply_word (suc zero) _ = refl
+  multiply_word (suc (suc zero)) _ = refl
+  multiply_word (suc (suc (suc zero))) _ = refl
+  multiply_word (suc (suc (suc (suc zero)))) _ =
+      ap some (settle _ _ (div_32 a b ha hb) (div_fits 32 false a b))
+  multiply_word (suc (suc (suc (suc (suc zero))))) _ =
+      ap some (settle _ _ (div_unsigned 32 a ha b) (div_fits 32 true a b))
+  multiply_word (suc (suc (suc (suc (suc (suc zero)))))) _ =
+      ap some (settle _ _ (rem_32 a b ha hb) (rem_fits 32 false a b))
+  multiply_word (suc (suc (suc (suc (suc (suc (suc zero))))))) _ =
+      ap some (settle _ _ (rem_unsigned 32 a ha b) (rem_fits 32 true a b))
+  multiply_word (suc (suc (suc (suc (suc (suc (suc (suc g)))))))) h = absurd omega
+
+-- ── Immediates
+small : (n : ℕ) → sext 12 n < modulus
+small n = omega
+
+mod _ (a n : ℕ) (ha : a < modulus) (hn : n < 4096) where
+  constant : sext 12 n ≡ sign_extend 12 64 n
+  constant = sext_12 n hn
+
+  left : (t : Bool)
+      → eqb (n / 64) 0 ≡ t
+      → only_if t (reduce (a * 2 ^ (n % 64)))
+        ≡ apply
+            (λ op. sop_value op a (n % 64))
+            (cond t (some SLLI) (when (eqb (n / 64) 16 && false) SRAI))
+  unfolding sop_value shift_left
+  left true h = refl
+  left false h = go (eqb (n / 64) 16)
+    where
+      go : (t : Bool) → none ≡ apply (λ op. sop_value op a (n % 64)) (when (t && false) SRAI)
+      go true = refl
+      go false = refl
+
+  right : (t u : Bool)
+      → (if t then some (a / 2 ^ (n % 64)) else if u then some (arshift a (n % 64)) else none)
+        ≡ apply (λ op. sop_value op a (n % 64)) (cond t (some SRLI) (when (u && true) SRAI))
+  unfolding sop_value shift_right
+  right true _ = refl
+  right false true = ap some (shift_64 a (n % 64) ha omega)
+  right false false = refl
+
+  pub immediates : (g : ℕ)
+      → g < 8
+      → immediate g a n
+        ≡ or_else
+            (apply (λ op. iop_value op a (sign_extend 12 64 n)) (iop_of g))
+            (apply (λ op. sop_value op a (n % 64)) (sop_of (n / 64) g))
+  unfolding iop_value add_bits bool_to_bits
+  immediates zero _ = ap (λ x. some (reduce (a + x))) constant
+  immediates (suc zero) _ = left _ refl
+  immediates (suc (suc zero)) _ =
+      ap (λ x. some (cond (signed_lt a x) 1 0)) constant
+      ∙ ap (λ t. some (cond t 1 0)) (less a (sign_extend 12 64 n) ha (rw constant at (small n)))
+  immediates (suc (suc (suc zero))) _ = ap (λ x. some (cond (ltb a x) 1 0)) constant
+  immediates (suc (suc (suc (suc zero)))) _ = ap (λ x. some (bit_xor a x)) constant
+  immediates (suc (suc (suc (suc (suc zero))))) _ = right _ _
+  immediates (suc (suc (suc (suc (suc (suc zero)))))) _ = ap (λ x. some (bit_or a x)) constant
+  immediates (suc (suc (suc (suc (suc (suc (suc zero))))))) _ =
+      ap (λ x. some (bit_and a x)) constant
+  immediates (suc (suc (suc (suc (suc (suc (suc (suc g)))))))) h = absurd omega
+
+  left_word : (t u : Bool)
+      → only_if t (sext_word (low_word a * 2 ^ (n % 32)))
+        ≡ apply
+            (λ op. extend (sopw_value op (truncate 32 a) (n % 32)))
+            (cond t (some SLLIW) (when (u && false) SRAIW))
+  unfolding sopw_value shift_left
+  left_word true _ = ap some (sext_low _)
+  left_word false true = refl
+  left_word false false = refl
+
+  k_low : low_word (n % 32) % 32 ≡ n % 32
+  k_low = omega
+
+  nowhere : (t u : Bool)
+      → none ≡ apply
+          (λ op. extend (sopw_value op (truncate 32 a) (n % 32)))
+          (cond t none (when (u && false) SRAIW))
+  nowhere true _ = refl
+  nowhere false true = refl
+  nowhere false false = refl
+
+  right_word : (f : ℕ) (t u : Bool)
+      → eqb f 0 ≡ t
+      → eqb f 32 ≡ u
+      → (if t || u then operation32 f 5 a (n % 32) else none)
+        ≡ apply
+            (λ op. extend (sopw_value op (truncate 32 a) (n % 32)))
+            (cond t (some SRLIW) (when (u && true) SRAIW))
+  unfolding sopw_value shift_right
+  right_word f true u h _ =
+      let e : f ≡ 0 = grind in
+      ap (λ f. operation32 f 5 a (n % 32)) e
+      ∙ ap (λ k. some (sext_word (low_word a / 2 ^ k))) k_low
+      ∙ ap some (sext_low _)
+      ∙ ap (λ x. some (extend x))
+          (native.Nat.mod-eq_of_lt (omega (native.Nat.div-le_self (low_word a) (2 ^ (n % 32)))))
+  right_word f false true _ h =
+      let e : f ≡ 32 = grind in
+      ap (λ f. operation32 f 5 a (n % 32)) e
+      ∙ ap (λ k. some (sext_word (sext (32 - k) (low_word a / 2 ^ k)))) k_low
+      ∙ ap some (shift_32 (low_word a) (n % 32) omega omega)
+  right_word f false false _ _ = refl
+
+  wrapped : (x : ℕ) → x % 4294967296 ≡ truncate 32 (x % modulus)
+  wrapped x = omega
+
+  pub immediates_word : (f g : ℕ)
+      → g < 8
+      → immediate32 f g a n
+        ≡ cond
+            (eqb g 0)
+            (some (extend (truncate 32 (add_bits 64 a (sign_extend 12 64 n)))))
+            (apply (λ op. extend (sopw_value op (truncate 32 a) (n % 32))) (sopw_of f g))
+  unfolding add_bits
+  immediates_word f zero _ = ap some (
+      sext_low _
+      ∙ ap extend (ap (λ x. (a + x) % 4294967296) constant ∙ wrapped (a + sign_extend 12 64 n)))
+  immediates_word f (suc zero) _ = left_word _ (eqb f 32)
+  immediates_word f (suc (suc zero)) _ = nowhere (eqb f 0) (eqb f 32)
+  immediates_word f (suc (suc (suc zero))) _ = nowhere (eqb f 0) (eqb f 32)
+  immediates_word f (suc (suc (suc (suc zero)))) _ = nowhere (eqb f 0) (eqb f 32)
+  immediates_word f (suc (suc (suc (suc (suc zero))))) _ = right_word f _ _ refl refl
+  immediates_word f (suc (suc (suc (suc (suc (suc zero)))))) _ = nowhere (eqb f 0) (eqb f 32)
+  immediates_word f (suc (suc (suc (suc (suc (suc (suc zero))))))) _ = nowhere (eqb f 0) (eqb f 32)
+  immediates_word f (suc (suc (suc (suc (suc (suc (suc (suc g)))))))) h = absurd omega
+
+pub branches : (g a b : ℕ)
+    → g < 8
+    → a < modulus
+    → b < modulus
+    → branch g a b ≡ apply (λ op. taken op a b) (bop_of g)
+unfolding taken
+branches zero a b _ _ _ = refl
+branches (suc zero) a b _ _ _ = refl
+branches (suc (suc zero)) a b _ _ _ = refl
+branches (suc (suc (suc zero))) a b _ _ _ = refl
+branches (suc (suc (suc (suc zero)))) a b _ ha hb = ap some (less a b ha hb)
+branches (suc (suc (suc (suc (suc zero))))) a b _ ha hb = ap (λ t. some (not t)) (less a b ha hb)
+branches (suc (suc (suc (suc (suc (suc zero)))))) a b _ _ _ = refl
+branches (suc (suc (suc (suc (suc (suc (suc zero))))))) a b _ _ _ = refl
+branches (suc (suc (suc (suc (suc (suc (suc (suc g)))))))) a b h _ _ = absurd omega
+
+-- ── Every result fits a register.
+extend_fits : (n : ℕ) → n < 4294967296 → extend n < modulus
+unfolding sign_extend
+extend_fits n h = grind
+
+bit_fits : (t : Bool) → cond t 1 0 < modulus
+bit_fits true = omega
+bit_fits false = omega
+
+quotient_fits : (m a k : ℕ) → a < m → a / k < m
+quotient_fits m a k h = omega (native.Nat.div-le_self a k)
+
+pub rop_fits : (op : Rop) (a b : ℕ) → a < modulus → b < modulus → rop_value op a b < modulus
+unfolding rop_value add_bits sub_bits shift_left shift_right shift_right_arith bool_to_bits
+rop_fits ADD a b h k = omega
+rop_fits SUB a b h k = omega
+rop_fits SLL a b h k = omega
+rop_fits SLT a b h k = bit_fits _
+rop_fits SLTU a b h k = bit_fits _
+rop_fits XOR a b h k = bit_xor-lt-two-pow 64 a b h k
+rop_fits SRL a b h k = quotient_fits modulus a _ h
+rop_fits SRA a b h k = to_bits_fits 64 _
+rop_fits OR a b h k = bit_or-lt-two-pow 64 a b h k
+rop_fits AND a b h k = omega (bit_and-le_left a b)
+
+pub iop_fits : (op : Iop) (a b : ℕ) → a < modulus → b < modulus → iop_value op a b < modulus
+unfolding iop_value add_bits bool_to_bits
+iop_fits ADDI a b h k = omega
+iop_fits SLTI a b h k = bit_fits _
+iop_fits SLTIU a b h k = bit_fits _
+iop_fits XORI a b h k = bit_xor-lt-two-pow 64 a b h k
+iop_fits ORI a b h k = bit_or-lt-two-pow 64 a b h k
+iop_fits ANDI a b h k = omega (bit_and-le_left a b)
+
+pub sop_fits : (op : Sop) (a k : ℕ) → a < modulus → sop_value op a k < modulus
+unfolding sop_value shift_left shift_right shift_right_arith
+sop_fits SLLI a k h = omega
+sop_fits SRLI a k h = quotient_fits modulus a _ h
+sop_fits SRAI a k h = to_bits_fits 64 _
+
+pub ropw_fits : (op : Ropw) (a b : ℕ) → a < 4294967296 → extend (ropw_value op a b) < modulus
+unfolding ropw_value add_bits sub_bits shift_left shift_right shift_right_arith
+ropw_fits ADDW a b h = extend_fits _ omega
+ropw_fits SUBW a b h = extend_fits _ omega
+ropw_fits SLLW a b h = extend_fits _ omega
+ropw_fits SRLW a b h = extend_fits _ (quotient_fits 4294967296 a _ h)
+ropw_fits SRAW a b h = extend_fits _ (to_bits_fits 32 _)
+
+pub sopw_fits : (op : Sopw) (a k : ℕ) → a < 4294967296 → extend (sopw_value op a k) < modulus
+unfolding sopw_value shift_left shift_right shift_right_arith
+sopw_fits SLLIW a k h = extend_fits _ omega
+sopw_fits SRLIW a k h = extend_fits _ (quotient_fits 4294967296 a _ h)
+sopw_fits SRAIW a k h = extend_fits _ (to_bits_fits 32 _)
+
+pub mul_fits : (op : MulOp) (a b : ℕ) → mul_value op a b < modulus
+unfolding mul_value
+mul_fits low_signed a b = omega
+mul_fits high_signed a b = omega
+mul_fits high_mixed a b = omega
+mul_fits high_unsigned a b = omega
+
+pub mulw_fits : (a b : ℕ) → extend (mulw_value a b) < modulus
+unfolding mulw_value
+mulw_fits a b = extend_fits _ (to_bits_fits 32 _)
+
+pub divw_fits : (u : Bool) (a b : ℕ) → extend (div_value 32 u a b) < modulus
+divw_fits u a b = extend_fits _ (div_fits 32 u a b)
+
+pub remw_fits : (u : Bool) (a b : ℕ) → extend (rem_value 32 u a b) < modulus
+remw_fits u a b = extend_fits _ (rem_fits 32 u a b)
+
+pub addiw_fits : (a b : ℕ) → extend (truncate 32 (add_bits 64 a b)) < modulus
+addiw_fits a b = extend_fits _ omega

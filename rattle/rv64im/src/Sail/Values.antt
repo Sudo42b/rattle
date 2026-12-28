@@ -1,0 +1,740 @@
+-- The arithmetic of `Machine` is that of the Sail model. Machine works on
+-- natural numbers; Sail reads signed operands as integers.
+use Prim.Native.Nat as N
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleRV64.Machine use
+    arshift, modulus, operation, reduce, sext, sext_word, signed_div, signed_lt, signed_rem
+from SailRV64.Bits use
+    quot_round_zero, rem_round_zero, shift_right_arith, sign_extend, signed, signed_less, slice,
+    to_bits
+from SailRV64.Execute use div_value, mul_value, mulw_value, rem_value
+from SailRV64.Syntax use high_mixed, high_signed, high_unsigned, low_signed
+from native.Bits use bit_xor-div-two-pow, bit_xor-mod-two-pow
+from native.Bool use eqb, leb, ltb
+use native.Int as Z
+from native.Int use neg_succ, of_nat, ℤ
+from std.Bool use Bool, beq, cond, false, not, true
+from std.Logic use ◌≢◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub sext_12 : (n : ℕ) → n < 4096 → sext 12 n ≡ sign_extend 12 64 n
+unfolding sign_extend
+sext_12 n h = grind
+
+pub sext_32 : (n : ℕ) → n < 4294967296 → sext 32 n ≡ sign_extend 32 64 n
+unfolding sign_extend
+sext_32 n h = grind
+
+pub sext_8 : (n : ℕ) → n < 256 → sext 8 n ≡ sign_extend 8 64 n
+unfolding sign_extend
+sext_8 n h = grind
+
+pub sext_16 : (n : ℕ) → n < 65536 → sext 16 n ≡ sign_extend 16 64 n
+unfolding sign_extend
+sext_16 n h = grind
+
+pub sext_13 : (n : ℕ) → n < 8192 → sext 13 n ≡ sign_extend 13 64 n
+unfolding sign_extend
+sext_13 n h = grind
+
+pub sext_21 : (n : ℕ) → n < 2097152 → sext 21 n ≡ sign_extend 21 64 n
+unfolding sign_extend
+sext_21 n h = grind
+
+pub sext_low : (n : ℕ) → sext_word n ≡ sign_extend 32 64 (n % 4294967296)
+sext_low n = sext_32 (n % 4294967296) omega
+
+xor_top :
+    (a : ℕ) → a < modulus → bit_xor a 9223372036854775808 ≡ (a + 9223372036854775808) % modulus
+xor_top a h =
+    parts (bit_xor a 9223372036854775808)
+      (bit_xor-mod-two-pow 63 a 9223372036854775808
+        ∙ native.Bits.bit_xor-zero (a % 9223372036854775808))
+      (bit_xor-div-two-pow 63 a 9223372036854775808 ∙ top (a / 9223372036854775808) omega)
+  where
+    top : (q : ℕ) → q < 2 → bit_xor q 1 ≡ 1 - q
+    top zero _ = refl
+    top (suc zero) _ = refl
+    top (suc (suc q)) bad = absurd omega
+
+    parts : (x : ℕ)
+        → x % 9223372036854775808 ≡ a % 9223372036854775808
+        → x / 9223372036854775808 ≡ 1 - a / 9223372036854775808
+        → x ≡ (a + 9223372036854775808) % modulus
+    parts x p q = omega
+
+-- A signed reading in the form that the integers compute with.
+abbrev pub reading : (size a : ℕ) → Bool → ℤ
+reading size a below = cond below (of_nat a) (neg_succ (size - 1 - a))
+
+pub reads_64 : (a : ℕ) → a < modulus → signed 64 a ≡ reading modulus a (ltb a 9223372036854775808)
+unfolding signed
+reads_64 a h = go (ltb a 9223372036854775808) refl
+  where
+    go : (b : Bool)
+        → ltb a 9223372036854775808 ≡ b
+        → cond b (of_nat a) (of_nat a Z.- of_nat 18446744073709551616) ≡ reading modulus a b
+    go true _ = refl
+    go false _ = omega Z.linear
+
+pub reads_32 : (a : ℕ) → a < 4294967296 → signed 32 a ≡ reading 4294967296 a (ltb a 2147483648)
+unfolding signed
+reads_32 a h = go (ltb a 2147483648) refl
+  where
+    go : (b : Bool)
+        → ltb a 2147483648 ≡ b
+        → cond b (of_nat a) (of_nat a Z.- of_nat 4294967296) ≡ reading 4294967296 a b
+    go true _ = refl
+    go false _ = omega Z.linear
+
+pub less : (a b : ℕ) → a < modulus → b < modulus → signed_lt a b ≡ signed_less 64 a b
+less a b ha hb =
+    rw (xor_top a ha, xor_top b hb, reads_64 a ha, reads_64 b hb)
+      (go (ltb a 9223372036854775808) (ltb b 9223372036854775808) refl refl)
+  where
+    go : (p q : Bool)
+        → ltb a 9223372036854775808 ≡ p
+        → ltb b 9223372036854775808 ≡ q
+        → ltb ((a + 9223372036854775808) % modulus) ((b + 9223372036854775808) % modulus)
+          ≡ Z.ltb (reading modulus a p) (reading modulus b q)
+    go true true h k = grind Z.linear
+    go true false h k = grind Z.linear
+    go false true h k = grind Z.linear
+    go false false h k = grind Z.linear
+
+-- ── `to_bits` of the two forms, and of anything known up to a multiple of 2^width
+mod _ (width : ℕ) where
+  unfolding to_bits Z.computes
+
+  bits_nat : (n : ℕ) → to_bits width (of_nat n) ≡ n % 2 ^ width
+  bits_nat n = refl
+
+  bits_neg : (n : ℕ) → to_bits width (neg_succ n) ≡ 2 ^ width - suc (n % 2 ^ width)
+  bits_neg n = grind_qf (native.Nat.mod-lt n (native.Bits.two-pow-pos width))
+
+bits_of : (width n : ℕ) (z c : ℤ)
+    → z ≡ of_nat n Z.+ of_nat (2 ^ width) Z.* c
+    → to_bits width z ≡ n % 2 ^ width
+unfolding to_bits
+bits_of width n z c p =
+    ap (λ x. Z.up (x Z.% of_nat (2 ^ width))) p
+    ∙ ap Z.up (Z.add-mul-mod_self_left (of_nat n) (of_nat (2 ^ width)) c)
+    ∙ bits_nat width n
+
+-- ── Arithmetic shift to the right
+halves : (half q : ℕ)
+    → 2 * half ≤ modulus
+    → q < 2 * half
+    → ((q + half) % (2 * half) + (modulus - half)) % modulus
+      ≡ cond (ltb q half) q (modulus - 2 * half + q)
+halves half q h k = go (ltb q half) refl
+  where
+    go : (b : Bool)
+        → ltb q half ≡ b
+        → ((q + half) % (2 * half) + (modulus - half)) % modulus ≡ cond b q (modulus - 2 * half + q)
+    go true p =
+        let r : (q + half) % (2 * half) ≡ q + half = native.Nat.mod-eq_of_lt grind in
+        let u : q < half = grind in rw r omega
+    go false p =
+        let u : half ≤ q = grind in
+        let r : (q + half) % (2 * half) ≡ q - half =
+          native.Nat.mod-eq-sub-mod omega ∙ native.Nat.mod-eq_of_lt omega ∙ omega in
+        rw r omega
+
+mirrored : (a p q : ℕ) → 0 < p → a < q * p → (q * p - 1 - a) / p ≡ q - 1 - a / p
+mirrored a p q h k =
+    let d = native.Nat.div-add-mod' a p in
+    let r = native.Nat.mod-lt a h in
+    let e : q - 1 - a / p + 1 + a / p ≡ q =
+      let l : a / p < q = (native.Nat.div-lt_iff_lt-mul h).1 k in omega in
+    let m : (q - 1 - a / p) * p + p + a / p * p ≡ q * p = omega (ap (◌* p) e) in
+    native.Nat.div-eq_of_lt-le p omega omega
+
+mod _ (a j k : ℕ) where
+  below : a < 2 ^ suc (j + k) → a / 2 ^ k < 2 * 2 ^ j
+  below h =
+      (native.Nat.div-lt_iff_lt-mul (native.Bits.two-pow-pos k)).1
+        let e : a < 2 ^ j * 2 ^ k * 2 =
+            rw (native.Nat.pow-suc 2 (j + k), native.Nat.pow-add 2 j k) at h in
+          omega e
+
+  sext_short :
+      a < 2 ^ suc j → j < 64 → sext (suc j) a ≡ cond (ltb a (2 ^ j)) a (modulus - 2 * 2 ^ j + a)
+  sext_short h l =
+      let e : 2 ^ suc j ≡ 2 * 2 ^ j = native.Nat.pow-succ' 2 j in
+      let f : 2 ^ (suc j - 1) ≡ 2 ^ j = ap (2 ^◌) omega in
+      let c : 2 ^ j ≤ 9223372036854775808 = native.Bits.two-pow-le-two-pow j 63 omega in
+      rw (e, f) (halves (2 ^ j) a omega (rw e at h))
+
+over : (m p : ℕ) → 0 < p → neg_succ m Z./ of_nat p ≡ neg_succ (m / p)
+over m zero h = absurd omega
+over m (suc p) h = Z.neg_succ-div-of_nat m p
+
+-- `size` is 64 or 32, and `j` is `size - 1 - k`.
+mod _ (size a j k : ℕ) (e : suc (j + k) ≡ size) (h : a < 2 ^ size) where
+  split_size : 2 ^ size ≡ 2 * 2 ^ j * 2 ^ k
+  split_size = ap (2 ^◌) (sym e) ∙ native.Nat.pow-suc 2 (j + k) ∙ omega (native.Nat.pow-add 2 j k)
+
+  quotient_low : a / 2 ^ k < 2 * 2 ^ j
+  quotient_low = (native.Nat.div-lt_iff_lt-mul (native.Bits.two-pow-pos k)).1 (rw split_size at h)
+
+  same_sign : ltb a (2 ^ (size - 1)) ≡ ltb (a / 2 ^ k) (2 ^ j)
+  same_sign =
+      let t : 2 ^ (size - 1) ≡ 2 ^ j * 2 ^ k = ap (2 ^◌) omega ∙ native.Nat.pow-add 2 j k in
+      let c =
+        native.Nat.div-lt_iff_lt-mul {k = 2 ^ k} {x = a} {y = 2 ^ j} (native.Bits.two-pow-pos k) in
+      rw t (grind (c.0, c.1))
+
+  shifted : (b : Bool)
+      → to_bits size (reading (2 ^ size) a b Z./ of_nat (2 ^ k))
+        ≡ cond b (a / 2 ^ k) (2 ^ size - 2 * 2 ^ j + a / 2 ^ k)
+  shifted true =
+      ap (to_bits size) (sym (Z.of_nat-div a (2 ^ k)))
+      ∙ bits_nat size (a / 2 ^ k)
+      ∙ native.Nat.mod-eq_of_lt (omega (native.Nat.div-le_self a (2 ^ k)))
+  shifted false =
+      let pos = native.Bits.two-pow-pos k in
+      let m : (2 ^ size - 1 - a) / 2 ^ k ≡ 2 * 2 ^ j - 1 - a / 2 ^ k =
+        ap (λ x. (x - 1 - a) / 2 ^ k) split_size
+        ∙ mirrored a (2 ^ k) (2 * 2 ^ j) pos (rw split_size at h) in
+      let small : 2 * 2 ^ j ≤ 2 ^ size =
+        rw (sym (native.Nat.pow-succ' 2 j)) (native.Bits.two-pow-le-two-pow (suc j) size omega) in
+      let low = quotient_low in
+      ap (to_bits size) (over (2 ^ size - 1 - a) (2 ^ k) pos ∙ ap neg_succ m)
+      ∙ bits_neg size (2 * 2 ^ j - 1 - a / 2 ^ k)
+      ∙ rw (native.Nat.mod-eq_of_lt {n = 2 * 2 ^ j - 1 - a / 2 ^ k} {m = 2 ^ size} omega) omega
+
+pub shift_64 : (a k : ℕ) → a < modulus → k < 64 → arshift a k ≡ shift_right_arith 64 a k
+unfolding shift_right_arith
+shift_64 a k h l =
+    let j : ℕ = 63 - k in
+    let e : suc (j + k) ≡ 64 = omega in
+    ap (λ w. sext w (a / 2 ^ k)) {x = 64 - k} {y = suc j} omega
+    ∙ sext_short (a / 2 ^ k) j k (omega (native.Nat.pow-succ' 2 j, quotient_low 64 a j k e h)) omega
+    ∙ sym (ap (λ b. cond b (a / 2 ^ k) (modulus - 2 * 2 ^ j + a / 2 ^ k)) (same_sign 64 a j k e h))
+    ∙ sym (shifted 64 a j k e h (ltb a 9223372036854775808))
+    ∙ ap (λ x. to_bits 64 (x Z./ of_nat (2 ^ k))) (sym (reads_64 a h))
+
+-- SRAW: the machine extends to 64 bits what Sail computes at 32.
+pub shift_32 : (a k : ℕ)
+    → a < 4294967296
+    → k < 32
+    → sext_word (sext (32 - k) (a / 2 ^ k)) ≡ sign_extend 32 64 (shift_right_arith 32 a k)
+unfolding shift_right_arith
+shift_32 a k h l =
+    let j : ℕ = 31 - k in
+    let e : suc (j + k) ≡ 32 = omega in
+    let low = quotient_low 32 a j k e h in
+    let small : 2 ^ j ≤ 2147483648 = native.Bits.two-pow-le-two-pow j 31 omega in
+    ap (λ w. sext_word (sext w (a / 2 ^ k))) {x = 32 - k} {y = suc j} omega
+    ∙ ap sext_word (sext_short (a / 2 ^ k) j k (omega (native.Nat.pow-succ' 2 j, low)) omega)
+    ∙ sext_low _
+    ∙ ap (sign_extend 32 64) (
+        narrow (ltb (a / 2 ^ k) (2 ^ j)) (a / 2 ^ k) (2 ^ j) refl low small
+        ∙ sym (
+            ap (λ b. cond b (a / 2 ^ k) (4294967296 - 2 * 2 ^ j + a / 2 ^ k))
+              (same_sign 32 a j k e h))
+        ∙ sym (shifted 32 a j k e h (ltb a 2147483648))
+        ∙ ap (λ x. to_bits 32 (x Z./ of_nat (2 ^ k))) (sym (reads_32 a h)))
+  where
+    narrow : (b : Bool) (q half : ℕ)
+        → ltb q half ≡ b
+        → q < 2 * half
+        → half ≤ 2147483648
+        → cond b q (modulus - 2 * half + q) % 4294967296 ≡ cond b q (4294967296 - 2 * half + q)
+    narrow true q half p h l = let u : q < half = grind in omega
+    narrow false q half p h l = let u : half ≤ q = grind in omega
+
+-- ── Multiplication
+crossed : (m a b x y : ℕ) → x + a ≡ m → y + b ≡ m → x * y + m * (a + b) ≡ a * b + m * m
+crossed m a b x y p q = rw (sym p) (omega (ap (x *◌) (q ∙ sym p), ap (a *◌) (q ∙ sym p)))
+
+negatives : (m n : ℕ) → neg_succ m Z.* neg_succ n ≡ of_nat (suc m * suc n)
+unfolding Z.computes
+negatives m n = Z.diff-mul-diff 0 (suc m) 0 (suc n) ∙ Z.diff-eq _ _ (suc m * suc n) 0 omega
+
+left_negative : (m n : ℕ) → neg_succ m Z.* of_nat n ≡ Z.neg_of_nat (suc m * n)
+unfolding Z.computes
+left_negative m n =
+    Z.diff-mul-diff 0 (suc m) n 0
+    ∙ Z.diff-eq _ _ 0 (suc m * n) omega
+    ∙ Z.diff-eq-sub 0 (suc m * n)
+    ∙ Z.zero-add _
+
+right_negative : (m n : ℕ) → of_nat m Z.* neg_succ n ≡ Z.neg_of_nat (m * suc n)
+unfolding Z.computes
+right_negative m n =
+    Z.diff-mul-diff m 0 0 (suc n)
+    ∙ Z.diff-eq _ _ 0 (m * suc n) omega
+    ∙ Z.diff-eq-sub 0 (m * suc n)
+    ∙ Z.zero-add _
+
+mul_reading : (a b : ℕ) (p q : Bool)
+    → a < modulus
+    → b < modulus
+    → to_bits 128 (reading modulus a p Z.* reading modulus b q)
+      ≡ (a * b + modulus * (cond p 0 (modulus - b) + cond q 0 (modulus - a)))
+        % 340282366920938463463374607431768211456
+mul_reading a b true true ha hb = bits_of 128 _ _ Z.𝟘 (sym (Z.of_nat-mul a b) ∙ omega Z.linear)
+mul_reading a b true false ha hb =
+    let e : a * suc (modulus - 1 - b) + a * b ≡ modulus * a =
+      omega (ap (a *◌) {x = suc (modulus - 1 - b) + b} {y = modulus} omega) in
+    bits_of 128 _ _ (neg_succ 0) (right_negative _ _ ∙ omega (Z.linear, e))
+mul_reading a b false true ha hb =
+    let e : suc (modulus - 1 - a) * b + a * b ≡ modulus * b =
+      omega (ap (◌* b) {x = suc (modulus - 1 - a) + a} {y = modulus} omega) in
+    bits_of 128 _ _ (neg_succ 0) (left_negative _ _ ∙ omega (Z.linear, e))
+mul_reading a b false false ha hb =
+    let e = crossed modulus a b (suc (modulus - 1 - a)) (suc (modulus - 1 - b)) omega omega in
+    bits_of 128 _ _ (neg_succ 0) (negatives _ _ ∙ omega (Z.linear, e))
+
+low_part :
+    (t c : ℕ) → reduce t ≡ slice ((t + modulus * c) % 340282366920938463463374607431768211456) 0 64
+low_part t c = omega
+
+high_part : (t c : ℕ)
+    → (t / modulus + c) % modulus
+      ≡ slice ((t + modulus * c) % 340282366920938463463374607431768211456) 64 64
+high_part t c = omega
+
+mod _ (a b : ℕ) (ha : a < modulus) (hb : b < modulus) where
+  unfolding mul_value
+
+  product : a * b / modulus < modulus
+  product = (native.Nat.div-lt_iff_lt-mul {k = modulus} omega).1 (
+      omega (
+        native.Nat.mul-le-mul {n₁ = a} {m₁ = b} {n₂ = 18446744073709551615}
+          {m₂ = 18446744073709551615} omega omega))
+
+  both_signs : (p q : Bool)
+      → ltb a 9223372036854775808 ≡ p
+      → ltb b 9223372036854775808 ≡ q
+      → reduce (
+          a * b / modulus
+          + 2 * modulus
+          - cond (leb 9223372036854775808 a) b 0
+          - cond (leb 9223372036854775808 b) a 0)
+        ≡ (a * b / modulus + (cond p 0 (modulus - b) + cond q 0 (modulus - a))) % modulus
+  both_signs true true p q = grind
+  both_signs true false p q = grind
+  both_signs false true p q = grind
+  both_signs false false p q = grind
+
+  one_sign : (p : Bool)
+      → ltb a 9223372036854775808 ≡ p
+      → reduce (a * b / modulus + modulus - cond (leb 9223372036854775808 a) b 0)
+        ≡ (a * b / modulus + (cond p 0 (modulus - b) + 0)) % modulus
+  one_sign true p = grind
+  one_sign false p = grind
+
+  pub mul_low : operation 1 0 a b ≡ some (mul_value low_signed a b)
+  mul_low =
+      ap some (rw (reads_64 a ha, reads_64 b hb, mul_reading a b _ _ ha hb) (low_part (a * b) _))
+
+  pub mul_high : operation 1 1 a b ≡ some (mul_value high_signed a b)
+  mul_high = ap some (
+      rw (reads_64 a ha, reads_64 b hb, mul_reading a b _ _ ha hb)
+        (both_signs _ _ refl refl ∙ high_part (a * b) _))
+
+  pub mul_mixed : operation 1 2 a b ≡ some (mul_value high_mixed a b)
+  mul_mixed =
+      ap some
+        (rw (reads_64 a ha, mul_reading a b _ true ha hb) (one_sign _ refl ∙ high_part (a * b) _))
+
+  pub mul_unsigned : operation 1 3 a b ≡ some (mul_value high_unsigned a b)
+  mul_unsigned = ap some (
+      sym (native.Nat.mod-eq_of_lt product)
+      ∙ ap (◌% modulus) (sym (native.Nat.add-zero (a * b / modulus)))
+      ∙ rw (mul_reading a b true true ha hb) (high_part (a * b) 0))
+
+  pub mul_word_parts : a < 4294967296 → b < 4294967296 → (a * b) % 4294967296 ≡ mulw_value a b
+  unfolding mulw_value
+  mul_word_parts h k = rw (reads_32 a h, reads_32 b k) (sym (go _ _))
+    where
+      go : (p q : Bool)
+          → to_bits 32 (reading 4294967296 a p Z.* reading 4294967296 b q) ≡ (a * b) % 4294967296
+      go true true = bits_of 32 _ _ Z.𝟘 (sym (Z.of_nat-mul a b) ∙ omega Z.linear)
+      go true false =
+          let e : a * suc (4294967295 - b) + a * b ≡ 4294967296 * a =
+            omega (ap (a *◌) {x = suc (4294967295 - b) + b} {y = 4294967296} omega) in
+          bits_of 32 _ _ (Z.neg_of_nat a) (right_negative _ _ ∙ omega (Z.linear, e))
+      go false true =
+          let e : suc (4294967295 - a) * b + a * b ≡ 4294967296 * b =
+            omega (ap (◌* b) {x = suc (4294967295 - a) + a} {y = 4294967296} omega) in
+          bits_of 32 _ _ (Z.neg_of_nat b) (left_negative _ _ ∙ omega (Z.linear, e))
+      go false false =
+          let e =
+            crossed 4294967296 a b (suc (4294967295 - a)) (suc (4294967295 - b)) omega omega in
+          bits_of 32 _ _ (of_nat 4294967296 Z.- of_nat (a + b))
+            (negatives _ _ ∙ omega (Z.linear, e))
+
+-- ── Division
+signs_pp : (n : ℕ) → Z.𝟙 Z.* Z.𝟙 Z.* of_nat n ≡ of_nat n
+signs_pp n = simp Z.ring_laws
+
+signs_pn : (n : ℕ) → Z.𝟙 Z.* neg_succ 0 Z.* of_nat n ≡ Z.neg_of_nat n
+signs_pn n = simp (Z.neg_succ-eq, Z.zero-add, Z.ring_laws)
+
+signs_np : (n : ℕ) → neg_succ 0 Z.* Z.𝟙 Z.* of_nat n ≡ Z.neg_of_nat n
+signs_np n = simp (Z.neg_succ-eq, Z.zero-add, Z.ring_laws)
+
+signs_nn : (n : ℕ) → neg_succ 0 Z.* neg_succ 0 Z.* of_nat n ≡ of_nat n
+signs_nn n = simp (Z.neg_succ-eq, Z.zero-add, Z.ring_laws)
+
+none_of : (y : ℤ) (n m : ℕ) → m ≡ 0 → Z.𝟘 Z.* y Z.* of_nat n ≡ of_nat m
+none_of y n m h = simp Z.ring_laws (ap of_nat (sym h))
+
+mod _ where
+  unfolding quot_round_zero rem_round_zero Z.computes
+
+  quotient_pp : (a b : ℕ) → quot_round_zero (of_nat a) (of_nat (suc b)) ≡ of_nat (a / suc b)
+  quotient_pp zero b = none_of Z.𝟙 (0 / suc b) (0 / suc b) (native.Nat.zero-div (suc b))
+  quotient_pp (suc a) b = signs_pp (suc a / suc b)
+
+  quotient_pn : (a b : ℕ) → quot_round_zero (of_nat a) (neg_succ b) ≡ Z.neg_of_nat (a / suc b)
+  quotient_pn zero b =
+      none_of (neg_succ 0) (0 / suc b) 0 refl
+      ∙ ap Z.neg_of_nat {x = 0} {y = 0 / suc b} (sym (native.Nat.zero-div (suc b)))
+  quotient_pn (suc a) b = signs_pn (suc a / suc b)
+
+  quotient_np :
+      (a b : ℕ) → quot_round_zero (neg_succ a) (of_nat (suc b)) ≡ Z.neg_of_nat (suc a / suc b)
+  quotient_np a b = signs_np (suc a / suc b)
+
+  quotient_nn : (a b : ℕ) → quot_round_zero (neg_succ a) (neg_succ b) ≡ of_nat (suc a / suc b)
+  quotient_nn a b = signs_nn (suc a / suc b)
+
+  rest_p : (a : ℕ) (y : ℤ) → rem_round_zero (of_nat a) y ≡ of_nat (a % Z.nat_abs y)
+  rest_p zero y =
+      Z.zero-mul (of_nat (0 % Z.nat_abs y)) ∙ ap of_nat (sym (native.Nat.zero-mod (Z.nat_abs y)))
+  rest_p (suc a) y = Z.one-mul (of_nat (suc a % Z.nat_abs y))
+
+  rest_n : (a : ℕ) (y : ℤ) → rem_round_zero (neg_succ a) y ≡ Z.neg_of_nat (suc a % Z.nat_abs y)
+  rest_n a y =
+      Z.neg-mul Z.𝟙 (of_nat (suc a % Z.nat_abs y))
+      ∙ ap Z.neg (Z.one-mul (of_nat (suc a % Z.nat_abs y)))
+
+bits_minus :
+    (width n : ℕ) → n ≤ 2 ^ width → to_bits width (Z.neg_of_nat n) ≡ (2 ^ width - n) % 2 ^ width
+bits_minus width n h =
+    bits_of width (2 ^ width - n) _ (neg_succ 0) (omega (Z.linear, native.Nat.sub-add_cancel h))
+
+-- `size` is 64 or 32. The four cases are the signs; the last one overflows.
+mod _ (size : ℕ) (twice : 2 ^ size ≡ 2 * 2 ^ (size - 1)) where
+  abbrev clip : ℤ → ℤ
+  clip z = cond (Z.leb (of_nat (2 ^ (size - 1))) z) (Z.neg (of_nat (2 ^ (size - 1)))) z
+
+  half_pos : 0 < 2 ^ (size - 1)
+  half_pos = native.Bits.two-pow-pos (size - 1)
+
+  clip_low : (n : ℕ) → n < 2 ^ (size - 1) → clip (of_nat n) ≡ of_nat n
+  clip_low n h =
+      let e : Z.leb (of_nat (2 ^ (size - 1))) (of_nat n) ≡ false = omega Z.linear in
+      ap (λ b. cond b (Z.neg (of_nat (2 ^ (size - 1)))) (of_nat n)) e
+
+  clip_top : (n : ℕ) → n ≡ 2 ^ (size - 1) → clip (of_nat n) ≡ Z.neg_of_nat (2 ^ (size - 1))
+  clip_top n h =
+      let e : Z.leb (of_nat (2 ^ (size - 1))) (of_nat n) ≡ true = omega Z.linear in
+      ap (λ b. cond b (Z.neg (of_nat (2 ^ (size - 1)))) (of_nat n)) e
+
+  clip_minus : (n : ℕ) → clip (Z.neg_of_nat n) ≡ Z.neg_of_nat n
+  clip_minus n =
+      let e : Z.leb (of_nat (2 ^ (size - 1))) (Z.neg_of_nat n) ≡ false =
+        omega (Z.linear, half_pos) in
+      ap (λ b. cond b (Z.neg (of_nat (2 ^ (size - 1)))) (Z.neg_of_nat n)) e
+
+  -- The machine's magnitude, by the sign
+  abbrev size_of : Bool → ℕ → ℕ
+  size_of positive a = cond (not positive) ((2 ^ size - a) % 2 ^ size) a
+
+  abbrev divided : (p q : Bool) (a b : ℕ) → ℕ
+  divided p q a b = cond (eqb b 0) (2 ^ size - 1) (
+      cond (beq (not p) (not q)) (size_of p a / size_of q b)
+        ((2 ^ size - size_of p a / size_of q b) % 2 ^ size))
+
+  abbrev remaining : (p q : Bool) (a b : ℕ) → ℕ
+  remaining p q a b =
+      cond (eqb b 0) a (
+        cond (not p) ((2 ^ size - size_of p a % size_of q b) % 2 ^ size)
+          (size_of p a % size_of q b))
+
+  never : (b : ℕ) → eqb (suc b) 0 ≡ false
+  never b = grind
+
+  divided_by : (p q : Bool) (a b : ℕ)
+      → divided p q a (suc b)
+        ≡ cond
+            (beq (not p) (not q))
+            (size_of p a / size_of q (suc b))
+            ((2 ^ size - size_of p a / size_of q (suc b)) % 2 ^ size)
+  divided_by p q a b =
+      ap
+        (λ t. cond t (2 ^ size - 1) (
+          cond (beq (not p) (not q)) (size_of p a / size_of q (suc b))
+            ((2 ^ size - size_of p a / size_of q (suc b)) % 2 ^ size)))
+        (never b)
+
+  remaining_by : (p q : Bool) (a b : ℕ)
+      → remaining p q a (suc b)
+        ≡ cond
+            (not p)
+            ((2 ^ size - size_of p a % size_of q (suc b)) % 2 ^ size)
+            (size_of p a % size_of q (suc b))
+  remaining_by p q a b =
+      ap
+        (λ t. cond t a (
+          cond (not p) ((2 ^ size - size_of p a % size_of q (suc b)) % 2 ^ size)
+            (size_of p a % size_of q (suc b))))
+        (never b)
+
+  sign_of : (a : ℕ) (p : Bool) → ltb a (2 ^ (size - 1)) ≡ p → leb (2 ^ (size - 1)) a ≡ not p
+  sign_of a true h = grind
+  sign_of a false h = grind
+
+  divided_is : (a b : ℕ) (p q : Bool)
+      → ltb a (2 ^ (size - 1)) ≡ p
+      → ltb b (2 ^ (size - 1)) ≡ q
+      → signed_div size a b ≡ divided p q a b
+  divided_is a b p q h k = rw (sign_of a p h, sign_of b q k) refl
+
+  remaining_is : (a b : ℕ) (p q : Bool)
+      → ltb a (2 ^ (size - 1)) ≡ p
+      → ltb b (2 ^ (size - 1)) ≡ q
+      → signed_rem size a b ≡ remaining p q a b
+  remaining_is a b p q h k = rw (sign_of a p h, sign_of b q k) refl
+
+  flipped : (a : ℕ)
+      → ltb a (2 ^ (size - 1)) ≡ false
+      → a < 2 ^ size
+      → (size_of false a ≡ suc (2 ^ size - 1 - a)) × (size_of false a ≤ 2 ^ (size - 1))
+  flipped a h k =
+      let u : 2 ^ (size - 1) ≤ a = grind in
+      let e : (2 ^ size - a) % 2 ^ size ≡ 2 ^ size - a = native.Nat.mod-eq_of_lt (omega half_pos) in
+      (e ∙ omega, omega)
+
+  abbrev quotient : ℤ → ℤ → ℤ
+  quotient x y = cond (Z.eqb y (of_nat 0)) (Z.neg (of_nat 1)) (quot_round_zero x y)
+
+  by_nonzero : (x y : ℤ) → Z.eqb y (of_nat 0) ≡ false → quotient x y ≡ quot_round_zero x y
+  by_nonzero x y h = ap (λ b. cond b (Z.neg (of_nat 1)) (quot_round_zero x y)) h
+
+  above : (b : ℕ) → Z.eqb (of_nat (suc b)) (of_nat 0) ≡ false
+  above b = omega Z.linear
+
+  beneath : (b : ℕ) → Z.eqb (neg_succ b) (of_nat 0) ≡ false
+  beneath b = omega Z.linear
+
+  minus_bits : (z : ℤ) (n : ℕ)
+      → n ≤ 2 ^ (size - 1)
+      → z ≡ Z.neg_of_nat n
+      → (2 ^ size - n) % 2 ^ size ≡ to_bits size (clip z)
+  minus_bits z n h e = sym (
+      ap (λ x. to_bits size (clip x)) e
+      ∙ ap (to_bits size) (clip_minus n)
+      ∙ bits_minus size n omega)
+
+  plus_bits : (z : ℤ) (n : ℕ) → n ≤ 2 ^ (size - 1) → z ≡ of_nat n → n ≡ to_bits size (clip z)
+  plus_bits z n h e = go (ltb n (2 ^ (size - 1))) refl
+    where
+      go : (b : Bool) → ltb n (2 ^ (size - 1)) ≡ b → n ≡ to_bits size (clip z)
+      go true l =
+          let u : n < 2 ^ (size - 1) = grind in
+          sym (
+            ap (λ x. to_bits size (clip x)) e
+            ∙ ap (to_bits size) (clip_low n u)
+            ∙ bits_nat size n
+            ∙ native.Nat.mod-eq_of_lt omega)
+      go false l =
+          let u : n ≡ 2 ^ (size - 1) = let v : 2 ^ (size - 1) ≤ n = grind in omega in
+          let r : 2 ^ size - 2 ^ (size - 1) ≡ n = omega in
+          sym (
+            ap (λ x. to_bits size (clip x)) e
+            ∙ ap (to_bits size) (clip_top n u)
+            ∙ bits_minus size (2 ^ (size - 1)) omega
+            ∙ ap (◌% 2 ^ size) r
+            ∙ native.Nat.mod-eq_of_lt (omega half_pos))
+
+  divide : (a b : ℕ) (p q : Bool)
+      → ltb a (2 ^ (size - 1)) ≡ p
+      → ltb b (2 ^ (size - 1)) ≡ q
+      → a < 2 ^ size
+      → b < 2 ^ size
+      → divided p q a b
+        ≡ to_bits size (clip (quotient (reading (2 ^ size) a p) (reading (2 ^ size) b q)))
+  divide a zero p true h k ha hb =
+      sym (native.Nat.mod-eq_of_lt {n = 2 ^ size - 1} {m = 2 ^ size} (omega half_pos))
+      ∙ minus_bits (quotient (reading (2 ^ size) a p) (of_nat 0)) 1 half_pos (
+          ap (λ b. cond b (Z.neg (of_nat 1)) (quot_round_zero (reading (2 ^ size) a p) (of_nat 0)))
+            {x = Z.eqb (of_nat 0) (of_nat 0)} {y = true} (omega Z.linear))
+  divide a zero p false h k ha hb = absurd (grind half_pos)
+  divide a (suc b) true true h k ha hb =
+      let u : a < 2 ^ (size - 1) = grind in
+      divided_by true true a b
+      ∙ plus_bits _ (a / suc b) (omega (native.Nat.div-le_self a (suc b)))
+          (by_nonzero (of_nat a) (of_nat (suc b)) (above b) ∙ quotient_pp a b)
+  divide a (suc b) false true h k ha hb =
+      let f = flipped a h ha in
+      divided_by false true a b
+      ∙ minus_bits _ (size_of false a / suc b)
+          (omega (f.1, native.Nat.div-le_self (size_of false a) (suc b)))
+          (by_nonzero _ (of_nat (suc b)) (above b)
+            ∙ quotient_np (2 ^ size - 1 - a) b
+            ∙ ap (λ x. Z.neg_of_nat (x / suc b)) (sym f.0))
+  divide a (suc b) true false h k ha hb =
+      let g = flipped (suc b) k hb in
+      let u : a < 2 ^ (size - 1) = grind in
+      divided_by true false a b
+      ∙ minus_bits _ (a / size_of false (suc b))
+          (omega (native.Nat.div-le_self a (size_of false (suc b))))
+          (by_nonzero (of_nat a) _ (beneath (2 ^ size - 1 - suc b))
+            ∙ quotient_pn a (2 ^ size - 1 - suc b)
+            ∙ ap (λ x. Z.neg_of_nat (a / x)) (sym g.0))
+  divide a (suc b) false false h k ha hb =
+      let f = flipped a h ha in
+      let g = flipped (suc b) k hb in
+      divided_by false false a b
+      ∙ plus_bits _ (size_of false a / size_of false (suc b))
+          (omega (f.1, native.Nat.div-le_self (size_of false a) (size_of false (suc b))))
+          (by_nonzero _ _ (beneath (2 ^ size - 1 - suc b))
+            ∙ quotient_nn (2 ^ size - 1 - a) (2 ^ size - 1 - suc b)
+            ∙ λ i. of_nat (sym f.0 i / sym g.0 i))
+
+  abbrev rest : (x y : ℤ) → ℤ
+  rest x y = cond (Z.eqb y (of_nat 0)) x (rem_round_zero x y)
+
+  rest_nonzero : (x y : ℤ) → Z.eqb y (of_nat 0) ≡ false → rest x y ≡ rem_round_zero x y
+  rest_nonzero x y h = ap (λ b. cond b x (rem_round_zero x y)) h
+
+  read_back : (a : ℕ) (p : Bool) → a < 2 ^ size → to_bits size (reading (2 ^ size) a p) ≡ a
+  read_back a true h = bits_nat size a ∙ native.Nat.mod-eq_of_lt h
+  read_back a false h =
+      let r : (2 ^ size - 1 - a) % 2 ^ size ≡ 2 ^ size - 1 - a = native.Nat.mod-eq_of_lt omega in
+      bits_neg size (2 ^ size - 1 - a) ∙ omega
+
+  magnitude_of : (b : ℕ) (q : Bool)
+      → ltb b (2 ^ (size - 1)) ≡ q
+      → b < 2 ^ size
+      → Z.nat_abs (reading (2 ^ size) b q) ≡ size_of q b
+  magnitude_of b true h k = Z.nat_abs-of_nat b
+  magnitude_of b false h k = Z.nat_abs-neg_succ (2 ^ size - 1 - b) ∙ sym (flipped b h k).0
+
+  nonzero : (b : ℕ) (q : Bool) → Z.eqb (reading (2 ^ size) (suc b) q) (of_nat 0) ≡ false
+  nonzero b true = above b
+  nonzero b false = beneath (2 ^ size - 1 - suc b)
+
+  remain : (a b : ℕ) (p q : Bool)
+      → ltb a (2 ^ (size - 1)) ≡ p
+      → ltb b (2 ^ (size - 1)) ≡ q
+      → a < 2 ^ size
+      → b < 2 ^ size
+      → remaining p q a b ≡ to_bits size (rest (reading (2 ^ size) a p) (reading (2 ^ size) b q))
+  remain a zero p true h k ha hb = sym (
+      ap
+        (λ b.
+          to_bits size
+            (cond b (reading (2 ^ size) a p) (rem_round_zero (reading (2 ^ size) a p) (of_nat 0))))
+        {x = Z.eqb (of_nat 0) (of_nat 0)} {y = true} (omega Z.linear)
+      ∙ read_back a p ha)
+  remain a zero p false h k ha hb = absurd (grind half_pos)
+  remain a (suc b) true q h k ha hb =
+      let n : ℕ = a % size_of q (suc b) in
+      let l : n ≤ a = native.Nat.mod-le a (size_of q (suc b)) in
+      remaining_by true q a b
+      ∙ sym (
+          ap (to_bits size) (
+            rest_nonzero (of_nat a) _ (nonzero b q)
+            ∙ rest_p a (reading (2 ^ size) (suc b) q)
+            ∙ ap (λ x. of_nat (a % x)) (magnitude_of (suc b) q k hb))
+          ∙ bits_nat size n
+          ∙ native.Nat.mod-eq_of_lt omega)
+  remain a (suc b) false q h k ha hb =
+      let f = flipped a h ha in
+      let n : ℕ = size_of false a % size_of q (suc b) in
+      let l : n ≤ size_of false a = native.Nat.mod-le (size_of false a) (size_of q (suc b)) in
+      remaining_by false q a b
+      ∙ sym (
+          ap (to_bits size) (
+            rest_nonzero _ _ (nonzero b q)
+            ∙ rest_n (2 ^ size - 1 - a) (reading (2 ^ size) (suc b) q)
+            ∙ λ i. Z.neg_of_nat (sym f.0 i % magnitude_of (suc b) q k hb i))
+          ∙ bits_minus size n (omega (l, f.1)))
+
+mod _ (a b : ℕ) where
+  unfolding div_value rem_value
+
+  pub div_64 : a < modulus → b < modulus → signed_div 64 a b ≡ div_value 64 false a b
+  div_64 h k =
+      rw (reads_64 a h, reads_64 b k)
+        (divided_is 64 refl a b _ _ refl refl ∙ divide 64 refl a b _ _ refl refl h k)
+
+  pub rem_64 : a < modulus → b < modulus → signed_rem 64 a b ≡ rem_value 64 false a b
+  rem_64 h k =
+      rw (reads_64 a h, reads_64 b k)
+        (remaining_is 64 refl a b _ _ refl refl ∙ remain 64 refl a b _ _ refl refl h k)
+
+  pub div_32 : a < 4294967296 → b < 4294967296 → signed_div 32 a b ≡ div_value 32 false a b
+  div_32 h k =
+      rw (reads_32 a h, reads_32 b k)
+        (divided_is 32 refl a b _ _ refl refl ∙ divide 32 refl a b _ _ refl refl h k)
+
+  pub rem_32 : a < 4294967296 → b < 4294967296 → signed_rem 32 a b ≡ rem_value 32 false a b
+  rem_32 h k =
+      rw (reads_32 a h, reads_32 b k)
+        (remaining_is 32 refl a b _ _ refl refl ∙ remain 32 refl a b _ _ refl refl h k)
+
+mod _ (size a : ℕ) (small : a < 2 ^ size) where
+  unfolding div_value rem_value
+
+  zero_test : (b : ℕ) → Z.eqb (of_nat b) (of_nat 0) ≡ eqb b 0
+  zero_test b = go (eqb b 0) refl
+    where
+      go : (t : Bool) → eqb b 0 ≡ t → Z.eqb (of_nat b) (of_nat 0) ≡ t
+      go true h = let u : b ≡ 0 = grind in omega Z.linear
+      go false h = let u : b ≢ 0 = grind in omega Z.linear
+
+  test : (b : ℕ) → b ≢ 0 → eqb b 0 ≡ false
+  test b h = grind
+
+  pub div_unsigned : (b : ℕ) → cond (eqb b 0) (2 ^ size - 1) (a / b) ≡ div_value size true a b
+  div_unsigned zero = sym (
+      ap (λ t. to_bits size (cond t (Z.neg (of_nat 1)) (quot_round_zero (of_nat a) (of_nat 0))))
+        (zero_test 0)
+      ∙ bits_minus size 1 (native.Bits.two-pow-pos size)
+      ∙ native.Nat.mod-eq_of_lt (omega (native.Bits.two-pow-pos size)))
+  div_unsigned (suc b) =
+      rw (zero_test (suc b), test (suc b) omega)
+        (sym (
+          ap (to_bits size) (quotient_pp a b)
+          ∙ bits_nat size (a / suc b)
+          ∙ native.Nat.mod-eq_of_lt (omega (native.Nat.div-le_self a (suc b)))))
+
+  pub rem_unsigned : (b : ℕ) → cond (eqb b 0) a (a % b) ≡ rem_value size true a b
+  rem_unsigned zero = sym (
+      ap (λ t. to_bits size (cond t (of_nat a) (rem_round_zero (of_nat a) (of_nat 0))))
+        (zero_test 0)
+      ∙ bits_nat size a
+      ∙ native.Nat.mod-eq_of_lt small)
+  rem_unsigned (suc b) =
+      rw (zero_test (suc b), test (suc b) omega)
+        (sym (
+          ap (to_bits size)
+            (rest_p a (of_nat (suc b)) ∙ ap (λ x. of_nat (a % x)) (Z.nat_abs-of_nat (suc b)))
+          ∙ bits_nat size (a % suc b)
+          ∙ native.Nat.mod-eq_of_lt (omega (native.Nat.mod-le a (suc b)))))
+
+pub to_bits_fits : (width : ℕ) (z : ℤ) → to_bits width z < 2 ^ width
+to_bits_fits width =
+    Z.cases {motive = λ z. to_bits width z < 2 ^ width}
+      (λ n. rw (bits_nat width n) (native.Nat.mod-lt n (native.Bits.two-pow-pos width)))
+      λ n. rw (bits_neg width n) (omega (native.Nat.mod-lt n (native.Bits.two-pow-pos width)))
+
+pub div_fits :
+    (width : ℕ) (is_unsigned : Bool) (a b : ℕ) → div_value width is_unsigned a b < 2 ^ width
+unfolding div_value
+div_fits width is_unsigned a b = to_bits_fits width _
+
+pub rem_fits :
+    (width : ℕ) (is_unsigned : Bool) (a b : ℕ) → rem_value width is_unsigned a b < 2 ^ width
+unfolding rem_value
+rem_fits width is_unsigned a b = to_bits_fits width _

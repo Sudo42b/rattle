@@ -121,7 +121,7 @@ binary rs2 rs1 rd f = do a ← X rs1; b ← X rs2; set_X rd (f a b)
 abbrev binary_word : (rs2 rs1 rd : ℕ) → (ℕ → ℕ → ℕ) → Program Unit
 binary_word rs2 rs1 rd f = binary rs2 rs1 rd λ a b. sext32 (f (truncate 32 a) (truncate 32 b))
 
-abbrev extend_value : (is_unsigned : Bool) (width : Width) → ℕ → ℕ
+abbrev pub extend_value : (is_unsigned : Bool) (width : Width) → ℕ → ℕ
 extend_value is_unsigned width n = cond is_unsigned n (sign_extend (bytes width * 8) xlen n)
 
 abbrev pub or_stop : {A : Type 0} → Stop → Option A → (A → Program Unit) → Program Unit

@@ -1,0 +1,305 @@
+-- One step of `Machine` is the step of the Sail model, opcode by opcode.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌
+from RattleLanguage.Options use ◌>>=◌ as ◌>>=?◌
+from RattleRV64.Machine use
+    State, Step, dest, immediate, immediate32, modulus, operation, operation32, register
+from RattleRV64.Sail.Fits use Fits, register_fits
+from RattleRV64.Sail.Handler use perform, run
+from RattleRV64.Sail.Moves use later, leave, nothing, puts, reads
+from RattleRV64.Sail.Tables use
+    addiw_fits, base, base_word, divw_fits, extend, immediates, immediates_word, iop_fits, mul_fits,
+    muldiv_value, muldivw_value, multiply, multiply_word, mulw_fits, other, other_word, remw_fits,
+    rop_fits, ropw_fits, sop_fits, sopw_fits
+from RattleRV64.Sail.Values use div_fits, rem_fits
+from RattleRV64.Target use mailbox
+from SailRV64.Bits use add_bits, sign_extend, truncate
+from SailRV64.Decode use apply, iop_of, muldiv, muldivw, or_else, rop_of, ropw_of, sop_of, sopw_of
+from SailRV64.Execute use execute, iop_value, rop_value, ropw_value, sop_value, sopw_value
+from SailRV64.Program use X, set_X, ◌>>=◌
+from SailRV64.Syntax use
+    ADDIW, FENCE, ITYPE, Instruction, Iop, LOAD, RTYPE, RTYPEW, Rop, Ropw, SHIFTIOP, SHIFTIWOP, Sop,
+    Sopw, byte, high_mixed, high_signed, high_unsigned, low_signed, word
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use []
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- What the model runs and `Machine` refuses: a FENCE with a reserved field,
+-- and an LB or an LWU of the mailbox
+abbrev pub at_mailbox : State → (imm rs1 : ℕ) → Bool
+at_mailbox s imm rs1 = elim (register s rs1) [
+  | some a ↦ eqb (add_bits 64 a (sign_extend 12 64 imm)) mailbox
+  | none ↦ false
+]
+
+abbrev pub narrower : State → Instruction → Bool
+narrower s (FENCE fm _ _ rs rd) = not (eqb rd 0 && eqb rs 0 && eqb fm 0)
+narrower s (LOAD imm rs1 _ false byte) = at_mailbox s imm rs1
+narrower s (LOAD imm rs1 _ true word) = at_mailbox s imm rs1
+narrower _ _ = false
+
+abbrev pub carry : (zca : Bool) → State → Instruction → Option Step
+carry zca s i = cond (narrower s i) none (perform zca i s)
+
+pub constant_fits : (n : ℕ) → n < 4096 → sign_extend 12 64 n < modulus
+unfolding sign_extend
+constant_fits n h = grind
+
+mod _ (s : State) (fits : Fits s) where
+  -- Under a register that is read, its value fits.
+  pub under : (r : ℕ) (f g : ℕ → Option Step)
+      → ((v : ℕ) → v < modulus → f v ≡ g v)
+      → (register s r >>=? f) ≡ (register s r >>=? g)
+  under r f g h = go (register s r) refl
+    where
+      go : (o : Option ℕ) → register s r ≡ o → (o >>=? f) ≡ (o >>=? g)
+      go none _ = refl
+      go (some v) e = h v (register_fits s fits r v e)
+
+  pub kept : (rd v : ℕ)
+      → v < modulus
+      → some (dest s (s.pc + 4) rd v) ≡ run [] (set_X rd v >>= leave) s (later s)
+  unfolding add_bits
+  kept rd v h = puts s (later s) (s.pc + 4) rd v refl h
+
+  mod _ (rs1 rd : ℕ) where
+    abbrev shown1 : (ℕ → ℕ) → Option Step
+    shown1 f = register s rs1 >>=? λ a. some (dest s (s.pc + 4) rd (f a))
+
+    unary : (f : ℕ → ℕ)
+        → ((a : ℕ) → a < modulus → f a < modulus)
+        → shown1 f ≡ run [] ((do a ← X rs1; set_X rd (f a)) >>= leave) s (later s)
+    unary f small =
+        under rs1 _ _ (λ a h. kept rd (f a) (small a h))
+        ∙ sym (reads s (later s) rs1 (λ a. set_X rd (f a)) leave)
+
+    from_option1 : {Op : Type 0} (C : Op → Instruction) (f : Op → ℕ → ℕ)
+        → ((op : Op) → shown1 (f op) ≡ carry true s (C op))
+        → (o : Option Op)
+        → (register s rs1 >>=? λ a. apply (λ op. f op a) o >>=? λ v. some (dest s (s.pc + 4) rd v))
+          ≡ (apply C o >>=? carry true s)
+    from_option1 C f h none = sym (nothing (register s rs1))
+    from_option1 C f h (some op) = h op
+
+  mod _ (rs2 rs1 rd : ℕ) where
+    abbrev shown2 : (ℕ → ℕ → ℕ) → Option Step
+    shown2 f = register s rs1 >>=? λ a. register s rs2 >>=? λ b. some (dest s (s.pc + 4) rd (f a b))
+
+    binary : (f : ℕ → ℕ → ℕ)
+        → ((a b : ℕ) → a < modulus → b < modulus → f a b < modulus)
+        → shown2 f ≡ run [] ((do a ← X rs1; b ← X rs2; set_X rd (f a b)) >>= leave) s (later s)
+    binary f small =
+        under rs1 _ _ (λ a h.
+          under rs2 _ _ (λ b k. kept rd (f a b) (small a b h k))
+          ∙ sym (reads s (later s) rs2 (λ b. set_X rd (f a b)) leave))
+        ∙ sym (reads s (later s) rs1 (λ a. X rs2 >>= λ b. set_X rd (f a b)) leave)
+
+    from_option2 : {Op : Type 0} (C : Op → Instruction) (f : Op → ℕ → ℕ → ℕ)
+        → ((op : Op) → shown2 (f op) ≡ carry true s (C op))
+        → (o : Option Op)
+        → (register s rs1 >>=? λ a. register s rs2 >>=? λ b.
+            apply (λ op. f op a b) o >>=? λ v. some (dest s (s.pc + 4) rd v))
+          ≡ (apply C o >>=? carry true s)
+    from_option2 C f h none =
+        sym (nothing (register s rs1) ∙ λ i. register s rs1 >>=? λ _. nothing (register s rs2) i)
+    from_option2 C f h (some op) = h op
+
+    abbrev pub via2 : (ℕ → ℕ → Option ℕ) → Option Step
+    via2 f = register s rs1 >>=? λ a.
+        register s rs2 >>=? λ b. f a b >>=? λ v. some (dest s (s.pc + 4) rd v)
+
+    via2_eq : (f g : ℕ → ℕ → Option ℕ)
+        → ((a b : ℕ) → a < modulus → b < modulus → f a b ≡ g a b)
+        → via2 f ≡ via2 g
+    via2_eq f g h =
+        under rs1 _ _
+          λ a p. under rs2 _ _ λ b q. ap (◌>>=? λ v. some (dest s (s.pc + 4) rd v)) (h a b p q)
+
+    -- ── OP
+    rtype : (op : Rop) → shown2 (rop_value op) ≡ carry true s (RTYPE rs2 rs1 rd op)
+    unfolding execute
+    rtype op = binary (rop_value op) (rop_fits op)
+
+    multiplied : (g : ℕ)
+        → g < 8
+        → via2 (λ a b. some (muldiv_value a b g)) ≡ carry true s (muldiv rs2 rs1 rd g)
+    unfolding execute
+    multiplied zero _ = binary _ λ a b _ _. mul_fits low_signed a b
+    multiplied (suc zero) _ = binary _ λ a b _ _. mul_fits high_signed a b
+    multiplied (suc (suc zero)) _ = binary _ λ a b _ _. mul_fits high_mixed a b
+    multiplied (suc (suc (suc zero))) _ = binary _ λ a b _ _. mul_fits high_unsigned a b
+    multiplied (suc (suc (suc (suc zero)))) _ = binary _ λ a b _ _. div_fits 64 false a b
+    multiplied (suc (suc (suc (suc (suc zero))))) _ = binary _ λ a b _ _. div_fits 64 true a b
+    multiplied (suc (suc (suc (suc (suc (suc zero)))))) _ =
+        binary _ λ a b _ _. rem_fits 64 false a b
+    multiplied (suc (suc (suc (suc (suc (suc (suc zero))))))) _ =
+        binary _ λ a b _ _. rem_fits 64 true a b
+    multiplied (suc (suc (suc (suc (suc (suc (suc (suc g)))))))) h = absurd omega
+
+    pub op_fields : (f g : ℕ)
+        → g < 8
+        → via2 (operation f g) ≡ (
+            cond (eqb f 1) (some (muldiv rs2 rs1 rd g)) (apply (RTYPE rs2 rs1 rd) (rop_of f g))
+            >>=? carry true s)
+    op_fields f g h = go (eqb f 0) (eqb f 1) (eqb f 32) refl refl refl
+      where
+        go : (t u v : Bool)
+            → eqb f 0 ≡ t
+            → eqb f 1 ≡ u
+            → eqb f 32 ≡ v
+            → via2 (operation f g) ≡ (
+                cond (eqb f 1) (some (muldiv rs2 rs1 rd g)) (apply (RTYPE rs2 rs1 rd) (rop_of f g))
+                >>=? carry true s)
+        go true u v p _ _ =
+            let e : f ≡ 0 = grind in
+            rw e (
+              via2_eq _ _ (λ a b ha hb. base a b ha hb g h)
+              ∙ from_option2 (RTYPE rs2 rs1 rd) rop_value rtype (rop_of 0 g))
+        go false true v _ p _ =
+            let e : f ≡ 1 = grind in
+            rw e (via2_eq _ _ (λ a b ha hb. multiply a b ha hb g h) ∙ multiplied g h)
+        go false false true _ _ p =
+            let e : f ≡ 32 = grind in
+            rw e (
+              via2_eq _ _ (λ a b ha hb. other a b ha hb g h)
+              ∙ from_option2 (RTYPE rs2 rs1 rd) rop_value rtype (rop_of 32 g))
+        go false false false p q r =
+            rw (p, q, r) (from_option2 (RTYPE rs2 rs1 rd) rop_value rtype none)
+
+    -- ── OP-32
+    abbrev lows : (ℕ → ℕ → ℕ) → ℕ → ℕ → ℕ
+    lows f a b = extend (f (truncate 32 a) (truncate 32 b))
+
+    rtypew : (op : Ropw) → shown2 (lows (ropw_value op)) ≡ carry true s (RTYPEW rs2 rs1 rd op)
+    unfolding execute
+    rtypew op = binary _ λ a b _ _. ropw_fits op (truncate 32 a) (truncate 32 b) omega
+
+    refused : none ≡ via2 λ _ _. none
+    refused = nothing (register s rs1) ∙ λ i. register s rs1 >>=? λ _. nothing (register s rs2) i
+
+    multipliedw : (g : ℕ)
+        → g < 8
+        → via2 (λ a b. muldivw_value (truncate 32 a) (truncate 32 b) g)
+          ≡ (muldivw rs2 rs1 rd g >>=? carry true s)
+    unfolding execute
+    multipliedw zero _ = binary _ λ a b _ _. mulw_fits (truncate 32 a) (truncate 32 b)
+    multipliedw (suc zero) _ = sym refused
+    multipliedw (suc (suc zero)) _ = sym refused
+    multipliedw (suc (suc (suc zero))) _ = sym refused
+    multipliedw (suc (suc (suc (suc zero)))) _ =
+        binary _ λ a b _ _. divw_fits false (truncate 32 a) (truncate 32 b)
+    multipliedw (suc (suc (suc (suc (suc zero))))) _ =
+        binary _ λ a b _ _. divw_fits true (truncate 32 a) (truncate 32 b)
+    multipliedw (suc (suc (suc (suc (suc (suc zero)))))) _ =
+        binary _ λ a b _ _. remw_fits false (truncate 32 a) (truncate 32 b)
+    multipliedw (suc (suc (suc (suc (suc (suc (suc zero))))))) _ =
+        binary _ λ a b _ _. remw_fits true (truncate 32 a) (truncate 32 b)
+    multipliedw (suc (suc (suc (suc (suc (suc (suc (suc g)))))))) h = absurd omega
+
+    pub word_fields : (f g : ℕ)
+        → g < 8
+        → via2 (operation32 f g) ≡ (
+            cond (eqb f 1) (muldivw rs2 rs1 rd g) (apply (RTYPEW rs2 rs1 rd) (ropw_of f g))
+            >>=? carry true s)
+    word_fields f g h = go (eqb f 0) (eqb f 1) (eqb f 32) refl refl refl
+      where
+        go : (t u v : Bool)
+            → eqb f 0 ≡ t
+            → eqb f 1 ≡ u
+            → eqb f 32 ≡ v
+            → via2 (operation32 f g) ≡ (
+                cond (eqb f 1) (muldivw rs2 rs1 rd g) (apply (RTYPEW rs2 rs1 rd) (ropw_of f g))
+                >>=? carry true s)
+        go true u v p _ _ =
+            let e : f ≡ 0 = grind in
+            rw e (
+              via2_eq _ _ (λ a b _ _. base_word (truncate 32 a) (truncate 32 b) omega omega g h)
+              ∙ from_option2 (RTYPEW rs2 rs1 rd) (λ op. lows (ropw_value op)) rtypew (ropw_of 0 g))
+        go false true v _ p _ =
+            let e : f ≡ 1 = grind in
+            rw e (
+              via2_eq _ _ (λ a b _ _. multiply_word (truncate 32 a) (truncate 32 b) omega omega g h)
+              ∙ multipliedw g h)
+        go false false true _ _ p =
+            let e : f ≡ 32 = grind in
+            rw e (
+              via2_eq _ _ (λ a b _ _. other_word (truncate 32 a) (truncate 32 b) omega omega g h)
+              ∙ from_option2 (RTYPEW rs2 rs1 rd) (λ op. lows (ropw_value op)) rtypew (ropw_of 32 g))
+        go false false false p q r = rw (p, q, r) (sym refused)
+
+  -- ── OP-IMM and OP-IMM-32
+  mod _ (rs1 rd imm : ℕ) (small : imm < 4096) where
+    abbrev pub via1 : (ℕ → Option ℕ) → Option Step
+    via1 f = register s rs1 >>=? λ a. f a >>=? λ v. some (dest s (s.pc + 4) rd v)
+
+    itype : (op : Iop)
+        → shown1 rs1 rd (λ a. iop_value op a (sign_extend 12 64 imm))
+          ≡ carry true s (ITYPE imm rs1 rd op)
+    unfolding execute
+    itype op = unary rs1 rd _ λ a h. iop_fits op a _ h (constant_fits imm small)
+
+    shiftiop : (op : Sop)
+        → shown1 rs1 rd (λ a. sop_value op a (imm % 64))
+          ≡ carry true s (SHIFTIOP (imm % 64) rs1 rd op)
+    unfolding execute
+    shiftiop op = unary rs1 rd _ λ a h. sop_fits op a _ h
+
+    either : (o : Option Iop) (q : Option Sop)
+        → via1 (λ a.
+          or_else
+            (apply (λ op. iop_value op a (sign_extend 12 64 imm)) o)
+            (apply (λ op. sop_value op a (imm % 64)) q))
+          ≡ (or_else (apply (ITYPE imm rs1 rd) o) (apply (SHIFTIOP (imm % 64) rs1 rd) q)
+              >>=? carry true s)
+    either (some op) q = itype op
+    either none q = from_option1 rs1 rd (SHIFTIOP (imm % 64) rs1 rd) _ shiftiop q
+
+    pub imm_fields : (g : ℕ)
+        → g < 8
+        → via1 (λ a. immediate g a imm) ≡ (
+            or_else
+              (apply (ITYPE imm rs1 rd) (iop_of g))
+              (apply (SHIFTIOP (imm % 64) rs1 rd) (sop_of (imm / 64) g))
+            >>=? carry true s)
+    imm_fields g h =
+        under rs1 _ _
+          (λ a p. ap (◌>>=? λ v. some (dest s (s.pc + 4) rd v)) (immediates a imm p small g h))
+        ∙ either (iop_of g) (sop_of (imm / 64) g)
+
+    addiw :
+        shown1 rs1 rd (λ a. extend (truncate 32 (add_bits 64 a (sign_extend 12 64 imm))))
+        ≡ carry true s (ADDIW imm rs1 rd)
+    unfolding execute
+    addiw = unary rs1 rd _ λ a _. addiw_fits a _
+
+    shiftiwop : (op : Sopw)
+        → shown1 rs1 rd (λ a. extend (sopw_value op (truncate 32 a) (imm % 32)))
+          ≡ carry true s (SHIFTIWOP (imm % 32) rs1 rd op)
+    unfolding execute
+    shiftiwop op = unary rs1 rd _ λ a h. sopw_fits op (truncate 32 a) _ omega
+
+    pub immw_fields : (f g : ℕ)
+        → g < 8
+        → via1 (λ a. immediate32 f g a imm) ≡ (
+            cond
+              (eqb g 0)
+              (some (ADDIW imm rs1 rd))
+              (apply (SHIFTIWOP (imm % 32) rs1 rd) (sopw_of f g))
+            >>=? carry true s)
+    immw_fields f g h =
+        under rs1 _ _ (λ a p.
+          ap (◌>>=? λ v. some (dest s (s.pc + 4) rd v)) (immediates_word a imm p small f g h))
+        ∙ go (eqb g 0)
+      where
+        go : (t : Bool)
+            → via1 (λ a.
+              cond t
+                (some (extend (truncate 32 (add_bits 64 a (sign_extend 12 64 imm)))))
+                (apply (λ op. extend (sopw_value op (truncate 32 a) (imm % 32))) (sopw_of f g)))
+              ≡ (cond t
+                    (some (ADDIW imm rs1 rd))
+                    (apply (SHIFTIWOP (imm % 32) rs1 rd) (sopw_of f g))
+                  >>=? carry true s)
+        go true = addiw
+        go false = from_option1 rs1 rd (SHIFTIWOP (imm % 32) rs1 rd) _ shiftiwop (sopw_of f g)

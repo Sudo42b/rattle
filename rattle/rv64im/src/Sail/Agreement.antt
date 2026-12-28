@@ -1,0 +1,247 @@
+-- `Machine` decodes and steps as the Sail model does.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from RattleLanguage.Options use ◌>>=◌ as ◌>>=?◌
+from RattleRV64.Machine use
+    State, Step, branch, dest, field, immediate, immediate32, modulus, reduce, register, sext, step,
+    store
+from RattleRV64.Sail.Access use load_fields, loaded, store_fields
+from RattleRV64.Sail.Fits use Fits
+from RattleRV64.Sail.Jumps use auipc, branching, fence, jal, jalr, lui
+from RattleRV64.Sail.Steps use carry, imm_fields, immw_fields, op_fields, word_fields
+from RattleReference.Prelude use if◌then◌else◌
+from SailRV64.Bits use slice
+from SailRV64.Decode use apply, decode_fields, iop_of, or_else, sop_of, sopw_of, when, width_of
+from SailRV64.Encode use split
+from SailRV64.Syntax use ADDIW, FENCE, ITYPE, JALR, LOAD, SHIFTIOP, SHIFTIWOP, STORE
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Logic use ◌≢◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub sail : State → ℕ → Option Step
+sail s w = decode_fields (split w) >>=? carry true s
+
+mod _ (s : State) (fits : Fits s) (inside : s.pc + 4 < modulus) (w : ℕ)
+    (small : w < 4294967296) where
+  low : (k : ℕ) → w % 128 ≡ k → slice w 0 7 ≡ k
+  low k h = omega
+
+  abbrev rd : ℕ
+  rd = field w 7 5
+
+  abbrev rs1 : ℕ
+  rs1 = field w 15 5
+
+  abbrev rs2 : ℕ
+  rs2 = field w 20 5
+
+  abbrev f7 : ℕ
+  f7 = field w 25 7
+
+  abbrev f3 : ℕ
+  f3 = field w 12 3
+
+  abbrev imm : ℕ
+  imm = f7 * 32 + rs2
+
+  imm_is : w / 1048576 ≡ imm
+  imm_is = omega
+
+  abbrev top : ℕ
+  top = f7 * 8192 + rs2 * 256 + rs1 * 8 + f3
+
+  top_is : w / 4096 ≡ top
+  top_is = omega
+
+  op : w % 128 ≡ 0x33 → step s w ≡ sail s w
+  op h = rw (h, low 0x33 h) (op_fields s fits rs2 rs1 rd f7 f3 omega)
+
+  op32 : w % 128 ≡ 0x3b → step s w ≡ sail s w
+  op32 h = rw (h, low 0x3b h) (word_fields s fits rs2 rs1 rd f7 f3 omega)
+
+  load : w % 128 ≡ 0x03 → step s w ≡ sail s w
+  load h = rw (h, low 0x03 h) (go (eqb f3 7) refl)
+    where
+      go : (t : Bool)
+          → eqb f3 7 ≡ t
+          → (if not t
+              then (register s rs1 >>=? λ a.
+                  loaded s fits rd f3 (reduce (a + sext 12 (w / 1048576))))
+              else none)
+            ≡ (when (not t) (LOAD imm rs1 rd (eqb (f3 / 4) 1) (width_of (f3 % 4)))
+                >>=? carry true s)
+      go true _ = refl
+      go false p =
+          let k : f3 < 7 = let q : f3 ≢ 7 = grind in let l : f3 < 8 = omega in omega in
+          ap (λ n. register s rs1 >>=? λ a. loaded s fits rd f3 (reduce (a + sext 12 n))) imm_is
+          ∙ load_fields s fits rd imm rs1 f3 omega k
+
+  save : w % 128 ≡ 0x23 → step s w ≡ sail s w
+  save h = rw (h, low 0x23 h) (go (ltb f3 4) refl)
+    where
+      go : (t : Bool)
+          → ltb f3 4 ≡ t
+          → (if t
+              then (register s rs1 >>=? λ a. register s rs2 >>=? λ v.
+                  store
+                    (record s { pc = s.pc + 4 })
+                    (reduce (a + sext 12 (f7 * 32 + rd)))
+                    (2 ^ f3)
+                    v)
+              else none)
+            ≡ (when t (STORE (f7 * 32 + rd) rs2 rs1 (width_of f3)) >>=? carry true s)
+      go true p = store_fields s fits inside (f7 * 32 + rd) rs2 rs1 f3 omega grind
+      go false _ = refl
+
+  opimm : w % 128 ≡ 0x13 → step s w ≡ sail s w
+  opimm h =
+      rw (h, low 0x13 h)
+        (ap (λ n. register s rs1 >>=? λ a. immediate f3 a n >>=? λ v. some (dest s (s.pc + 4) rd v))
+            imm_is
+          ∙ imm_fields s fits rs1 rd imm omega f3 omega
+          ∙ λ i.
+              or_else (apply (ITYPE imm rs1 rd) (iop_of f3))
+                (apply (SHIFTIOP (count i) rs1 rd) (sop_of (kind i) f3))
+              >>=? carry true s)
+    where
+      count : imm % 64 ≡ f7 % 2 * 32 + rs2
+      count = omega
+
+      kind : imm / 64 ≡ f7 / 2
+      kind = omega
+
+  opimm32 : w % 128 ≡ 0x1b → step s w ≡ sail s w
+  opimm32 h =
+      rw (h, low 0x1b h)
+        (ap
+            (λ n. register s rs1 >>=? λ a.
+              immediate32 f7 f3 a n >>=? λ v. some (dest s (s.pc + 4) rd v))
+            imm_is
+          ∙ immw_fields s fits rs1 rd imm omega f7 f3 omega
+          ∙ λ i.
+              cond (eqb f3 0) (some (ADDIW imm rs1 rd))
+                (apply (SHIFTIWOP (count i) rs1 rd) (sopw_of f7 f3))
+              >>=? carry true s)
+    where
+      count : imm % 32 ≡ rs2
+      count = omega
+
+  upper : w % 128 ≡ 0x37 → step s w ≡ sail s w
+  upper h =
+      rw (h, low 0x37 h)
+        (ap (λ n. some (dest s (s.pc + 4) rd (sext 32 (n * 4096)))) top_is
+          ∙ lui s fits top rd omega)
+
+  upper_pc : w % 128 ≡ 0x17 → step s w ≡ sail s w
+  upper_pc h =
+      rw (h, low 0x17 h)
+        (ap (λ n. some (dest s (s.pc + 4) rd (s.pc + sext 32 (n * 4096)))) top_is
+          ∙ auipc s fits top rd omega)
+
+  jump : w % 128 ≡ 0x6f → step s w ≡ sail s w
+  jump h =
+      rw (h, low 0x6f h)
+        (ap (λ n. some (dest s (s.pc + sext 21 n) rd (s.pc + 4))) offset ∙ jal s fits _ rd omega)
+    where
+      offset :
+          field w 31 1 * 1048576 + field w 12 8 * 4096 + field w 20 1 * 2048 + field w 21 10 * 2
+          ≡ f7 / 64 * 1048576
+            + rs1 * 32768
+            + f3 * 4096
+            + rs2 % 2 * 2048
+            + f7 % 64 * 32
+            + rs2 / 2 * 2
+      offset = omega
+
+  jump_register : w % 128 ≡ 0x67 → step s w ≡ sail s w
+  jump_register h = rw (h, low 0x67 h) (go (eqb f3 0))
+    where
+      go : (t : Bool)
+          → (if t
+              then (register s rs1 >>=? λ a.
+                  some (dest s (reduce (a + sext 12 (w / 1048576)) / 2 * 2) rd (s.pc + 4)))
+              else none)
+            ≡ (when t (JALR imm rs1 rd) >>=? carry true s)
+      go true =
+          ap
+            (λ n.
+              register s rs1 >>=? λ a. some (dest s (reduce (a + sext 12 n) / 2 * 2) rd (s.pc + 4)))
+            imm_is
+          ∙ jalr s fits imm rs1 rd omega
+      go false = refl
+
+  branches : w % 128 ≡ 0x63 → step s w ≡ sail s w
+  branches h =
+      rw (h, low 0x63 h)
+        (ap
+            (λ n. register s rs1 >>=? λ a. register s rs2 >>=? λ b. branch f3 a b >>=? λ take.
+              some (dest s (cond take (s.pc + sext 13 n) (s.pc + 4)) 0 0))
+            offset
+          ∙ branching s fits _ rs2 rs1 f3 omega omega)
+    where
+      offset :
+          field w 31 1 * 4096 + field w 7 1 * 2048 + field w 25 6 * 32 + field w 8 4 * 2
+          ≡ f7 / 64 * 4096 + rd % 2 * 2048 + f7 % 64 * 32 + rd / 2 * 2
+      offset = omega
+
+  order : w % 128 ≡ 0x0f → step s w ≡ sail s w
+  order h = rw (h, low 0x0f h) (go (eqb f3 0))
+    where
+      same : (t : Bool)
+          → (if t then some (dest s (s.pc + 4) 0 0) else none)
+            ≡ cond t (some (dest s (s.pc + 4) 0 0)) none
+      same true = refl
+      same false = refl
+
+      flags : (t u v x : Bool)
+          → v ≡ x
+          → (if t && u && v then some (dest s (s.pc + 4) 0 0) else none)
+            ≡ cond (t && u && x) (some (dest s (s.pc + 4) 0 0)) none
+      flags t u v x e = rw e (same (t && u && x))
+
+      go : (t : Bool)
+          → (if t && eqb rd 0 && eqb rs1 0 && eqb (w / 268435456) 0
+              then some (dest s (s.pc + 4) 0 0)
+              else none)
+            ≡ (when t (FENCE (f7 / 8) (f7 % 8 * 2 + rs2 / 16) (rs2 % 16) rs1 rd) >>=? carry true s)
+      go true =
+          flags (eqb rd 0) (eqb rs1 0) (eqb (w / 268435456) 0) (eqb (f7 / 8) 0)
+            (ap (λ n. eqb n 0) omega)
+          ∙ fence s fits (f7 / 8) (f7 % 8 * 2 + rs2 / 16) (rs2 % 16) rs1 rd
+      go false = refl
+
+  -- `Machine` steps where the model does, but for what `narrower` lists.
+  pub agrees : step s w ≡ sail s w
+  agrees = try 0x33 op λ n0. try 0x3b op32 λ n1. try 0x03 load λ n2. try 0x23 save λ n3.
+      try 0x13 opimm λ n4. try 0x1b opimm32 λ n5. try 0x37 upper λ n6. try 0x17 upper_pc λ n7.
+        try 0x6f jump λ n8. try 0x67 jump_register λ n9.
+          try 0x63 branches
+            λ n10. try 0x0f order λ n11. neither n0 n1 n2 n3 n4 n5 n6 n7 n8 n9 n10 n11
+    where
+      try : (k : ℕ)
+          → (w % 128 ≡ k → step s w ≡ sail s w)
+          → (eqb (w % 128) k ≡ false → step s w ≡ sail s w)
+          → step s w ≡ sail s w
+      try k hit miss = go (eqb (w % 128) k) refl
+        where
+          go : (t : Bool) → eqb (w % 128) k ≡ t → step s w ≡ sail s w
+          go true p = hit grind
+          go false p = miss p
+
+      neither :
+          eqb (w % 128) 0x33 ≡ false
+          → eqb (w % 128) 0x3b ≡ false
+          → eqb (w % 128) 0x03 ≡ false
+          → eqb (w % 128) 0x23 ≡ false
+          → eqb (w % 128) 0x13 ≡ false
+          → eqb (w % 128) 0x1b ≡ false
+          → eqb (w % 128) 0x37 ≡ false
+          → eqb (w % 128) 0x17 ≡ false
+          → eqb (w % 128) 0x6f ≡ false
+          → eqb (w % 128) 0x67 ≡ false
+          → eqb (w % 128) 0x63 ≡ false
+          → eqb (w % 128) 0x0f ≡ false
+          → step s w ≡ sail s w
+      neither n0 n1 n2 n3 n4 n5 n6 n7 n8 n9 n10 n11 =
+          rw (low (w % 128) refl, n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11) refl

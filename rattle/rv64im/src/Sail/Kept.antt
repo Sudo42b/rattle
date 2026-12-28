@@ -1,0 +1,166 @@
+-- A step keeps `Fits`, so it holds in every state that `Machine` reaches.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from RattleLanguage.Options use only_if, ◌>>=◌ as ◌>>=?◌
+from RattleRV64.Assembler use stack_low
+from RattleRV64.Machine use
+    State, Step, advance, branch, byte_at, dest, fetch, field, finisher, halt, immediate,
+    immediate32, load_word, low_word, modulus, next, operation, operation32, preserve_word,
+    put_byte, put_bytes, read_bytes, reduce, register, sext, stack_access, step, store, write,
+    write_bytes
+from RattleRV64.Sail.Access use loaded
+from RattleRV64.Sail.Fits use Each, Fits, change_each, register_fits, write_each
+from RattleRV64.Target use mailbox
+from RattleReference.Prelude use if◌then◌else◌
+from RattleReference.Tries use Trie, at
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+abbrev pub Next : Option Step → Type 0
+Next none = Unit {0}
+Next (some (halt _)) = Unit {0}
+Next (some (next t)) = Fits t
+
+-- A record, so that the outcome can be read off the type
+pub record Kept (o : Option Step) : Type 0 where
+  pub fits : Next o
+
+nowhere : Kept none
+nowhere = record { fits = tt }
+
+after : {A : Type 0} (o : Option A) (f : A → Option Step)
+    → ((v : A) → o ≡ some v → Kept (f v))
+    → Kept (o >>=? f)
+after none f h = nowhere
+after (some v) f h = h v refl
+
+either : (t : Bool) (x y : Option Step) → Kept x → Kept y → Kept (if t then x else y)
+either true x y h _ = h
+either false x y _ h = h
+
+dest_fits : (s : State)
+    → Fits s
+    → (pc rd v : ℕ)
+    → Fits (record s { pc = reduce pc; regs = cond (eqb rd 0) s.regs (write s.regs rd (reduce v)) })
+dest_fits s fits pc rd v = record { regs = go (eqb rd 0); words = fits.words; bytes = fits.bytes }
+  where
+    small : reduce v < modulus
+    small = omega
+
+    go : (t : Bool) → Each (◌< modulus) (cond t s.regs (write s.regs rd (reduce v)))
+    go true = fits.regs
+    go false = write_each _ s.regs fits.regs rd _ small
+
+bytes_kept : (t : Trie ℕ) → Each (◌< 256) t → (k n v : ℕ) → Each (◌< 256) (write_bytes t k n v)
+bytes_kept t h k zero v = h
+bytes_kept t h k (suc n) v =
+    bytes_kept (write t k (v % 256)) (write_each _ t h k _ omega) (suc k) n (v / 256)
+
+put_fits : (s : State) → Fits s → (k n v : ℕ) → Fits (put_bytes s k n v)
+put_fits s fits k zero v = fits
+put_fits s fits k (suc n) v =
+    put_fits (put_byte s k v)
+      (record {
+        regs = fits.regs;
+        words = change_each _ (λ _. []) (λ _ _. tt) 64 s.stack fits.words (k / 8);
+        bytes = write_each _ (preserve_word s k) (preserved (at s.stack (k / 8))) k _ omega;
+      })
+      (suc k) n (v / 256)
+  where
+    preserved : (l : List ℕ)
+        → Each (◌< 256) (elim l [ [] ↦ s.partial | x ∷ _ ↦ write_bytes s.partial (k / 8 * 8) 8 x ])
+    preserved [] = fits.bytes
+    preserved (x ∷ _) = bytes_kept s.partial fits.bytes _ 8 x
+
+finished : (v : ℕ) → Kept (finisher v)
+finished v = either (eqb v 0x5555) (some (halt 0)) _ (record { fits = tt }) (go _)
+  where
+    go : (t : Bool) → Kept (only_if t (halt (v / 65536)))
+    go true = record { fits = tt }
+    go false = nowhere
+
+store_fits : (s : State) → Fits s → (a n v : ℕ) → v < modulus → Kept (store s a n v)
+store_fits s fits a n v small =
+    either (stack_access s a n n)
+      (some (next (
+          if eqb n 8
+          then record s { stack = write s.stack ((a - stack_low) / 8) v }
+          else put_bytes s (a - stack_low) n v)))
+      _ (record { fits = go (eqb n 8) })
+      (after (only_if (eqb n 4 && eqb a 0x100000) (low_word v)) finisher λ x _. finished x)
+  where
+    go : (t : Bool)
+        → Fits (
+            if t
+            then record s { stack = write s.stack ((a - stack_low) / 8) v }
+            else put_bytes s (a - stack_low) n v)
+    go true = record {
+      regs = fits.regs;
+      words = write_each _ s.stack fits.words ((a - stack_low) / 8) v small;
+      bytes = fits.bytes;
+    }
+    go false = put_fits s fits (a - stack_low) n v
+
+pub step_fits : (s : State) → Fits s → (w : ℕ) → Kept (step s w)
+step_fits s fits w =
+    let op = w % 128 in
+    let f = field w 25 7 in
+    let g = field w 12 3 in
+    let n = w / 1048576 in
+    let rd = field w 7 5 in
+    either (eqb op 0x37) _ _ (d _ rd (sext 32 (w / 4096 * 4096))) (
+      either (eqb op 0x17) _ _ (d _ rd (s.pc + sext 32 (w / 4096 * 4096))) (
+        either
+          (eqb op 0x0f
+            && eqb g 0
+            && eqb (field w 7 5) 0
+            && eqb (field w 15 5) 0
+            && eqb (w / 268435456) 0)
+          _ _ (d _ 0 0)
+          (either (eqb op 0x33) _ _ (two λ a b. put (λ v. v) (operation f g a b)) (
+            either (eqb op 0x13) _ _ (one λ a. put (λ v. v) (immediate g a n)) (
+              either (eqb op 0x3b) _ _ (two λ a b. put (λ v. v) (operation32 f g a b)) (
+                either (eqb op 0x1b) _ _ (one λ a. put (λ v. v) (immediate32 f g a n)) (
+                  either (eqb op 0x03 && not (eqb g 7)) _ _
+                    (one λ a. loads g (reduce (a + sext 12 n)))
+                    (either (eqb op 0x23 && ltb g 4) _ _
+                      (one λ a. after (register s (field w 20 5)) _ λ b h.
+                        store_fits (record s { pc = s.pc + 4 })
+                          (record { regs = fits.regs; words = fits.words; bytes = fits.bytes })
+                          (reduce (a + sext 12 (f * 32 + field w 7 5))) (2 ^ g) b
+                          (register_fits s fits _ b h))
+                      (either (eqb op 0x63) _ _ (two λ a b. after (branch g a b) _ λ v _. d _ 0 0) (
+                        either (eqb op 0x6f) _ _ (d _ rd (s.pc + 4)) (
+                          either (eqb op 0x67 && eqb g 0) _ _ (one λ a. d _ rd (s.pc + 4))
+                            nowhere)))))))))))
+  where
+    d : (pc rd v : ℕ) → Kept (some (dest s pc rd v))
+    d pc rd v = record { fits = dest_fits s fits pc rd v }
+
+    put : {pc : ℕ} (f : ℕ → ℕ) (o : Option ℕ)
+        → Kept (o >>=? λ v. some (dest s pc (field w 7 5) (f v)))
+    put f o = after o _ λ v _. d _ (field w 7 5) (f v)
+
+    one : {f : ℕ → Option Step} → ((a : ℕ) → Kept (f a)) → Kept (register s (field w 15 5) >>=? f)
+    one h = after (register s (field w 15 5)) _ λ a _. h a
+
+    two : {f : ℕ → ℕ → Option Step}
+        → ((a b : ℕ) → Kept (f a b))
+        → Kept (register s (field w 15 5) >>=? λ a. register s (field w 20 5) >>=? f a)
+    two h = one λ a. after (register s (field w 20 5)) _ λ b _. h a b
+
+    loads : (g a : ℕ) → Kept (loaded s fits (field w 7 5) g a)
+    loads g a =
+        let size = 2 ^ (g % 4) in
+        let extend = λ (v : ℕ). cond (leb 3 g) v (sext (size * 8) v) in
+        either (eqb a mailbox && (eqb g 4 || eqb g 2 || eqb g 3)) _ _
+          (put (λ x. extend (x % 2 ^ (size * 8))) s.initial.input)
+          (either (not (stack_access s a size size)) _ _ nowhere (
+            either (eqb g 3) _ _ (put (λ v. v) (load_word s (a - stack_low))) (
+              either (eqb g 4) _ _ (put (λ v. v) (byte_at s (a - stack_low)))
+                (put extend (read_bytes s (a - stack_low) size)))))
+
+pub advance_fits : (image : List ℕ) (s : State) → Fits s → Kept (advance image s)
+advance_fits image s fits = after (fetch image s.pc) _ λ w _. step_fits s fits w

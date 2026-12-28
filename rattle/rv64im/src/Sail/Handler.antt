@@ -1,0 +1,68 @@
+-- What `Machine` answers to the requests of a program of the Sail model.
+-- Sail leaves the registers and the memory to the machine, so this part is
+-- not from Sail: it answers with `Machine`'s own registers, stack, mailbox and
+-- finisher. That those behave as memory should is not proved here.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌-◌, ◌^◌
+from RattleLanguage.Options use ◌>>=◌ as ◌>>=?◌
+from RattleRV64.Assembler use stack_low
+use RattleRV64.Machine as Machine
+from RattleRV64.Machine use
+    State, Step, finisher, halt, load_word, next, put_bytes, read_bytes, register, stack_access,
+    write
+from RattleRV64.Target use mailbox
+from SailRV64.Bits use add_bits
+from SailRV64.Execute use execute
+from SailRV64.Program use
+    Program, ask, barrier, fetch, read_memory, read_next_pc, read_pc, read_reg, request, ret, stop,
+    write_memory, write_next_pc, write_pc, write_reg, ◌>>=◌
+from SailRV64.Syntax use Instruction
+from native.Bool use eqb
+from std.Bool use Bool, cond, true, ◌&&◌
+from std.List use List
+from std.Option use Option, map, none, some
+
+-- The stack, and the word that the loader leaves in the mailbox
+abbrev pub load : State → (address bytes : ℕ) → Option ℕ
+load s a n = cond (eqb a mailbox) (cond (eqb n 2) none (map (◌% 2 ^ (n * 8)) s.initial.input)) (
+    cond (stack_access s a n n)
+      (cond (eqb n 8) (load_word s (a - stack_low)) (read_bytes s (a - stack_low) n)) none)
+
+-- The stack, and the finisher, which stops the machine
+abbrev pub save : State → (address bytes value : ℕ) → Option Step
+save s a n v =
+    cond (stack_access s a n n)
+      (some (next (
+          cond (eqb n 8)
+            (record s { stack = write s.stack ((a - stack_low) Prim.Native.Nat./ 8) v })
+            (put_bytes s (a - stack_low) n v))))
+      (cond (eqb n 4 && eqb a 0x100000) (finisher v) none)
+
+abbrev pub saved : Option Step → (State → Option Step) → Option Step
+saved none _ = none
+saved (some (next s)) k = k s
+saved (some (halt status)) _ = some (halt status)
+
+-- `later` is the next PC. A trap ends the run without a result, as it does in
+-- `Machine`; so does a register that nothing has set.
+abbrev pub run : {A : Type 0} → List ℕ → Program A → State → (later : ℕ) → Option Step
+run _ (ret _) s _ = some (next s)
+run _ (stop _) _ _ = none
+run image (ask (read_reg r) k) s later = register s r >>=? λ v. run image (k v) s later
+run image (ask (write_reg r v) k) s later =
+    run image (k tt) (record s { regs = write s.regs r v }) later
+run image (ask read_pc k) s later = run image (k s.pc) s later
+run image (ask read_next_pc k) s later = run image (k later) s later
+run image (ask (write_pc v) k) s later = run image (k tt) (record s { pc = v }) later
+run image (ask (write_next_pc v) k) s _ = run image (k tt) s v
+run image (ask (fetch a) k) s later = run image (k (Machine.fetch image a)) s later
+run image (ask (read_memory a n) k) s later = run image (k (load s a n)) s later
+run image (ask (write_memory a n v) k) s later =
+    saved (save s a n v) λ t. run image (k true) t later
+run image (ask (barrier _ _) k) s later = run image (k tt) s later
+
+-- What `step` of the Sail model does once a word is decoded
+abbrev pub perform : (zca : Bool) → Instruction → State → Option Step
+perform zca i s =
+    run std.List.[]
+      (execute zca i >>= λ _. do later ← request read_next_pc; request (write_pc later)) s
+      (add_bits 64 s.pc 4)
