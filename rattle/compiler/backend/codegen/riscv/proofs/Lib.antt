@@ -304,6 +304,37 @@ saturation-clamp-returns known = both known.nearest_end.ensures.value (
     both known.is_outside.ensures.value
       (both known.choose.ensures.value known.narrow.ensures.value))
 
+pub bits-rotate-returns : goal.bits-rotate-returns-goal
+bits-rotate-returns known =
+    let is_width = known.width-width.ensures.value in
+    let is_unused : known.saturating_sub-unused.result ≡ 64 - width (int_ty_of known.args.own) =
+      known.saturating_sub-unused.ensures.value ∙ ap (λ n. 64 - n) is_width in
+    let code =
+      both
+        (both
+          (both
+            (both
+              (both
+                (both (both known.emit.ensures.value known.emit-2.ensures.value)
+                  known.mask_amount.ensures.value)
+                known.emit-3.ensures.value)
+              known.emit-4.ensures.value)
+            known.emit-5.ensures.value)
+          known.emit-6.ensures.value)
+        known.emit-7.ensures.value in
+    rw (is_unused, is_width) at code
+
+pub bits-move_bits-returns : goal.bits-move_bits-returns-goal
+bits-move_bits-returns known = elim known.match-op.branch [
+  | inl way ↦
+      let narrowed = rw way.out-is at known.narrow.ensures.value in
+      rw way.in-RotateRight.is (both way.rotate.ensures.value narrowed)
+  | inr way ↦
+      let narrowed = rw way.out-is at known.narrow.ensures.value in
+      rw way.in-RotateLeft.is
+        (both way.emit.ensures.value (both way.rotate-in-RotateLeft.ensures.value narrowed))
+]
+
 pub statement-saturate-returns-2 : goal.statement-saturate-returns-2-goal
 statement-saturate-returns-2 known =
     let signs = known.is_signed-signed.ensures.value in

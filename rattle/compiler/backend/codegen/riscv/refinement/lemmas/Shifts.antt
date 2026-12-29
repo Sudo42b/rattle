@@ -26,7 +26,7 @@ from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ## Amounts
 
-masks : (ty : IntTy) (n : ℕ) → is_short ty ≡ true → bit_and n (width ty - 1) ≡ n % width ty
+pub masks : (ty : IntTy) (n : ℕ) → is_short ty ≡ true → bit_and n (width ty - 1) ≡ n % width ty
 masks u8 n _ = native.Bits.bit_and-two-pow-sub-one 3 n
 masks i8 n _ = native.Bits.bit_and-two-pow-sub-one 3 n
 masks u16 n _ = native.Bits.bit_and-two-pow-sub-one 4 n

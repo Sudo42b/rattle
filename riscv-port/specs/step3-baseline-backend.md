@@ -1,6 +1,6 @@
 # 3단계: baseline 생성기를 RISC-V로 포팅
 
-상태: **진행 중** (3.1~3.4와 조각 1a, 1b, 1c-1, 1c-2의 포화 연산 완료, 다음은 1c-2의 회전). 선행 조건인 2단계는 2026-12-27에 끝났다. 브랜치: `rv64-embedded`.
+상태: **진행 중** (3.1~3.4와 조각 1a, 1b, 1c-1, 1c-2의 포화 연산과 회전 완료, 다음은 1c-2의 비트 세기). 선행 조건인 2단계는 2026-12-27에 끝났다. 브랜치: `rv64-embedded`.
 
 ## 목표
 
@@ -49,7 +49,7 @@ MIR을 rv64 기계어로 내리는 baseline 생성기를 만들고, x86 baseline
 
 | 조각 | 범위 |
 |---|---|
-| 1 | 제네릭이 없는 정수 함수. 1a(완료, `logs/step3b-riscv-integers.md`)는 대입과 `return`만 있는 직선 코드, 1b는 분기(완료, `logs/step3b-riscv-branches.md`)와 반복(완료, `logs/step3b-riscv-loops.md`), 1c는 나머지 정수 연산과 변환. 1c-1(완료, `logs/step3b-riscv-operators.md`)은 나눗셈, 시프트, `min`·`max`, NAND, `three_way`, 단항 연산, `bool` 연산, 변환이고, 1c-2는 포화 연산과 변환(완료, `logs/step3b-riscv-saturation.md`), 회전, 비트 세기, 바이트·비트 뒤집기, `bit_deposit`·`bit_extract`, `carryless_mul` |
+| 1 | 제네릭이 없는 정수 함수. 1a(완료, `logs/step3b-riscv-integers.md`)는 대입과 `return`만 있는 직선 코드, 1b는 분기(완료, `logs/step3b-riscv-branches.md`)와 반복(완료, `logs/step3b-riscv-loops.md`), 1c는 나머지 정수 연산과 변환. 1c-1(완료, `logs/step3b-riscv-operators.md`)은 나눗셈, 시프트, `min`·`max`, NAND, `three_way`, 단항 연산, `bool` 연산, 변환이고, 1c-2는 포화 연산과 변환(완료, `logs/step3b-riscv-saturation.md`), 회전(완료, `logs/step3b-riscv-rotations.md`), 비트 세기, 바이트·비트 뒤집기, `bit_deposit`·`bit_extract`, `carryless_mul` |
 | 2 | 구조체와 포인터 접근 |
 | 3 이후 | 호출(라벨과 재배치 포함), 제네릭 표 등. 순서는 미정 |
 
@@ -96,6 +96,12 @@ vault 조회 (2026-12-30): 첫 검색은 도구 오류로 실패했고, 두 번�
 - 포화 나머지는 `strict`와 코드가 같다.
 - `bool`에서 오는 포화 변환은 MIR에 뜻이 없으므로 거절한다.
 - 임시 레지스터 `t3`, `t4`가 늘었다. 지역 변수는 스택에 있어서 충돌하지 않는다.
+
+### 회전의 코드 (2026-12-30)
+
+- RV64IM에는 회전 명령이 없다. 타입의 비트만 남긴 수를 오른쪽으로 `r`, 왼쪽으로 `w - r`만큼 옮겨 더한다(`w`는 타입의 폭, `r`은 `w`로 나눈 나머지).
+- `r`이 0이고 `w`가 64이면 왼쪽으로 64만큼 옮겨야 하는데 `sll`은 하위 6비트만 본다. 그래서 1만큼 먼저 옮기고 `w - 1 - r`만큼 더 옮긴다. 명령이 하나 늘지만 증명에서 경우를 나눌 필요가 없다.
+- 왼쪽 회전은 양의 부호를 바꾼 오른쪽 회전이다. MIR의 정의와 같은 모양이다.
 
 ## 범위 결정 (2026-12-28)
 

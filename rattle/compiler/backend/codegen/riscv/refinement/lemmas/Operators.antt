@@ -12,10 +12,12 @@ from Rattle.riscv_assembler.specs.Machine use
     CanExecute, Core, access_of, destination, execute, read, set
 from Rattle.riscv_refinement.specs.Code use
     add_exactly, choose, div_exactly, divide, flip, leave_rest, less, mask_amount, mul_exactly,
-    narrow, operate, shift_down, sub_exactly
+    narrow, operate, rotate, shift_down, sub_exactly
 from Rattle.riscv_refinement.specs.Lemmas.Results use
     divide_is_plain, least_result, left_result, most_result, nand_result, narrow_is_plain,
     order_result, quotient_result, rest_is_plain, rest_result, right_is_plain, right_result
+use Rattle.riscv_refinement.specs.Lemmas.Rotations
+from Rattle.riscv_refinement.specs.Lemmas.Rotations use rotate_is_plain
 from Rattle.riscv_refinement.specs.Lemmas.Runs use
     HasRest, HasRoom, InFrame, Runs, StaysIn, computes
 from Rattle.riscv_refinement.specs.Lemmas.Saturated use
@@ -26,10 +28,10 @@ use Rattle.riscv_refinement.specs.Lemmas.Words
 from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, wide, word_of
 from RattleFunction.Processor use Image
 from RattleIntegers.Integer use
-    eqb_ℤ, floor_div, leb_ℤ, ltb_ℤ, modulo, negsuc, pos, ℤ, ◌%ℤ◌, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌/ℤ◌
+    eqb_ℤ, floor_div, leb_ℤ, ltb_ℤ, modulo, neg_ℤ, negsuc, pos, ℤ, ◌%ℤ◌, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌/ℤ◌
 from RattleLanguage.Bytes use range
 from RattleLanguage.Operators use
-    bitwise, clamp, int_binary, int_result, is_shift, ordering, quotient, shift, wrap
+    bitwise, clamp, int_binary, int_result, is_shift, ordering, quotient, rotated, shift, wrap
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLanguage.Proofs.Value use to_bits-from_bits, to_bits-lt
 from RattleLanguage.Syntax use
@@ -365,8 +367,18 @@ mod _ {image : Image} {over : ℕ}
         by_op (shl any_nan) _ never _ = absurd (none-ne-some code never)
         by_op (shr saturating) _ never _ = absurd (none-ne-some code never)
         by_op (shr any_nan) _ never _ = absurd (none-ne-some code never)
-        by_op rotate_left _ never _ = absurd (none-ne-some code never)
-        by_op rotate_right _ never _ = absurd (none-ne-some code never)
+        by_op rotate_left _ is found =
+            straight (Reg Sub T1 Zero T1 ∷ (rotate own ++ narrow own)) rest value
+              (rotate_is_plain own) (coded rest is has) frame
+              (Rotations.to_left own short a s in_t0 other short_other n in_t1
+                ∙ ap word_of (some-injective (rotated own a (neg_ℤ n)) value found))
+              next
+        by_op rotate_right _ is found =
+            straight (rotate own ++ narrow own) rest value (rotate_is_plain own) (coded rest is has)
+              frame
+              (Rotations.to_right own short a s in_t0 other short_other n in_t1
+                ∙ ap word_of (some-injective (rotated own a n) value found))
+              next
         by_op _ never _ _ = absurd (cc only never)
 
     abbrev Code : Instruction → (rest : List Instruction) → ℕ → Type 0
@@ -514,6 +526,12 @@ mod _ {image : Image} {over : ℕ}
     operates (shl wrapping) value code rest is found has frame loaded next =
         shifts_by (shl wrapping) own b value code rest refl short is found has frame loaded.0
           loaded.1 next
+    operates rotate_left value code rest is found has frame loaded next =
+        shifts_by rotate_left own b value code rest refl short is found has frame loaded.0 loaded.1
+          next
+    operates rotate_right value code rest is found has frame loaded next =
+        shifts_by rotate_right own b value code rest refl short is found has frame loaded.0 loaded.1
+          next
     operates (shr strict) value code rest is found has frame loaded next =
         shifts_by (shr strict) own b value code rest refl short is found has frame loaded.0 loaded.1
           next

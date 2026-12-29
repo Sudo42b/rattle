@@ -1,0 +1,261 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A rotation is a sum of two shifts.
+
+use Prim.Native.Nat as N
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.riscv_assembler.specs.Instructions use Reg, Sub, T0, T1, Zero
+from Rattle.riscv_assembler.specs.Machine use Core, execute, read
+from Rattle.riscv_refinement.specs.Code use narrow, rotate
+from Rattle.riscv_refinement.specs.Lemmas.Results use masks, narrow_is_plain, narrows_to
+use Rattle.riscv_refinement.specs.Lemmas.Shifts
+from Rattle.riscv_refinement.specs.Lemmas.Shifts use amount_is, amount_small, width_small
+from Rattle.riscv_refinement.specs.Lemmas.Straight use are_plain, finish
+use Rattle.riscv_refinement.specs.Lemmas.Words
+from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, wide, word_of
+from RattleIntegers.Integer use modulo, neg_ℤ, ℤ
+from RattleIntegers.Proofs.Modulo use modulo-neg
+from RattleLanguage.Bits use bit_at, from_places, rotated_right
+from RattleLanguage.Operators use rotated
+from RattleLanguage.Proofs.Value use to_bits-from_bits, to_bits-lt
+from RattleLanguage.Syntax use IntTy, i128, u128
+from RattleLanguage.Value use from_bits, to_bits, width
+from SailRV64.Bits use add_bits, shift_left, shift_right, sign_extend, slice, sub_bits
+from SailRV64.Execute use iop_value, rop_value, sop_value
+use SailRV64.Syntax
+use native.Bits
+from native.Bits use
+    test_bit, test_bit-div-two-pow, test_bit-mul-two-pow-add_of_le, test_bit-mul-two-pow-add_of_lt,
+    test_bit_def, two-pow-pos
+from native.Bool use eqb, ltb
+use native.Nat
+from native.Nat use
+    div-add-mod, div-div-eq-div-mul, mod-eq-sub-mod, mod-eq_of_lt, mul-add-div_right, mul_assoc,
+    pow-add, pow-suc
+from std.Bool use Bool, cond, false, true
+from std.List use ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Places
+
+next_bit : (n unit : ℕ) → 0 < unit → cond (eqb (n / unit % 2) 1) unit 0 + n % unit ≡ n % (unit * 2)
+next_bit n unit is_positive = grind_qf (div-div-eq-div-mul n unit 2,
+    ap (λ it. unit * it) (div-add-mod (n / unit) 2), div-add-mod n unit, div-add-mod n (unit * 2))
+
+-- The number whose bits are those of `n`
+pub from_own_bits : (count n : ℕ) (is_set : ℕ → Bool)
+    → ((place : ℕ) → place < count → is_set place ≡ bit_at n place)
+    → from_places count is_set ≡ n % 2 ^ count
+from_own_bits zero _ _ _ = omega
+from_own_bits (suc count) n is_set same =
+    ap (λ top. cond top (2 ^ count) 0 + from_places count is_set) (same count omega)
+    ∙ ap (λ rest. cond (bit_at n count) (2 ^ count) 0 + rest)
+        (from_own_bits count n is_set λ place below. same place omega)
+    ∙ next_bit n (2 ^ count) (two-pow-pos count)
+    ∙ ap (λ unit. n % unit) (sym (pow-suc 2 count))
+
+doubled_bit : (count x place : ℕ) (is_low : Bool)
+    → ltb place count ≡ is_low
+    → x < 2 ^ count
+    → place < count + count
+    → test_bit (x * 2 ^ count + x) place ≡ test_bit x (place % count)
+doubled_bit count x place true is_low _ _ =
+    let below : place < count = grind_qf only is_low in
+    test_bit-mul-two-pow-add_of_lt count x x place below
+    ∙ ap (test_bit x) (sym (mod-eq_of_lt below))
+doubled_bit count x place false is_high small near =
+    let past : count ≤ place = grind_qf only is_high in
+    test_bit-mul-two-pow-add_of_le count x x place small past
+    ∙ ap (test_bit x) (sym (mod-eq-sub-mod past ∙ mod-eq_of_lt (omega only (past, near))))
+
+by_window : (count x amount : ℕ)
+    → x < 2 ^ count
+    → amount ≤ count
+    → rotated_right count x amount ≡ (x * 2 ^ count + x) / 2 ^ amount % 2 ^ count
+by_window count x amount small short =
+    let doubled = x * 2 ^ count + x in
+    from_own_bits count (doubled / 2 ^ amount) (λ place. bit_at x ((place + amount) % count))
+      λ place inside.
+        let swapped : place + amount ≡ amount + place = omega only in
+        sym (test_bit_def x ((place + amount) % count))
+        ∙ ap (λ it. test_bit x (it % count)) swapped
+        ∙ sym (
+            test_bit-div-two-pow amount doubled place
+            ∙ doubled_bit count x (amount + place) _ refl small (omega only (short, inside)))
+        ∙ test_bit_def (doubled / 2 ^ amount) place
+
+in_parts : (count x left right : ℕ)
+    → x < 2 ^ count
+    → left + right ≡ count
+    → rotated_right count x right ≡ (x * 2 ^ left + x / 2 ^ right) % 2 ^ count
+in_parts count x left right small whole =
+    let split : x * 2 ^ count ≡ x * 2 ^ left * 2 ^ right =
+      ap (λ it. x * it) (ap (λ it. 2 ^ it) (sym whole) ∙ pow-add 2 left right)
+      ∙ sym (mul_assoc x (2 ^ left) (2 ^ right)) in
+    by_window count x right small (omega only whole)
+    ∙ ap (λ it. it % 2 ^ count)
+        (ap (λ it. (it + x) / 2 ^ right) split
+          ∙ mul-add-div_right (two-pow-pos right) (x * 2 ^ left) x)
+
+pub rotated_small :
+    (count x amount : ℕ) → x < 2 ^ count → amount ≤ count → rotated_right count x amount < 2 ^ count
+rotated_small count x amount small short =
+    subst (λ n. n < 2 ^ count) (sym (by_window count x amount small short))
+      (native.Nat.mod-lt _ (two-pow-pos count))
+
+-- ## Words
+
+-- The bits of a word that are the type's
+cleared : (own : IntTy) (n : ℕ)
+    → is_short own ≡ true
+    → n < 2 ^ 64
+    → shift_right (shift_left 64 n (64 - width own)) (64 - width own) ≡ n % 2 ^ width own
+unfolding shift_left shift_right
+cleared u128 _ never _ = absurd (cc only never)
+cleared i128 _ never _ = absurd (cc only never)
+cleared _ n _ small = omega
+
+-- What is left of the width after 1 and the amount
+rest_of : (own : IntTy) (r : ℕ)
+    → is_short own ≡ true
+    → r < width own
+    → N.bit_xor r (width own - 1) ≡ width own - 1 - r
+rest_of u128 _ never _ = absurd (cc only never)
+rest_of i128 _ never _ = absurd (cc only never)
+rest_of own r short small =
+    let both : N.bit_and r (width own - 1) ≡ r = Shifts.masks own r short ∙ mod-eq_of_lt small in
+    let sum : N.bit_xor r (width own - 1) + 2 * r ≡ r + (width own - 1) =
+      rw both at (native.Bits.bit_xor-add-bit_and r (width own - 1)) in
+    omega only (sum, small)
+
+complements : (own : IntTy) (n : ℕ)
+    → is_short own ≡ true
+    → iop_value SailRV64.Syntax.XORI n (sign_extend 12 64 (width own - 1))
+      ≡ N.bit_xor n (width own - 1)
+unfolding iop_value sign_extend
+complements u128 _ never = absurd (cc only never)
+complements i128 _ never = absurd (cc only never)
+complements _ _ _ = refl
+
+low_of :
+    (own : IntTy) (n : ℕ) → is_short own ≡ true → n % 2 ^ 64 % 2 ^ width own ≡ n % 2 ^ width own
+low_of u128 _ never = absurd (cc only never)
+low_of i128 _ never = absurd (cc only never)
+low_of _ n _ = omega
+
+-- The sum of the shifted numbers
+turned : (z r left : ℕ) → ℕ
+turned z r left =
+    add_bits 64 (shift_left 64 (shift_left 64 z 1) (slice left 0 6)) (shift_right z (slice r 0 6))
+
+turned_low : (own : IntTy) (z r : ℕ)
+    → is_short own ≡ true
+    → z < 2 ^ width own
+    → r < width own
+    → (turned z r (width own - 1 - r) < 2 ^ 64)
+      × (turned z r (width own - 1 - r) % 2 ^ width own ≡ rotated_right (width own) z r)
+unfolding turned add_bits shift_left shift_right
+turned_low own z r short small_z small_r =
+    let w = width own in
+    let m = 2 ^ w in
+    let left = w - 1 - r in
+    let fits_word : w ≤ 64 = width_small own short in
+    let same_left : left / 2 ^ 0 % 2 ^ 6 ≡ left = omega only (small_r, fits_word) in
+    let same_r : r / 2 ^ 0 % 2 ^ 6 ≡ r = omega only (small_r, fits_word) in
+    let whole : z * 2 ^ 1 * 2 ^ left ≡ z * 2 ^ (w - r) =
+      mul_assoc z (2 ^ 1) (2 ^ left)
+      ∙ ap (λ p. z * p)
+          (sym (pow-add 2 1 left) ∙ ap (λ e. 2 ^ e) {y = w - r} (omega only small_r)) in
+    let q = z / 2 ^ r in
+    let shifted : z * 2 ^ 1 % 2 ^ 64 * 2 ^ left % 2 ^ 64 % m ≡ z * 2 ^ (w - r) % m =
+      low_of own (z * 2 ^ 1 % 2 ^ 64 * 2 ^ left) short
+      ∙ native.Nat.mul-mod (z * 2 ^ 1 % 2 ^ 64) (2 ^ left) m
+      ∙ ap (λ p. p * (2 ^ left % m) % m) (low_of own (z * 2 ^ 1) short)
+      ∙ sym (native.Nat.mul-mod (z * 2 ^ 1) (2 ^ left) m)
+      ∙ ap (λ p. p % m) whole in
+    rw (same_left, same_r) (omega,
+        low_of own (z * 2 ^ 1 % 2 ^ 64 * 2 ^ left % 2 ^ 64 + q) short
+          ∙ native.Nat.add-mod (z * 2 ^ 1 % 2 ^ 64 * 2 ^ left % 2 ^ 64) q m
+          ∙ ap (λ p. (p + q % m) % m) shifted
+          ∙ sym (native.Nat.add-mod (z * 2 ^ (w - r)) q m)
+          ∙ sym (in_parts w z (w - r) r small_z (omega only small_r)))
+
+low_opposite : (own : IntTy) (n : ℕ)
+    → is_short own ≡ true
+    → n < 2 ^ 64
+    → sub_bits 64 0 n % width own ≡ (width own - n % width own) % width own
+unfolding sub_bits
+low_opposite u128 _ never _ = absurd (cc only never)
+low_opposite i128 _ never _ = absurd (cc only never)
+low_opposite _ n _ small = omega
+
+-- An amount to the left is its opposite to the right.
+opposite : (own other : IntTy) (b : ℤ)
+    → is_short own ≡ true
+    → is_short other ≡ true
+    → N.bit_and (sub_bits 64 0 (wide other (to_bits other b))) (width own - 1)
+      ≡ modulo (neg_ℤ b) (width own)
+opposite own other b short short_other =
+    let y = wide other (to_bits other b) in
+    let low : y % width own ≡ modulo b (width own) =
+      sym (Shifts.masks own y short) ∙ amount_is own other b short short_other in
+    Shifts.masks own (sub_bits 64 0 y) short
+    ∙ low_opposite own y short (Words.word_small other short_other b b b)
+    ∙ ap (λ n. (width own - n) % width own) low
+    ∙ sym (modulo-neg (width own) (omega (amount_small own b short)) b)
+
+mod _ (own : IntTy) (short : is_short own ≡ true) (a : ℤ) (s : Core)
+    (is_x : read T0 s ≡ wide own (to_bits own a)) (amount : ℤ)
+    (is_amount : N.bit_and (read T1 s) (width own - 1) ≡ modulo amount (width own)) where
+  pub rotated_result :
+      read T0 (finish (rotate own ++ narrow own) s) ≡ word_of (rotated own a amount)
+  unfolding turned rop_value sop_value
+  rotated_result =
+      let w = width own in
+      let x = wide own (to_bits own a) in
+      let z = to_bits own a in
+      let r = modulo amount w in
+      let small_r : r < w = amount_small own amount short in
+      let is_z : shift_right (shift_left 64 (read T0 s) (64 - w)) (64 - w) ≡ z =
+        ap (λ n. shift_right (shift_left 64 n (64 - w)) (64 - w)) is_x
+        ∙ cleared own x short (Words.word_small own short a a a)
+        ∙ Words.word_low own short a a a in
+      let masked = iop_value SailRV64.Syntax.ANDI (read T1 s) (sign_extend 12 64 (w - 1)) in
+      let is_r : masked ≡ r = masks own (read T1 s) short ∙ is_amount in
+      let up = iop_value SailRV64.Syntax.XORI masked (sign_extend 12 64 (w - 1)) in
+      let is_left : up ≡ w - 1 - r =
+        ap (λ n. iop_value SailRV64.Syntax.XORI n (sign_extend 12 64 (w - 1))) is_r
+        ∙ complements own r short
+        ∙ rest_of own r short small_r in
+      let sum = λ (c left right : ℕ).
+        add_bits 64 (shift_left 64 (shift_left 64 c 1) (slice left 0 6))
+          (shift_right c (slice right 0 6)) in
+      let is_low = turned_low own z r short (to_bits-lt own a) small_r in
+      let result = rotated_right w z r in
+      let is_result : to_bits own (from_bits own result) ≡ result =
+        to_bits-from_bits own result
+          (rotated_small w z r (to_bits-lt own a) (omega only small_r)) in
+      narrows_to own (finish (rotate own) s) (turned z r (w - 1 - r)) _ short
+        (ap (λ c. sum c up masked) is_z ∙ ap₂ (sum z) is_left is_r)
+        (is_low.0, is_low.1 ∙ sym is_result)
+
+mod _ (own : IntTy) (short : is_short own ≡ true) (a : ℤ) (s : Core)
+    (is_x : read T0 s ≡ wide own (to_bits own a)) (other : IntTy)
+    (short_other : is_short other ≡ true) (b : ℤ)
+    (is_y : read T1 s ≡ wide other (to_bits other b)) where
+  pub to_right : read T0 (finish (rotate own ++ narrow own) s) ≡ word_of (rotated own a b)
+  to_right =
+      rotated_result own short a s is_x b
+        (ap (λ n. N.bit_and n (width own - 1)) is_y ∙ amount_is own other b short short_other)
+
+  pub to_left :
+      read T0 (finish (Reg Sub T1 Zero T1 ∷ (rotate own ++ narrow own)) s)
+      ≡ word_of (rotated own a (neg_ℤ b))
+  unfolding rop_value
+  to_left = rotated_result own short a (execute (Reg Sub T1 Zero T1) 0 s) is_x (neg_ℤ b) (
+      ap (λ n. N.bit_and (sub_bits 64 0 n) (width own - 1)) is_y
+      ∙ opposite own other b short short_other)
+
+pub rotate_is_plain : (own : IntTy) → are_plain (rotate own ++ narrow own) ≡ true
+rotate_is_plain own = narrow_is_plain own

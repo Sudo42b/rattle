@@ -33,9 +33,9 @@ from RattleLanguage.Syntax use
     Arms, BinaryOp, Body, Function, Generics, IntTy, Local, Operand, Rvalue, Statement, Ty, UnaryOp,
     abs, add, arm, assign, binary, bit_and, bit_nand, bit_or, bit_xor, block, cast, constant, copy,
     div, eq, exit, float, ge, gt, i128, i16, i32, i64, i8, int, isize, le, local_types, loop, lt,
-    max, maybe_nan, min, mul, ne, neg, operand, otherwise, rem, return, saturating, saturating_cast,
-    shl, shr, skip, strict, sub, switch, three_way, truncating_cast, u128, u16, u32, u64, u8, unary,
-    unreachable, usize, wrapping, ◌⨾◌
+    max, maybe_nan, min, mul, ne, neg, operand, otherwise, rem, return, rotate_left, rotate_right,
+    saturating, saturating_cast, shl, shr, skip, strict, sub, switch, three_way, truncating_cast,
+    u128, u16, u32, u64, u8, unary, unreachable, usize, wrapping, ◌⨾◌
 from RattleLanguage.Types use scalar
 from RattleLanguage.Value use is_signed, width
 from RattleTables.Requests use Needs
@@ -202,6 +202,13 @@ abbrev pub clamp : IntTy → (may_be_negative : Bool) → List Instruction
 clamp ty may_be_negative =
     nearest_end ty may_be_negative ++ (is_outside ty ++ (choose ++ narrow ty))
 
+-- To the right by `t1`. The bits that go around are shifted by 1 and then by the rest, because a
+-- shift by all 64 bits isn't one.
+abbrev pub rotate : IntTy → List Instruction
+rotate ty = [ Shift Slli T0 T0 (64 - width ty), Shift Srli T0 T0 (64 - width ty), mask_amount ty,
+    Reg Srl T2 T0 T1, Shift Slli T0 T0 1, OpImm Xori T1 T1 (width ty - 1), Reg Sll T0 T0 T1,
+    Reg Add T0 T0 T2 ]
+
 abbrev pub operate : BinaryOp → IntTy → Code
 operate (add saturating) ty =
     some (unextend ty ++ (add_exactly (is_signed ty) ++ clamp ty (is_signed ty)))
@@ -223,6 +230,8 @@ operate (rem strict) ty = some (leave_rest ty ∷ narrow ty)
 operate (rem wrapping) ty = some (leave_rest ty ∷ narrow ty)
 operate (min strict) ty = some (less ty T2 T1 T0 ∷ choose)
 operate (max strict) ty = some (less ty T2 T0 T1 ∷ choose)
+operate rotate_right ty = some (rotate ty ++ narrow ty)
+operate rotate_left ty = some (Reg Sub T1 Zero T1 ∷ (rotate ty ++ narrow ty))
 operate bit_and ty = some (Reg And T0 T0 T1 ∷ narrow ty)
 operate bit_or ty = some (Reg Or T0 T0 T1 ∷ narrow ty)
 operate bit_xor ty = some (Reg Xor T0 T0 T1 ∷ narrow ty)

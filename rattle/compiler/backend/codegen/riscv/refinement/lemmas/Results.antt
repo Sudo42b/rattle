@@ -170,7 +170,7 @@ unfolding rop_value ropw_value
 right_is u32 s = refl
 right_is _ s = refl
 
-masks : (own : IntTy) (n : ℕ)
+pub masks : (own : IntTy) (n : ℕ)
     → is_short own ≡ true
     → iop_value SailRV64.Syntax.ANDI n (sign_extend 12 64 (width own - 1))
       ≡ N.bit_and n (width own - 1)

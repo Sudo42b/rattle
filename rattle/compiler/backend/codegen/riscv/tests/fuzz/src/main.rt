@@ -357,6 +357,8 @@ fn random_value(random: &mut Random, ty: Ty, types: &[Ty], ready: &[u32]) -> Rva
             BinaryOp::Rem(exact),
             BinaryOp::Shl(mode),
             BinaryOp::Shr(mode),
+            BinaryOp::RotateLeft,
+            BinaryOp::RotateRight,
             BinaryOp::Min(Mode::Strict),
             BinaryOp::Max(Mode::Strict),
         ];
@@ -370,7 +372,7 @@ fn random_value(random: &mut Random, ty: Ty, types: &[Ty], ready: &[u32]) -> Rva
     let left = random_operand(random, of, types, ready);
     let right = match op {
         // The amount may have any type.
-        BinaryOp::Shl(_) | BinaryOp::Shr(_) => {
+        BinaryOp::Shl(_) | BinaryOp::Shr(_) | BinaryOp::RotateLeft | BinaryOp::RotateRight => {
             let amount = random.pick(&TYPES[1..]);
             random_operand(random, amount, types, ready)
         }
@@ -454,7 +456,7 @@ fn check_refusals() {
     assert!(is_refused(pack(&[], float, &[], &returning(float, 0))));
 
     let saturating = Rvalue::Binary(BinaryOp::Shl(Mode::Saturating), word, zero, zero);
-    let rotated = Rvalue::Binary(BinaryOp::RotateLeft, word, zero, zero);
+    let deposited = Rvalue::Binary(BinaryOp::BitDeposit, word, zero, zero);
     let counted = Rvalue::Unary(UnaryOp::LeadingZeros, word, zero);
     let widened = Rvalue::Cast(word, wide, zero);
     let to_bool = Rvalue::TruncatingCast(word, Ty::Bool, zero);
@@ -462,7 +464,7 @@ fn check_refusals() {
     let of_bool = Rvalue::SaturatingCast(Ty::Bool, word, Operand::Constant(Ty::Bool, 0));
     let missing = Rvalue::Operand(Operand::Copy(1));
     assert!(is_refused(pack(&[], word, &[word], &assigning(saturating))));
-    assert!(is_refused(pack(&[], word, &[word], &assigning(rotated))));
+    assert!(is_refused(pack(&[], word, &[word], &assigning(deposited))));
     assert!(is_refused(pack(&[], word, &[word], &assigning(counted))));
     assert!(is_refused(pack(&[], word, &[word], &assigning(widened))));
     assert!(is_refused(pack(&[], word, &[word], &assigning(to_bool))));

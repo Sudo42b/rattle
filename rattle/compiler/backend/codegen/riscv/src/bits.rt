@@ -1,0 +1,46 @@
+//! The code of operators that move the bits of an integer.
+
+ghost { from Rattle.mir.specs.Meaning use binary_op_of, int_ty_of };
+ghost { from Rattle.riscv_backend.specs.Emits use Emits, OnSome };
+ghost { use Rattle.riscv_refinement.specs.Code };
+ghost { from std.Option use some };
+
+use crate::emit::emit;
+use crate::statement::{mask_amount, narrow};
+use mir::{BinaryOp, IntTy};
+use riscv_assembler::Instruction::{OpImm, Reg, Shift};
+use riscv_assembler::Register::{T0, T1, T2, Zero};
+use riscv_assembler::{ImmOp, Op, ShiftOp};
+
+/// Rotates to the right by `t1`.
+fn rotate(out: &mut Vec<u8>, own: IntTy)
+    ensures { Emits out.old (some (Code.rotate (int_ty_of own))) out.new }
+{
+    let width = own.width();
+    let unused = 64u32.saturating_sub(width);
+    emit(out, Shift(ShiftOp::Slli, T0, T0, unused));
+    emit(out, Shift(ShiftOp::Srli, T0, T0, unused));
+    mask_amount(out, own);
+    emit(out, Reg(Op::Srl, T2, T0, T1));
+    emit(out, Shift(ShiftOp::Slli, T0, T0, 1));
+    emit(out, OpImm(ImmOp::Xori, T1, T1, width - 1));
+    emit(out, Reg(Op::Sll, T0, T0, T1));
+    emit(out, Reg(Op::Add, T0, T0, T2));
+}
+
+pub(crate) fn move_bits(out: &mut Vec<u8>, op: BinaryOp, own: IntTy) -> Option<()>
+    ensures {
+        OnSome result (Emits out.old (Code.operate (binary_op_of op) (int_ty_of own)) out.new)
+    }
+{
+    match op {
+        BinaryOp::RotateRight => rotate(out, own),
+        BinaryOp::RotateLeft => {
+            emit(out, Reg(Op::Sub, T1, Zero, T1));
+            rotate(out, own);
+        }
+        _ => return None,
+    }
+    narrow(out, own);
+    Some(())
+}

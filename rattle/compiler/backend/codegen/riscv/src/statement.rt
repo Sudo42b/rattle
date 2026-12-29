@@ -12,6 +12,7 @@ ghost { from RattleLanguage.Syntax use cast, int, saturating_cast };
 ghost { from RattleLanguage.Types use scalar };
 ghost { from std.Option use some };
 
+use crate::bits::move_bits;
 use crate::emit::{emit, load_constant, load_home};
 use crate::saturation::{
     add_exactly, clamp, div_exactly, extend as extend_sign, mul_exactly, sub_exactly, unextend,
@@ -167,7 +168,7 @@ fn shift_down(out: &mut Vec<u8>, own: IntTy)
     arithmetic(out, own, instruction);
 }
 
-fn mask_amount(out: &mut Vec<u8>, own: IntTy)
+pub(crate) fn mask_amount(out: &mut Vec<u8>, own: IntTy)
     ensures { Emits out.old (some [ Code.mask_amount (int_ty_of own) ]) out.new }
 {
     emit(out, OpImm(ImmOp::Andi, T1, T1, own.width() - 1));
@@ -211,7 +212,7 @@ fn saturate(out: &mut Vec<u8>, op: BinaryOp, own: IntTy) -> Option<()>
             div_exactly(out, signed);
             clamp(out, own, signed);
         }
-        _ => return None,
+        _ => return move_bits(out, op, own),
     }
     Some(())
 }

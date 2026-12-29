@@ -8,19 +8,23 @@ from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
 from Rattle.riscv_assembler.specs.Instructions use Instruction
 from Rattle.riscv_refinement.specs.Code use Scalar, a_bool, an_int, operate
 from Rattle.riscv_refinement.specs.Lemmas.Operators use shifted
-from Rattle.riscv_refinement.specs.Lemmas.Shifts use floor_fits, rest_fits
+from Rattle.riscv_refinement.specs.Lemmas.Rotations use rotated_small
+from Rattle.riscv_refinement.specs.Lemmas.Shifts use amount_small, floor_fits, rest_fits
 from Rattle.riscv_refinement.specs.Lemmas.Values use IsA, is_bool, is_int
 from Rattle.riscv_refinement.specs.Lemmas.Words use is_short
 from RattleDenotation.Context use gives
 from RattleDenotation.Expressions use gives_in
 from RattleIntegers.Integer use
-    eqb_ℤ, floor_div, leb_ℤ, ltb_ℤ, modulo, negsuc, pos, ℤ, ◌%ℤ◌, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌/ℤ◌
-from RattleLanguage.Operators use clamp, int_binary, int_result, is_shift, ordering, quotient, wrap
+    eqb_ℤ, floor_div, leb_ℤ, ltb_ℤ, modulo, neg_ℤ, negsuc, pos, ℤ, ◌%ℤ◌, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌/ℤ◌
+from RattleLanguage.Bits use rotated_right
+from RattleLanguage.Operators use
+    clamp, int_binary, int_result, is_shift, ordering, quotient, rotated, wrap
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLanguage.Proofs.Value use fits-from_bits, to_bits-lt
 from RattleLanguage.Syntax use
     BinaryOp, IntTy, Mode, add, any_nan, bit_and, bit_nand, bit_or, bit_xor, div, eq, ge, gt, i128,
-    i8, le, lt, max, min, mul, ne, rem, saturating, shl, shr, strict, sub, three_way, u128, wrapping
+    i8, le, lt, max, min, mul, ne, rem, rotate_left, rotate_right, saturating, shl, shr, strict,
+    sub, three_way, u128, wrapping
 from RattleLanguage.Value use
     Value, bool, fits, from_bits, int, max_value, min_value, to_bits, width
 use native.Bits
@@ -123,6 +127,15 @@ clamp_fits own n short = go (fits own n) refl (ltb_ℤ n (pos 0))
     go false _ true = (ends own short).0
     go false _ false = (ends own short).1
 
+rotated_kind : (own : IntTy) (a amount : ℤ) (value : Value)
+    → is_short own ≡ true
+    → some (rotated own a amount) ≡ some value
+    → (kind : Scalar) × IsA kind value
+rotated_kind own a amount value short found =
+    made_of own (rotated_right (width own) (to_bits own a) (modulo amount (width own))) value short
+      (rotated_small (width own) _ _ (to_bits-lt own a) (omega (amount_small own amount short)))
+      found
+
 clamped_kind : (own : IntTy) (n : ℤ) (value : Value)
     → is_short own ≡ true
     → int_result saturating own n ≡ some value
@@ -193,6 +206,9 @@ result_is (shr strict) own a b _ value short fits_a _ _ found =
     right_kind own a b strict value short fits_a found
 result_is (shr wrapping) own a b _ value short fits_a _ _ found =
     right_kind own a b wrapping value short fits_a found
+result_is rotate_left own a b _ value short _ _ _ found =
+    rotated_kind own a (neg_ℤ b) value short found
+result_is rotate_right own a b _ value short _ _ _ found = rotated_kind own a b value short found
 result_is three_way own a b _ value _ _ _ _ found = (an_int i8,
     subst (IsA (an_int i8)) (some-injective (int i8 (ordering a b)) value found)
       (is_int (ordering a b) refl (ordering_fits (ltb_ℤ a b) (ltb_ℤ b a))))

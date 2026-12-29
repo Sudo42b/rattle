@@ -13,6 +13,7 @@ pub mod Results
 pub mod Runs
 pub mod Sail
 pub mod Shifts
+pub mod Rotations
 pub mod Saturated
 pub mod Saturation
 pub mod Straight
