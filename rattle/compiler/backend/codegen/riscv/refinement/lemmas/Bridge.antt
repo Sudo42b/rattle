@@ -1,0 +1,81 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A run of `Machine` is a run of the processor, while MIR stands still.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌^◌
+from Rattle.riscv_assembler.specs.Machine use Core, access_of, destination, execute
+from Rattle.riscv_refinement.specs.Lemmas.Runs use IsMine, Runs, StaysIn, does, ends
+from Rattle.riscv_refinement.specs.Processor use
+    AllPass, Allows, Chip, Follows, Interface, Shows, processor_of
+from RattleFunction.Agreement use is_private
+from RattleFunction.Processor use Access, Cpu, Processor, Setting, plain, reads, updates, writes
+from RattleFunction.Simulation use Reaches, State, assumes, by_instruction, plain_rights
+from RattleLanguage.Bytes use Range, end_of, in_range
+from std.Bool use Bool, true, ◌||◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting) (mine : Range)
+    (is_low : end_of mine < 2 ^ 47) where
+  abbrev pub processor : Processor
+  processor = processor_of chip it
+
+  -- The same state of MIR, with the processor somewhere else
+  abbrev pub moved : State processor → Cpu chip.Registers → (count : ℕ) → State processor
+  moved base cpu count = record base { cpu = cpu; instructions = count }
+
+  mod _ (base : State processor)
+      (is_ours : (address : ℕ)
+        → in_range mine address ≡ true
+        → is_private setting base.memory address ≡ true) where
+    passes : (allows : ℕ → Bool) (part : Range)
+        → ((address : ℕ) → in_range mine address ≡ true → allows address ≡ true)
+        → IsMine mine part
+        → AllPass allows part
+    passes allows part all is_mine = record {
+      each = λ address above below. all address (grind_qf only (is_mine.is_in, above, below));
+      is_low = grind_qf only (is_mine.is_in, is_low);
+      is_aligned = is_mine.is_aligned;
+    }
+
+    allowed : (cpu : Cpu chip.Registers) (count : ℕ) (access : Option Access)
+        → StaysIn mine access
+        → Allows (plain_rights processor setting (moved base cpu count)) access
+    allowed cpu count none _ = tt
+    allowed cpu count (some (reads part)) is_mine =
+        passes _ part
+          (λ address inside. let private = is_ours address inside in grind_qf only private) is_mine
+    allowed cpu count (some (writes part)) is_mine =
+        passes _ part
+          (λ address inside. let private = is_ours address inside in grind_qf only private) is_mine
+    allowed _ _ (some (updates _)) never = never
+
+    pub runs_reach :
+        {Goal : ℕ → Core → Type 0} {Done : State processor → Type 0} {here : ℕ} {s : Core}
+        → ((registers : chip.Registers) (count there : ℕ) (last : Core)
+            → Goal there last
+            → Shows chip registers there last
+            → Reaches processor setting Done
+                (moved base (record { registers = registers; bytes = last.bytes }) count))
+        → Runs setting.image mine Goal here s
+        → (registers : chip.Registers) (count : ℕ) → Shows chip registers here s
+        → Reaches processor setting Done
+            (moved base (record { registers = registers; bytes = s.bytes }) count)
+    runs_reach {here} {s} finish (ends done) registers count shows =
+        finish registers count here s done shows
+    runs_reach {Done} {here} {s} finish (does i has supported can stays more) registers count
+          shows =
+        let cpu : Cpu chip.Registers = record { registers = registers; bytes = s.bytes } in
+        assumes λ valid.
+          let goes =
+            follows.executes setting.image (plain_rights processor setting (moved base cpu count)) i
+              here registers s has supported shows valid.0.has_bytes can
+              (allowed cpu count (access_of i s) stays) in
+          by_instruction goes.0 λ after stepped.
+            let (now_shows, same) = goes.1 after stepped in
+            subst
+              (λ bytes.
+                Reaches processor setting Done
+                  (moved base (record { registers = after.registers; bytes = bytes }) (suc count)))
+              (sym same) (runs_reach finish more after.registers (suc count) now_shows)

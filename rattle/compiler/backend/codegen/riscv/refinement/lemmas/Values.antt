@@ -1,0 +1,189 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which values the locals of a covered function have, and which words stand for them.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌^◌
+from Rattle.riscv_refinement.specs.Code use Scalar, a_bool, a_float, an_int, has_code, scalar_of
+from Rattle.riscv_refinement.specs.Convention use widened
+from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, wide, wide-lt, word_of
+from RattleDenotation.Context use Context, concrete, has_type
+from RattleDenotation.Expressions use scalar_value
+from RattleIeee.Float use Format
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Scalars use Layout, bool_layout, int_layout
+from RattleLanguage.Operators use constant_value
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy, fits-from_bits, to_bits-from_bits, to_bits-lt
+from RattleLanguage.Syntax use
+    IntTy, Ty, array, generic, i128, i16, i32, i64, i8, isize, maybe_uninit, named, simd, u128, u16,
+    u32, u64, u8, usize
+from RattleLanguage.Target use Target, bits32, bits64, signed_word, unsigned_word
+from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Value use Value, bool, eqb_IntTy, fits, from_bits, int, to_bits, width
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The value has the type, and the words can hold it.
+pub data IsA : Scalar → Value → Type 0 where
+  is_bool : (b : Bool) → IsA a_bool (bool b)
+  is_int : {ty : IntTy} (n : ℤ) → is_short ty ≡ true → fits ty n ≡ true → IsA (an_int ty) (int ty n)
+
+abbrev pub type_of_scalar : Scalar → Concrete
+type_of_scalar a_bool = scalar Ty.bool
+type_of_scalar (an_int ty) = scalar (Ty.int ty)
+type_of_scalar (a_float format) = scalar (Ty.float format)
+
+abbrev pub CanCarry : Scalar → Type 0
+CanCarry a_bool = Unit
+CanCarry (an_int ty) = is_short ty ≡ true
+CanCarry (a_float _) = ⊥
+
+pub word_fits : (kind : Scalar) (value : Value) → IsA kind value → word_of value < 2 ^ 64
+word_fits _ _ (is_bool true) = omega
+word_fits _ _ (is_bool false) = omega
+word_fits _ _ (is_int {ty} n short _) =
+    wide-lt ty (to_bits ty n) short (bits_fit ty short (to_bits-lt ty n))
+  where
+    bits_fit : (ty : IntTy) → is_short ty ≡ true → {m : ℕ} → m < 2 ^ width ty → m < 2 ^ 64
+    bits_fit u128 never _ = absurd (cc only never)
+    bits_fit i128 never _ = absurd (cc only never)
+    bits_fit _ _ less = omega less
+
+-- What a layout encodes has its type.
+bool_encodes : (target : Target) (value : Value)
+    → is_some ((bool_layout target).encode 0 value) ≡ true
+    → IsA a_bool value
+bool_encodes _ (bool b) _ = is_bool b
+bool_encodes _ _ never = absurd (cc only never)
+
+int_encodes : (target : Target) (own : IntTy) (value : Value)
+    → is_short own ≡ true
+    → is_some ((int_layout target own).encode 0 value) ≡ true
+    → IsA (an_int own) value
+int_encodes _ own (int ty n) short has =
+    let passes : eqb_IntTy ty own && fits own n ≡ true = grind_qf only has in
+    let same : ty ≡ own = eq_of_eqb_IntTy ty own (grind_qf only passes) in
+    subst (λ it. IsA (an_int own) (int it n)) (sym same) (is_int n short (grind_qf only passes))
+int_encodes _ _ _ _ never = absurd (cc only never)
+
+checked : (made : Option Value) (test : Value → Bool) (value : Value)
+    → bind made (λ it. only_if (test it) it) ≡ some value
+    → made ≡ some value
+checked made test value found =
+    let it = bind_found made (λ it. only_if (test it) it) found in
+    it.1 ∙ ap some (only_if_found (test it.0) it.0 it.2).1
+
+bool_constant : (bits : ℕ) (value : Value)
+    → constant_value Ty.bool bits ≡ some value
+    → IsA a_bool value × (bits % 2 ^ 8 ≡ word_of value)
+bool_constant bits value found =
+    let it = only_if_found (ltb bits 2) (bool (eqb bits 1)) found in
+    subst (λ v. IsA a_bool v × (bits % 2 ^ 8 ≡ word_of v)) it.1
+      (is_bool (eqb bits 1), grind_qf only it.0)
+
+int_constant : (own : IntTy) (bits : ℕ) (value : Value)
+    → is_short own ≡ true
+    → constant_value (Ty.int own) bits ≡ some value
+    → IsA (an_int own) value × (wide own bits ≡ word_of value)
+int_constant own bits value short found =
+    let it = only_if_found (ltb bits (2 ^ width own)) (int own (from_bits own bits)) found in
+    let less : bits < 2 ^ width own = grind_qf only it.0 in
+    subst (λ v. IsA (an_int own) v × (wide own bits ≡ word_of v)) it.1
+      (is_int (from_bits own bits) short (fits-from_bits own bits less),
+        ap (wide own) (sym (to_bits-from_bits own bits less)))
+
+abbrev encodes_as : (context : Context) (value : Value) → Option Concrete → Bool
+encodes_as context value found =
+    is_some (bind (bind found (layout_of context.declarations)) λ layout. layout.encode 0 value)
+
+mod _ (context : Context) (has_words : context.declarations.target.pointer_size ≡ bits64) where
+  this : (own : Scalar) (ty : Ty) (kind : Scalar)
+      → concrete context ty ≡ some (type_of_scalar own)
+      → CanCarry own
+      → some own ≡ some kind
+      → (concrete context ty ≡ some (type_of_scalar kind)) × CanCarry kind
+  this own ty kind is_type can same =
+      subst (λ it. (concrete context ty ≡ some (type_of_scalar it)) × CanCarry it)
+        (some-injective own kind same) (is_type, can)
+
+  no_float : (format : Format) (kind : Scalar)
+      → some (a_float format) ≡ some kind
+      → has_code (some kind) ≡ true
+      → ⊥
+  no_float format kind same has =
+      let never : has_code (some (a_float format)) ≡ true =
+        subst (λ it. has_code (some it) ≡ true) (sym (some-injective (a_float format) kind same))
+          has in
+      cc only never
+
+  pub carried : (ty : Ty) (kind : Scalar)
+      → scalar_of ty ≡ some kind
+      → has_code (some kind) ≡ true
+      → (concrete context ty ≡ some (type_of_scalar kind)) × CanCarry kind
+  carried Ty.bool kind found _ = this a_bool Ty.bool kind refl tt found
+  carried usize kind found _ =
+      this (an_int u64) usize kind
+        (ap
+          (λ size.
+            some (scalar (Ty.int (elim size as (λ _. IntTy) [ bits32 ↦ u32 | bits64 ↦ u64 ]))))
+          has_words)
+        refl found
+  carried isize kind found _ =
+      this (an_int i64) isize kind
+        (ap
+          (λ size.
+            some (scalar (Ty.int (elim size as (λ _. IntTy) [ bits32 ↦ i32 | bits64 ↦ i64 ]))))
+          has_words)
+        refl found
+  carried (Ty.int u8) kind found _ = this (an_int u8) (Ty.int u8) kind refl refl found
+  carried (Ty.int u16) kind found _ = this (an_int u16) (Ty.int u16) kind refl refl found
+  carried (Ty.int u32) kind found _ = this (an_int u32) (Ty.int u32) kind refl refl found
+  carried (Ty.int u64) kind found _ = this (an_int u64) (Ty.int u64) kind refl refl found
+  carried (Ty.int i8) kind found _ = this (an_int i8) (Ty.int i8) kind refl refl found
+  carried (Ty.int i16) kind found _ = this (an_int i16) (Ty.int i16) kind refl refl found
+  carried (Ty.int i32) kind found _ = this (an_int i32) (Ty.int i32) kind refl refl found
+  carried (Ty.int i64) kind found _ = this (an_int i64) (Ty.int i64) kind refl refl found
+  carried (Ty.float format) kind found has = absurd (no_float format kind found has)
+  carried (Ty.maybe_nan format) kind found has = absurd (no_float format kind found has)
+  carried Ty.unit kind never _ = absurd (none-ne-some kind never)
+  carried Ty.raw_pointer kind never _ = absurd (none-ne-some kind never)
+  carried Ty.non_null kind never _ = absurd (none-ne-some kind never)
+  carried (Ty.int u128) kind never _ = absurd (none-ne-some kind never)
+  carried (Ty.int i128) kind never _ = absurd (none-ne-some kind never)
+  carried (array _ _) kind never _ = absurd (none-ne-some kind never)
+  carried (simd _ _) kind never _ = absurd (none-ne-some kind never)
+  carried (maybe_uninit _) kind never _ = absurd (none-ne-some kind never)
+  carried (named _) kind never _ = absurd (none-ne-some kind never)
+  carried (generic _) kind never _ = absurd (none-ne-some kind never)
+
+  pub typed : (kind : Scalar) (ty : Ty) (value : Value)
+      → concrete context ty ≡ some (type_of_scalar kind)
+      → CanCarry kind
+      → has_type context value ty ≡ true
+      → IsA kind value
+  typed a_bool ty value is_type _ has =
+      bool_encodes context.declarations.target value
+        (subst (λ it. encodes_as context value it ≡ true) is_type has)
+  typed (an_int own) ty value is_type short has =
+      int_encodes context.declarations.target own value short
+        (subst (λ it. encodes_as context value it ≡ true) is_type has)
+  typed (a_float _) _ _ _ never _ = absurd never
+
+  pub constant_word : (kind : Scalar) (ty : Ty) (bits : ℕ) (value : Value)
+      → concrete context ty ≡ some (type_of_scalar kind)
+      → CanCarry kind
+      → scalar_value context ty bits ≡ some value
+      → IsA kind value × (widened (type_of_scalar kind) bits ≡ word_of value)
+  constant_word a_bool ty bits value is_type can found = bool_constant bits value (
+      checked (constant_value Ty.bool bits)
+        (λ it. encodes_as context it (some (type_of_scalar a_bool))) value (rw is_type at found))
+  constant_word (an_int own) ty bits value is_type can found = int_constant own bits value can (
+      checked (constant_value (Ty.int own) bits)
+        (λ it. encodes_as context it (some (type_of_scalar (an_int own)))) value
+        (rw is_type at found))
+  constant_word (a_float _) _ _ _ _ never _ = absurd never

@@ -1,0 +1,80 @@
+//! Compiles a whole function.
+
+ghost { from Rattle.mir.specs.Items use function_of };
+ghost { from Rattle.mir.specs.Meaning use ty_of };
+ghost { from Rattle.riscv_backend.specs.Compiled use IsCompiled };
+ghost { from Rattle.riscv_backend.specs.Emits use Emits };
+ghost { use Rattle.riscv_refinement.specs.Code };
+ghost { from RattleLanguage.Options use all };
+ghost { from std.List use map };
+ghost { from std.Option use some };
+
+use crate::emit::{emit, store_home};
+use crate::statement::{compile_body, scalar_of};
+use mir::{Entry, Function, List, Ty};
+use riscv_assembler::Instruction::OpImm;
+use riscv_assembler::Register::{self, Sp};
+use riscv_assembler::ImmOp;
+
+const ARGUMENTS: [Register; 8] = [
+    Register::A0,
+    Register::A1,
+    Register::A2,
+    Register::A3,
+    Register::A4,
+    Register::A5,
+    Register::A6,
+    Register::A7,
+];
+
+/// Gives the bytes of a function's code, or `None` if it has a part that this doesn't cover yet.
+pub fn compile(function: &Function<'_>) -> Option<Vec<u8>>
+    ensures { (bytes : _) → result ≡ Some bytes → IsCompiled (function_of function.now) bytes }
+{
+    let Entry::Start = function.entry else {
+        return None;
+    };
+    let is_generic = function.generics.parameter_count > 0 || function.generics.terms.len() > 0;
+    if is_generic || function.parameters.len() > 8 || function.variables.len() > 253 {
+        return None;
+    }
+    let parameters = function.parameters.len() as u32;
+    let count = parameters + function.variables.len() as u32;
+    if count > 253
+        || scalar_of(function.result).is_none()
+        || !have_code(function.parameters.clone())
+        || !have_code(function.variables.clone())
+    {
+        return None;
+    }
+
+    // `sp` stays a multiple of 16, and the size is never 0.
+    let size = (count / 2 + 1) * 16;
+    let mut out = Vec::new();
+    emit(&mut out, OpImm(ImmOp::Addi, Sp, Sp, (1 << 12) - size));
+    store_parameters(&mut out, parameters);
+    compile_body(&mut out, count, size, function.body.clone())?;
+    Some(out)
+}
+
+fn have_code(types: List<'_, Ty>) -> bool
+    ensures {
+        result ≡ true → all (λ ty. Code.has_code (Code.scalar_of ty)) (map ty_of types) ≡ true
+    }
+{
+    for ty in types {
+        if scalar_of(ty).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+fn store_parameters(out: &mut Vec<u8>, count: u32)
+    requires { count ≤ 8 }
+    ensures { Emits out.old (some (Code.store_parameters 0 count)) out.new }
+{
+    for index in 0..count {
+        store_home(out, ARGUMENTS[index as usize], index);
+    }
+}

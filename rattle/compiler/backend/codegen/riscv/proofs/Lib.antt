@@ -1,0 +1,224 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim use cc, grind_qf, omega, rw
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+pub from Rattle.goal_lemmas.specs.Bridge use usual as default_tactic
+from Rattle.mir.specs.Bodies use body_of
+from Rattle.mir.specs.Items use generics_of, written_function_of
+from Rattle.mir.specs.Meaning use rvalue_of, term_of, ty_of
+from Rattle.mir.types use ty-Ty as Mir-Ty
+from Rattle.riscv_assembler.specs.Instructions use Addi, OpImm, Sp
+use Rattle.riscv_backend.crate.needs {𝓁} as goal
+from Rattle.riscv_backend.specs.Emits use Emits
+from Rattle.riscv_backend.specs.Lemmas.Emits use
+    assign_code, binary_code, both, function_code, is_argument, is_scalar, no_generics, nothing,
+    on_some, one, return_code, store_more
+from Rattle.riscv_refinement.specs.Code use
+    code_body, frame_size, has_code, scalar_of, store_home, store_parameters
+from RattleLanguage.Options use all
+from RattleLanguage.Syntax use local_types
+from SailRV64.Bits use sign_extend
+from native.Bool use ltb
+from native.List use length, length-append, length-map
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub emit-emit-returns : goal.emit-emit-returns-goal
+emit-emit-returns known = one _ _ _ known.requires known.encode.ensures.value
+
+pub emit-append_bits-returns : goal.emit-append_bits-returns-goal
+emit-append_bits-returns known = both known.emit.ensures.value known.emit-2.ensures.value
+
+pub statement-arithmetic-returns : goal.statement-arithmetic-returns-goal
+statement-arithmetic-returns known = both known.emit.ensures.value known.narrow.ensures.value
+
+pub emit-load_constant-returns : goal.emit-load_constant-returns-goal
+emit-load_constant-returns known =
+    let is_long : ltb known.args.word (2 ^ 11) ≡ false = grind_qf only known.if-word.is in
+    rw is_long (
+      both
+        (both
+          (both
+            (both (both known.emit-2.ensures.value known.append_bits.ensures.value)
+              known.append_bits-2.ensures.value)
+            known.append_bits-3.ensures.value)
+          known.append_bits-4.ensures.value)
+        known.append_bits-5.ensures.value)
+
+pub statement-narrow-returns : goal.statement-narrow-returns-goal
+statement-narrow-returns known = elim known.match-own.branch [
+  | inl way ↦ rw way.in-U8.is way.emit.ensures.value
+  | inr (inl way) ↦
+      rw way.in-U16.is (both way.emit-in-U16.ensures.value way.emit-in-U16-2.ensures.value)
+  | inr (inr (inl way)) ↦
+      rw way.in-I8.is (both way.emit-in-I8.ensures.value way.emit-in-I8-2.ensures.value)
+  | inr (inr (inr (inl way))) ↦
+      rw way.in-I16.is (both way.emit-in-I16.ensures.value way.emit-in-I16-2.ensures.value)
+  | inr (inr (inr (inr (inl way)))) ↦ elim way.in-U32.is [
+    | inl it ↦ rw it.is way.emit-in-U32.ensures.value
+    | inr it ↦ rw it.is way.emit-in-U32.ensures.value
+  ]
+  | inr (inr (inr (inr (inr way)))) ↦ elim way.in_default.is [
+    | inl it ↦ rw it.is (nothing _ _ way.end-out)
+    | inr (inl it) ↦ rw it.is (nothing _ _ way.end-out)
+    | inr (inr (inl it)) ↦ rw it.is (nothing _ _ way.end-out)
+    | inr (inr (inr it)) ↦ rw it.is (nothing _ _ way.end-out)
+  ]
+]
+
+pub statement-widen-returns : goal.statement-widen-returns-goal
+unfolding sign_extend
+statement-widen-returns known = grind_qf
+
+pub statement-operate-returns-2 : goal.statement-operate-returns-2-goal
+statement-operate-returns-2 known = elim known.after-match-op.branch [
+  | inl way ↦ elim way.in-Strict.is [
+    | inl it ↦ rw (way.in-Add.is, it.is) way.arithmetic.ensures.value
+    | inr it ↦ rw (way.in-Add.is, it.is) way.arithmetic.ensures.value
+  ]
+  | inr (inl way) ↦ elim way.in-Strict-op.is [
+    | inl it ↦ rw (way.in-Sub.is, it.is) way.arithmetic-in-Strict.ensures.value
+    | inr it ↦ rw (way.in-Sub.is, it.is) way.arithmetic-in-Strict.ensures.value
+  ]
+  | inr (inr (inl way)) ↦ elim way.in-Strict-op-2.is [
+    | inl it ↦ rw (way.in-Mul.is, it.is) way.arithmetic-in-Strict-2.ensures.value
+    | inr it ↦ rw (way.in-Mul.is, it.is) way.arithmetic-in-Strict-2.ensures.value
+  ]
+  | inr (inr (inr (inl way))) ↦ rw way.in-BitAnd.is way.arithmetic-in-BitAnd.ensures.value
+  | inr (inr (inr (inr (inl way)))) ↦ rw way.in-BitOr.is way.arithmetic-in-BitOr.ensures.value
+  | inr (inr (inr (inr (inr (inl way))))) ↦
+      rw way.in-BitXor.is way.arithmetic-in-BitXor.ensures.value
+  | inr (inr (inr (inr (inr (inr (inl way)))))) ↦
+      rw way.in-Eq.is (both way.emit.ensures.value way.emit-in-Eq.ensures.value)
+  | inr (inr (inr (inr (inr (inr (inr (inl way))))))) ↦
+      rw way.in-Ne.is (both way.emit-in-Ne.ensures.value way.emit-in-Ne-2.ensures.value)
+  | inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))) ↦ rw way.in-Lt.is way.less.ensures.value
+  | inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))) ↦
+      rw way.in-Gt.is way.less-in-Gt.ensures.value
+  | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))) ↦
+      rw way.in-Le.is (both way.less-in-Le.ensures.value way.emit-in-Le.ensures.value)
+  | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr way)))))))))) ↦
+      rw way.in-Ge.is (both way.less-in-Ge.ensures.value way.emit-in-Ge.ensures.value)
+]
+
+pub statement-compute-returns : goal.statement-compute-returns-goal
+statement-compute-returns known = elim known.match-value.branch [
+  | inl way ↦ rw (way.value-is, way.in-Operand.is) way.load_operand.ensures.value
+  | inr (inl way) ↦
+      rw (way.value-is, way.in-Binary.is)
+        (on_some way.operate.result
+          (binary_code known.args.count _ _ _ _ _
+            (rw (way.in_ok-scalar_of.is, way.in-Int.is) at way.scalar_of.ensures.value)
+            (rw way.in_ok-load_operand.is at way.load_operand-in-Binary.ensures.value)
+            (rw way.in_ok-load_operand-2.is at way.load_operand-in-Binary-2.ensures.value))
+          way.operate.ensures.value)
+  | inr (inr way) ↦ rw way.value-is tt
+]
+
+pub statement-compile_body-returns-in-Return : goal.statement-compile_body-returns-in-Return-goal
+statement-compile_body-returns-in-Return known = known.loop-statement.invariant.2 _ (
+    rw (rw (known.in-Some.is, known.in-Return.is) at known.next.ensures.value.lower) (
+      return_code known.args.count known.args.size _ (body_of known.borrow-next.new)
+        (rw known.in_ok-load_operand.is at known.load_operand.ensures.value)
+        (both known.emit.ensures.value known.emit-in-Return.ensures.value)))
+
+pub statement-compile_body-returns-in-Unreachable :
+    goal.statement-compile_body-returns-in-Unreachable-goal
+statement-compile_body-returns-in-Unreachable known = known.loop-statement.invariant.2 _ (
+    rw (rw (known.in-Some.is, known.in-Unreachable.is) at known.next.ensures.value.lower)
+      (nothing _ _ known.end-out))
+
+pub statement-compile_body-loop-statement-preserved :
+    goal.statement-compile_body-loop-statement-preserved-goal
+statement-compile_body-loop-statement-preserved known = (refl, refl,
+    λ last others. known.loop-statement.invariant.2 last (
+      rw (rw (known.in-Some.is, known.in-Assign.is) at known.next.ensures.value.lower) (
+        assign_code known.args.count known.args.size _ (rvalue_of known.in-Assign.field-1)
+          (body_of known.borrow-next.new) known.if-target-count.is
+          (rw known.in_ok-compute.is at known.compute.ensures.value) known.store_home.ensures.value
+          others)))
+
+pub statement-compile_body-returns : goal.statement-compile_body-returns-goal
+statement-compile_body-returns known =
+    known.loop-statement.invariant.2 _
+      (rw (rw known.in-None.is at known.next.ensures.value.lower).0 (nothing _ _ known.end-out))
+
+pub function-store_parameters-loop-index-preserved :
+    goal.function-store_parameters-loop-index-preserved-goal
+function-store_parameters-loop-index-preserved known = λ last others.
+    let index = known.loop-index.index in
+    let next : (index + 1) % 2 ^ 32 ≡ index + 1 =
+      grind_qf only (known.requires, known.loop-index-test.is) in
+    let left : known.args.count - (index + 1) ≡ known.args.count - index - 1 = omega in
+    known.loop-index.invariant last (
+      store_more index (known.args.count - index) (omega only known.loop-index-test.is)
+        (subst
+          (λ r.
+            Emits known.loop-index.out (some [ store_home r index ]) known.borrow-store_home.new)
+          (is_argument index _ known.element-value.is) known.store_home.ensures.value)
+        (rw (next, left) at others))
+
+pub function-store_parameters-returns : goal.function-store_parameters-returns-goal
+function-store_parameters-returns known =
+    let none_left : known.args.count - known.loop-index.index ≡ 0 =
+      omega only known.loop-index-test.is in
+    known.loop-index.invariant _ (rw none_left (nothing _ _ known.end-out))
+
+abbrev all_have : List Mir-Ty → Bool
+all_have types = all (λ ty. has_code (scalar_of ty)) (map ty_of types)
+
+pub function-compile-returns : goal.function-compile-returns-goal
+function-compile-returns known = λ bytes same needs is_plain nest.
+    let function = known.args.function.now in
+    let parameters : known.parameters.result ≡ length (map ty_of function.parameters) =
+      known.parameters.is
+      ∙ known.len-2.ensures.value
+      ∙ sym (length-map function.parameters ty_of) in
+    let variables : known.len-3.result ≡ length (map ty_of function.variables) =
+      known.len-3.ensures.value ∙ sym (length-map function.variables ty_of) in
+    let count : known.count.result ≡ length
+          (map ty_of function.parameters ++ map ty_of function.variables) =
+      known.count.is
+      ∙ ap₂ (λ a b. a + b) parameters variables
+      ∙ sym (length-append (map ty_of function.parameters) (map ty_of function.variables)) in
+    let size : known.size.result ≡ frame_size (length
+            (map ty_of function.parameters ++ map ty_of function.variables)) =
+      known.size.is ∙ ap frame_size count in
+    let generics : generics_of function.generics ≡ record { parameter_count = 0; terms = [] } =
+      elim known.after-if-parameter_count-gt0.branch [
+        | inl way ↦ absurd (cc only (way.is_generic-is, known.if-is_generic.is))
+        | inr way ↦
+            no_generics term_of function.generics.parameter_count function.generics.terms
+              way.if-parameter_count-gt0.is (omega only (way.if-len-gt0.is, way.len.ensures.value))
+      ] in
+    let body : Emits known.borrow-store_parameters.new
+        (code_body (length (local_types (written_function_of function)))
+          (frame_size (length (local_types (written_function_of function))))
+          (written_function_of function).body)
+        known.borrow-compile_body.new =
+      rw (sym count, sym known.clone-2.ensures.value, sym known.size.is)
+        (rw known.in_ok-compile_body.is at known.compile_body.ensures.value) in
+    let ends : known.borrow-compile_body.new ≡ bytes = cc only same in
+    rw (known.in-Start.is, sym ends)
+      (function_code (written_function_of function) needs is_plain nest generics
+        (omega only (known.if-len-gt8.is, known.len-else-is_generic.ensures.value,
+          length-map function.parameters ty_of))
+        (omega only (count, known.if-count-gt253.is))
+        (is_scalar _ known.scalar_of.result known.scalar_of.ensures.value
+          (sym known.is_none.ensures.value ∙ known.if-is_none.is))
+        (subst (λ types. all_have types ≡ true) known.clone.ensures.value
+          (known.have_code.ensures.value known.if-not-have_code.is))
+        (subst (λ types. all_have types ≡ true) known.clone-else-not-have_code.ensures.value
+          (known.have_code-else-not-have_code.ensures.value
+            known.if-not-have_code-else-not-have_code.is))
+        (subst (λ n. Emits [] (some [ OpImm Addi Sp Sp (2 ^ 12 - n) ]) known.borrow-emit.new) size
+          (rw known.new-out.ensures.value at known.emit.ensures.value))
+        (subst
+          (λ n.
+            Emits known.borrow-emit.new (some (store_parameters 0 n))
+              known.borrow-store_parameters.new)
+          parameters known.store_parameters.ensures.value)
+        body)

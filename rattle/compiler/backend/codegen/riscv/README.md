@@ -1,0 +1,39 @@
+# RISC-V baseline generator
+
+Compiles MIR to RV64IM code, one function at a time, for the calling convention LP64. It is a RISC-V version of the
+[x86 baseline](../baseline), and so far it takes few functions. No compiler step uses it yet.
+
+| Path | Content |
+|---|---|
+| `refinement/specs/Convention.antt` | the calling convention |
+| `refinement/specs/Code.antt` | `code_of`, the instructions for each function |
+| `refinement/specs/Processor.antt` | `Follows`, what is assumed of a chip |
+| `refinement/lemmas/Theorem.antt` | that code does what its MIR does |
+| `refinement/lemmas/Sail.antt` | a chip made of the [model after Sail](../../../../rv64-model), which meets `Follows` |
+| `src/`, `proofs/` | the generator, and that it writes that code |
+| `lemmas/Correct.antt` | both together: `bytes_implement` |
+| `tests/fuzz/` | random functions, against the interpreter |
+
+`bytes_implement` says that the bytes from `compile`, wherever an image has them as the function's entry, implement the function on
+any chip that meets `Follows`. The target needs 64-bit pointers and little-endian memory.
+
+Each instruction has four bytes, so the code is a function of the MIR here, where x86 has a relation. Where `code_of` is `none`,
+`compile` gives `None`.
+
+```sh
+bazel run //compiler/backend/codegen/riscv:riscv_backend.dev                          # open goals
+bazel test //compiler/backend/codegen/riscv:riscv_backend_test                        # the verdicts
+bazel test //compiler/backend/codegen/riscv/refinement:riscv_refinement_test
+bazel build //compiler/backend/codegen/riscv/tests/fuzz:riscv_fuzz
+compiler/backend/codegen/riscv/tests/fuzz/compare.sh bazel-bin/compiler/backend/codegen/riscv/tests/fuzz/riscv_fuzz 1 8
+```
+
+What it takes: functions with no generics, up to 8 parameters and up to 253 locals, all of them `bool`s or integers of up to 64 bits,
+whose body assigns, returns or is unreachable. A value is an operand, or `+`, `-`, `*`, `&`, `|`, `^` or a comparison of two integers.
+
+What is left out:
+
+- Everything else: branches, loops, other operators, casts, memory, calls, 128-bit integers, floats and atomics.
+- A proof that `compile` ends, as on x86.
+- A `Target` for RISC-V. The specs of functions still name x86-64's in places.
+- A contract on what `compile` refuses. The comparison tests some refusals.

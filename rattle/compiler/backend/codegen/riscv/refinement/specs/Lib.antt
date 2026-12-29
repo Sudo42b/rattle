@@ -1,3 +1,6 @@
 pub mod Convention
--- Where some calls put their arguments, as GCC does.
+-- What the generator emits, and the processor that runs it.
+pub mod Code
+pub mod Processor
+-- Where some calls put their arguments, as GCC does, and what the code does.
 pub mod Lemmas

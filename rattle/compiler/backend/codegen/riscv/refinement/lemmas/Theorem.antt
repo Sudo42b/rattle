@@ -1,0 +1,566 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A function's code implements its MIR.
+--
+-- No code meets `code_of` if the function uses a form whose code is `Never`. The backend refuses such
+-- a function.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.riscv_assembler.specs.Encoding use number
+from Rattle.riscv_assembler.specs.Instructions use
+    A0, Addi, Instruction, OpImm, Ra, Register, S11, Sp
+from Rattle.riscv_assembler.specs.Machine use Core, read, read_number
+from Rattle.riscv_refinement.specs.Code use
+    Plan, Scalar, code_body, code_of, frame_size, has_code, is_covered, is_generic, scalar_of,
+    store_parameters
+from Rattle.riscv_refinement.specs.Convention use
+    HasArguments, HasReturned, Holds, IsStart, Passing, Signature, arguments_end, direct_passing,
+    in_word, signature_by, signature_of, type_of, widened, word_bytes, word_passing, word_register
+from Rattle.riscv_refinement.specs.Lemmas.Arguments use
+    PassesWords, after, direct_words, in_registers, indirect_words, passings, short_is_direct,
+    takes_no_stack
+from Rattle.riscv_refinement.specs.Lemmas.Bodies use AreKnown
+from Rattle.riscv_refinement.specs.Lemmas.Bridge use runs_reach
+from Rattle.riscv_refinement.specs.Lemmas.Encodings use holds_word
+from Rattle.riscv_refinement.specs.Lemmas.Functions use IsDone, runs_function
+from Rattle.riscv_refinement.specs.Lemmas.Runs use HasRoom, is_scratch
+from Rattle.riscv_refinement.specs.Lemmas.Trees use
+    HaveCode, IsEntered, body_tree, entered, enters, known_arguments, own_context
+from Rattle.riscv_refinement.specs.Lemmas.Values use CanCarry, IsA, is_bool, is_int, type_of_scalar
+from Rattle.riscv_refinement.specs.Lemmas.Words use wide_from_low, word_low, word_of, word_small
+from Rattle.riscv_refinement.specs.Processor use
+    Chip, Follows, HasCode, Interface, Shows, core_of, processor_of
+from RattleDenotation.Context use Context, has_type, have_types
+from RattleDenotation.Denotation use
+    Flow, denotation, normally, or_fault, reserving, returned_value, returning, run_body
+from RattleDenotation.Operations use Call, Op, call, for_frame, for_tables, reserve
+from RattleDenotation.Program use tree_for
+from RattleDenotation.Tables use builds_tables
+from RattleFunction.Agreement use Encodes, IsWellFormed, has_byte, is_private, lies_on
+from RattleFunction.Cache use no_updates
+from RattleFunction.Frames use frames_after
+from RattleFunction.Function use
+    BothMoved, CallSite, CallsThen, HasOwnEntry, ImplementsOwn, IsExit, IsOwnEntry, Simulation,
+    routine_of
+from RattleFunction.Operations use HasFaulted, resumed
+from RattleFunction.Processor use Cpu, Processor, Routine, Setting, function, program_in
+from RattleFunction.Proofs.Blocks use any_at
+from RattleFunction.Proofs.Frame use private_unless_owned
+from RattleFunction.Simulation use
+    IsValid, Reaches, State, after_step, arrives, assumes, by_step, faults
+from RattleInstances.Thread use ThreadStep, reserves
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Function, FunctionId, Ty, local_types
+from RattleLanguage.Target use bits64, little_endian
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use BlockId, Callee, Provenance, Value, int
+from RattleMachine.Thread use Caller, Thread, at_node
+from RattleMemory.Memory use Block, Memory
+from RattleTrees.Node use Node, fault, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind, root-node
+from RattleTrees.Tree use Tree, node, pure, root, ◌>>=◌
+from native.Bool use eqb, leb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What `code_of` says when it gives code
+pub record IsCovered (plan : Plan) (code : List Instruction) : Type 0 where
+  pub is_plain : is_generic plan.f.generics ≡ false
+  pub has_no_table : builds_tables plan.f ≡ false
+  pub are_few : length plan.f.parameters ≤ 8
+  pub have_homes : length (local_types plan.f) ≤ 253
+  pub has_result : has_code (scalar_of plan.f.result) ≡ true
+  pub have : HaveCode (local_types plan.f)
+  pub body : List Instruction
+  pub is_body :
+      code_body (length (local_types plan.f)) (frame_size (length (local_types plan.f))) plan.f.body
+      ≡ some body
+  pub is_code :
+      (OpImm Addi Sp Sp (2 ^ 12 - frame_size (length (local_types plan.f)))
+          ∷ store_parameters 0 (length plan.f.parameters)
+        ++ body)
+      ≡ code
+
+pub covered :
+    (plan : Plan) (code : List Instruction) → code_of plan ≡ some code → IsCovered plan code
+covered plan code is = by_test (is_covered plan) refl is
+  where
+    count : ℕ
+    count = length (local_types plan.f)
+
+    whole : List Instruction → List Instruction
+    whole body =
+        OpImm Addi Sp Sp (2 ^ 12 - frame_size count) ∷ store_parameters 0 (length plan.f.parameters)
+        ++ body
+
+    by_test : (test : Bool)
+        → is_covered plan ≡ test
+        → cond test
+            (bind (code_body count (frame_size count) plan.f.body) λ body. some (whole body))
+            none
+          ≡ some code
+        → IsCovered plan code
+    by_test false _ never = absurd (none-ne-some code never)
+    by_test true passes same =
+        let (body, is_body, made) =
+          bind_found (code_body count (frame_size count) plan.f.body) (λ body. some (whole body))
+            same in
+        record {
+          is_plain = grind_qf only passes;
+          has_no_table = grind_qf only passes;
+          are_few = grind_qf only passes;
+          have_homes = grind_qf only passes;
+          has_result = grind_qf only passes;
+          have = grind_qf only passes;
+          body = body;
+          is_body = is_body;
+          is_code = some-injective (whole body) code made;
+        }
+
+-- ## Small facts
+
+parameters_have :
+    (parameters others : List Ty) → HaveCode (parameters ++ others) → HaveCode parameters
+parameters_have [] _ _ = refl
+parameters_have (ty ∷ rest) others have =
+    let more = parameters_have rest others (grind_qf only have) in grind_qf only (have, more)
+
+same_count : (context : Context) (arguments : List Value) (types : List Ty)
+    → have_types context arguments types ≡ true
+    → length types ≡ length arguments
+same_count _ [] [] _ = refl
+same_count context (_ ∷ arguments) (_ ∷ types) typed =
+    let rest = same_count context arguments types (grind_qf only typed) in omega only rest
+same_count _ [] (_ ∷ _) never = absurd (cc only never)
+same_count _ (_ ∷ _) [] never = absurd (cc only never)
+
+result_in_word : (declarations : Declarations) (kind : Scalar)
+    → CanCarry kind
+    → direct_passing declarations (type_of_scalar kind) ≡ in_word
+result_in_word _ Scalar.a_bool _ = refl
+result_in_word declarations (Scalar.an_int ty) short = short_is_direct declarations ty short
+result_in_word _ (Scalar.a_float _) never = absurd never
+
+word_is_wide : (kind : Scalar) (value : Value)
+    → IsA kind value
+    → word_of value ≡ widened (type_of value) (word_of value)
+word_is_wide _ _ (is_bool true) = refl
+word_is_wide _ _ (is_bool false) = refl
+word_is_wide _ _ (is_int {ty} n short _) = sym (
+    wide_from_low ty (word_of (int ty n)) n short (word_small ty short n n n)
+      (word_low ty short n n n))
+
+-- Whichever way in, every value goes in one word.
+pub record InWords (setting : Setting) (it : Interface) (site : CallSite) : Type 0 where
+  pub passing : Concrete → Passing
+  pub passes : PassesWords passing
+  pub is_signature :
+      signature_of setting.program.declarations it.declared (routine_of site) site.arguments
+      ≡ record { parameters = passings passing site.arguments; result = in_word }
+
+in_words : (setting : Setting) (it : Interface) (site : CallSite) (kind : Scalar)
+    → site.callee.generic_args ≡ []
+    → site.result_type ≡ type_of_scalar kind
+    → CanCarry kind
+    → InWords setting it site
+in_words setting it
+      record { callee = callee; arguments = arguments; result_type = result_type; way = zero; .. }
+      kind none_given is can =
+    record {
+      passing = direct_passing setting.program.declarations;
+      passes = direct_words setting.program.declarations;
+      is_signature =
+          ap
+            (λ (given : List Concrete).
+              cond (eqb (length given) 0)
+                (signature_by (direct_passing setting.program.declarations)
+                  setting.program.declarations arguments result_type)
+                (it.declared callee.id))
+            none_given
+          ∙ ap
+              (λ passing. record {
+                parameters = passings (direct_passing setting.program.declarations) arguments;
+                result = passing;
+              })
+              (ap (direct_passing setting.program.declarations) is
+                ∙ result_in_word setting.program.declarations kind can);
+    }
+in_words setting it
+      record { callee = callee; arguments = arguments; result_type = result_type; way = suc _; .. }
+      kind _ is can =
+    record {
+      passing = word_passing;
+      passes = indirect_words;
+      is_signature =
+          ap (λ passing. record { parameters = passings word_passing arguments; result = passing })
+            (ap (direct_passing setting.program.declarations) is
+              ∙ result_in_word setting.program.declarations kind can);
+    }
+
+-- ## The theorem
+
+mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting)
+    (has_words : setting.program.declarations.target.pointer_size ≡ bits64)
+    (is_little : setting.program.declarations.target.endianness ≡ little_endian) (id : FunctionId)
+    (plan : Plan) (code : List Instruction) (has_mir : setting.program.functions id ≡ some plan.f)
+    (is_code : code_of plan ≡ some code)
+    (is_placed : (callee : Callee) (result : Concrete) (way address : ℕ)
+      → callee.id ≡ id
+      → way < 2
+      → setting.image.entry (function callee result way) ≡ some address
+      → HasCode setting.image address code) where
+  abbrev processor : Processor
+  processor = processor_of chip it
+
+  c : IsCovered plan code
+  c = covered plan code is_code
+
+  abbrev context : Context
+  context = own_context setting.program.declarations
+
+  abbrev count : ℕ
+  count = length (local_types plan.f)
+
+  mod _ (site : CallSite) (start : State processor) (same_id : site.callee.id ≡ id)
+      (is_own : HasOwnEntry processor setting site)
+      (entry : IsOwnEntry processor setting site start) where
+    abbrev core : Core
+    core = core_of chip start.cpu
+
+    abbrev top : ℕ
+    top = read Sp core
+
+    abbrev low : ℕ
+    low = top - frame_size count
+
+    abbrev mine : Range
+    mine = range low (top - low)
+
+    abbrev tree : Tree (Op ⊕ Call) Value
+    tree =
+        entered setting.program.declarations plan.f site.callee.generic_args site.arguments
+          site.result_type
+
+    abbrev at_tree : Thread
+    at_tree = resumed tree site.callers
+
+    abbrev base : State processor
+    base = after_step processor setting start at_tree start.memory
+
+    abbrev Exit : State processor → Type 0
+    Exit = IsExit processor setting site start
+
+    abbrev Goal : State processor → Type 0
+    Goal next =
+        Exit next
+        ⊎ (BothMoved processor setting start next
+            × ((next ≡ start) ⊎ CallsThen processor setting (λ after. after ≡ start) next))
+
+    abbrev reserving_frame : Bool → Thread
+    reserving_frame builds =
+        at_node (op (inl (reserve for_frame)) λ _. reserving builds for_tables tree) site.callers
+
+    is_at : start.thread ≡ reserving_frame false
+    is_at =
+        entry.has_entered
+        ∙ ap
+            (λ found.
+              resumed
+                (tree_for setting.program found (call site.callee site.arguments site.result_type))
+                site.callers)
+            (ap setting.program.functions same_id ∙ has_mir)
+        ∙ ap (λ n. at_node n site.callers) (root-node _)
+        ∙ ap reserving_frame c.has_no_table
+
+    first_step : Reaches processor setting Goal base → Reaches processor setting Goal start
+    first_step = by_step (
+        subst (λ thread. ThreadStep (program_in setting) thread at_tree) (sym is_at)
+          (reserves for_frame (λ _. tree) site.callers))
+
+    has_faulted : tree ≡ node fault → HasFaulted at_tree
+    has_faulted same =
+        subst HasFaulted
+          (sym (
+            ap (λ t. resumed t site.callers) same
+            ∙ ap (λ n. at_node n site.callers) (root-node fault)))
+          tt
+
+    mod _
+        (e : IsEntered setting.program.declarations has_words plan.f c.is_plain c.has_result c.have
+          site.callee.generic_args site.arguments site.result_type)
+        (valid : IsValid processor setting base) where
+      abbrev arguments : List Value
+      arguments = site.arguments
+
+      abbrev memory : Memory
+      memory = start.memory
+
+      abbrev Describes : Provenance → Type 0
+      Describes = (it.cache setting.program setting.image).Describes start.tables
+
+      known : AreKnown (get_elem? arguments)
+      known =
+          known_arguments context has_words arguments plan.f.parameters
+            (parameters_have plan.f.parameters plan.f.variables c.have) e.are_typed
+
+      counts : length plan.f.parameters ≡ length arguments
+      counts = same_count context arguments plan.f.parameters e.are_typed
+
+      few : length arguments ≤ 8
+      few = omega only (counts, c.are_few)
+
+      w : InWords setting it site
+      w = in_words setting it site e.kind e.has_none e.is_result e.can
+
+      abbrev signature : Signature
+      signature = record { parameters = passings w.passing arguments; result = in_word }
+
+      s :
+          IsStart setting signature core
+            (Encodes Describes memory)
+            (is_private setting memory)
+            (it.view start.tables site.callee)
+            site.callee arguments site.result_type
+      s =
+          subst
+            (λ signature.
+              IsStart setting signature core (Encodes Describes memory) (is_private setting memory)
+                (it.view start.tables site.callee) site.callee arguments site.result_type)
+            w.is_signature entry.is_call.passes
+
+      -- ## The stack
+
+      ends_at : arguments_end setting signature core ≡ top
+      ends_at =
+          let none_there = takes_no_stack w.passing w.passes arguments 0 known (omega only few) in
+          omega only none_there
+
+      frame_ends_at : processor.frame_top setting (routine_of site) arguments start.cpu ≡ top
+      frame_ends_at = ap (λ it. arguments_end setting it core) w.is_signature ∙ ends_at
+
+      is_inside_stack : (setting.stack.start + 4112 ≤ top) × (top ≤ end_of setting.stack)
+      is_inside_stack =
+          let above = s.has_result_place.is_above.1 in
+          (omega only (s.has_limit, s.is_above_limit), omega only (above, ends_at))
+
+      is_top_low : top < 2 ^ 47
+      is_top_low =
+          let mapped = valid.0.is_mapped (top - 1) (grind_qf only is_inside_stack) in
+          omega only mapped.1
+
+      is_low : (address n : ℕ) → setting.image.bytes address ≡ some n → address < 2 ^ 47
+      is_low address n found =
+          let mapped = valid.0.is_mapped address (grind_qf only found) in omega only mapped.1
+
+      room : HasRoom count low top
+      room = record {
+        is_few = c.have_homes;
+        is_size = omega only (is_inside_stack, c.have_homes);
+        is_aligned = omega only (is_inside_stack, c.have_homes, s.is_aligned);
+        is_low = is_top_low;
+      }
+
+      is_ours :
+          (address : ℕ) → in_range mine address ≡ true → is_private setting memory address ≡ true
+      is_ours address inside =
+          private_unless_owned setting memory start.cpu.bytes address valid.0
+            (grind_qf only (inside, is_inside_stack, room.is_size, c.have_homes))
+            λ id part owned has.
+              let free =
+                subst (λ t. lies_on (range t (end_of setting.stack - t)) part.addresses ≡ true)
+                  frame_ends_at (entry.is_call.stack_is_free id part owned) in
+              grind_qf only (free, has, inside, is_top_low, is_inside_stack)
+
+      -- ## The registers
+
+      number_is_word : (n : ℕ) → read_number n core < 2 ^ 64
+      number_is_word zero = omega
+      number_is_word (suc n) = follows.are_words start.cpu.registers (suc n)
+
+      in_place : (local : ℕ) (value : Value)
+          → get_elem? arguments local ≡ some value
+          → read (word_register local) core ≡ word_of value
+      in_place local value found =
+          ap (λ r. read (word_register r) core) omega
+          ∙ in_registers w.passing w.passes setting is_little (passings w.passing arguments) in_word
+              core (λ r _. number_is_word (number (word_register r))) Describes memory
+              (is_private setting memory) arguments 0 known (omega only few) s.has_arguments local
+              value found
+
+      -- ## The end
+
+      body_is :
+          tree ≡ body_tree setting.program.declarations has_words plan.f c.is_plain c.has_result
+            c.have arguments
+      body_is = e.is_tree
+
+      abbrev ending : Flow → Tree (Op ⊕ Call) Value
+      ending flow = or_fault (returned_value context plan.f.result flow)
+
+      exits :
+          (registers : chip.Registers) (there amount : ℕ) (last : Core)
+          (done : IsDone context has_words plan.f arguments core low top there last)
+          → Shows chip registers there last
+          → tree ≡ pure done.value
+          → Exit (record base {
+            cpu = record { registers = registers; bytes = last.bytes };
+            instructions = amount;
+          })
+      exits registers there amount last done shows is_tree = record {
+        result = done.value;
+        is_returning =
+            ap (λ t. resumed t site.callers) is_tree
+            ∙ ap (λ n. at_node n site.callers) (root-node (ret done.value));
+        is_return = record {
+          in_sync = λ id block address found has.
+              subst (Encodes Describes memory (block.contents address))
+                (sym (done.keeps_bytes address (not_ours id block address found has)))
+                (entry.is_call.in_sync id block address found has);
+          returns =
+              subst
+                (λ signature.
+                  HasReturned setting signature core (Encodes Describes memory) done.value
+                    (chip.program_counter registers) now)
+                (sym w.is_signature)
+                (record {
+                  has_result =
+                      subst
+                        (λ word.
+                          Holds setting.program.declarations (Encodes Describes memory) done.value
+                            (word_bytes word))
+                        (sym in_a0)
+                        (holds_word setting.program.declarations is_little Describes memory
+                          done.kind done.value done.is);
+                  is_widened = λ _.
+                      in_a0
+                      ∙ word_is_wide done.kind done.value done.is
+                      ∙ ap (widened (type_of done.value)) (sym in_a0);
+                  is_back = (shows.is_at ∙ done.is_back, shows.register 1 ∙ done.has_sp);
+                  keeps_registers = λ i. [ kept 7 refl i, kept 8 refl i, kept 17 refl i,
+                      kept 18 refl i, kept 19 refl i, kept 20 refl i, kept 21 refl i,
+                      kept 22 refl i, kept 23 refl i, kept 24 refl i, kept 25 refl i,
+                      kept 26 refl i, kept 2 refl i, kept 3 refl i ];
+                });
+          memory = record {
+            same_addresses = λ _ block found _. (block, found, refl, refl);
+            same_stack_blocks = λ _. refl;
+            same_private_bytes =
+                λ address kept _. done.keeps_bytes address (is_above address (grind_qf only kept));
+          };
+          tables = no_updates;
+        };
+        same_frames = ap (λ thread. frames_after thread start.frames) is_at;
+      }
+        where
+          now : Core
+          now = record { register = chip.register registers; bytes = last.bytes }
+
+          in_a0 : read A0 now ≡ word_of done.value
+          in_a0 = shows.register 9 ∙ done.has_result
+
+          kept : (n : ℕ)
+              → is_scratch (suc n) ≡ false
+              → chip.register registers (suc n) ≡ chip.register start.cpu.registers (suc n)
+          kept n is_kept = shows.register n ∙ done.keeps_registers n is_kept
+
+          is_above : (address : ℕ)
+              → leb (processor.frame_top setting (routine_of site) arguments start.cpu) address
+                ≡ true
+              → in_range mine address ≡ false
+          is_above address above =
+              let past : leb top address ≡ true =
+                subst (λ t. leb t address ≡ true) frame_ends_at above in
+              grind_qf only (past, is_inside_stack)
+
+          not_ours : (id : BlockId) (block : Block) (address : ℕ)
+              → get_elem? memory id ≡ some block
+              → has_byte address block ≡ true
+              → in_range mine address ≡ false
+          not_ours id block address found has = by_test (in_range mine address) refl
+            where
+              by_test : (test : Bool) → in_range mine address ≡ test → in_range mine address ≡ false
+              by_test false outside = outside
+              by_test true inside =
+                  let private = is_ours address inside in
+                  let taken = any_at (has_byte address) memory id block found has in
+                  grind_qf only (private, taken)
+
+      finishes : (registers : chip.Registers) (amount there : ℕ) (last : Core)
+          → IsDone context has_words plan.f arguments core low top there last
+          → Shows chip registers there last
+          → Reaches processor setting Goal (record base {
+            cpu = record { registers = registers; bytes = last.bytes };
+            instructions = amount;
+          })
+      finishes registers amount there last done shows =
+          by_type (has_type context done.value plan.f.result) refl
+        where
+          ends_with : (test : Bool)
+              → has_type context done.value plan.f.result ≡ test
+              → tree ≡ or_fault (only_if test done.value)
+          ends_with test same =
+              body_is
+              ∙ ap (λ t. t >>= ending) done.is_tree
+              ∙ pure-bind (returning done.value) ending
+              ∙ ap (λ t. or_fault (only_if t done.value)) same
+
+          by_type : (test : Bool)
+              → has_type context done.value plan.f.result ≡ test
+              → Reaches processor setting Goal (record base {
+                cpu = record { registers = registers; bytes = last.bytes };
+                instructions = amount;
+              })
+          by_type false wrong = faults (has_faulted (ends_with false wrong))
+          by_type true right =
+              arrives (inl (exits registers there amount last done shows (ends_with true right)))
+
+      goes : Reaches processor setting Goal base
+      goes =
+          elim (runs_function context has_words plan.f arguments core low top is_low room refl
+            s.can_return (number_is_word 1) valid.0.has_bytes few counts known in_place c.body
+            {here = chip.program_counter start.cpu.registers} c.is_body
+            (subst (HasCode setting.image (chip.program_counter start.cpu.registers))
+              (sym c.is_code)
+              (is_placed site.callee site.result_type site.way
+                (chip.program_counter start.cpu.registers) same_id is_own entry.is_call.is_at))) [
+                  | inl faulty ↦ faults (has_faulted
+                        (body_is ∙ ap (λ t. t >>= ending) faulty ∙ fault-bind ending))
+                  | inr (inl (last, falls)) ↦ faults (has_faulted
+                        (body_is ∙ ap (λ t. t >>= ending) falls ∙ pure-bind (normally last) ending))
+                  | inr (inr run) ↦
+                      runs_reach follows it setting mine (omega only (is_top_low, room.is_size))
+                        base is_ours finishes run start.cpu.registers start.instructions
+                        (record { is_at = refl; register = λ _. refl })
+                ]
+
+    pub reaches : Reaches processor setting Goal start
+    reaches =
+        first_step
+          (elim (enters setting.program.declarations has_words plan.f c.is_plain c.has_result c.have
+            site.callee.generic_args site.arguments site.result_type) [
+              | inl same ↦ faults (has_faulted same)
+              | inr e ↦ assumes λ valid. goes e valid
+            ])
+
+  pub code_implements : ImplementsOwn processor setting id
+  code_implements site start same_id is_own entry = record {
+    Invariant = λ now. now ≡ start;
+    at_start = refl;
+    is_kept = λ now same.
+        subst
+          (λ from.
+            Reaches processor setting
+              (λ next.
+                IsExit processor setting site start next
+                ⊎ (BothMoved processor setting from next
+                    × ((next ≡ start) ⊎ CallsThen processor setting (λ after. after ≡ start) next)))
+              from)
+          (sym same) (reaches site start same_id is_own entry);
+  }

@@ -1,0 +1,43 @@
+-- What each loop still has to emit is all that is left of its function's code.
+
+from RattleGenerated.Prelude use ThisTarget
+mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ◌-◌
+from Rattle.base.specs.Text use Bytes
+from Rattle.mir.specs.Bodies use body_of
+from Rattle.mir.specs.Meaning use ty_of
+use Rattle.riscv_backend.crate.given {𝓁} as goal
+from Rattle.riscv_backend.specs.Emits use Emits
+from Rattle.riscv_refinement.specs.Code use code_body, has_code, scalar_of, store_parameters
+from RattleLanguage.Options use all
+from std.Bool use true
+from std.List use map
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub function-have_code : goal.function-have_code-given {0}
+function-have_code = record {
+  loop-ty = λ now.
+      all (λ ty. has_code (scalar_of ty)) (map ty_of now.ty-iterator) ≡ true
+      → all (λ ty. has_code (scalar_of ty)) (map ty_of now.args.types) ≡ true;
+}
+
+abbrev pub function-store_parameters : goal.function-store_parameters-given {0}
+function-store_parameters = record {
+  loop-index = λ now.
+      (last : Bytes)
+      → Emits now.out.old (some (store_parameters now.index (now.args.count - now.index))) last
+      → Emits now.args.out.old (some (store_parameters 0 now.args.count)) last;
+}
+
+abbrev pub statement-compile_body : goal.statement-compile_body-given {0}
+statement-compile_body = record {
+  loop-statement = λ now.
+      (now.count ≡ now.args.count)
+      × (now.size ≡ now.args.size)
+      × ((last : Bytes)
+          → Emits now.out.old
+              (code_body now.args.count now.args.size (body_of now.statement-iterator)) last
+          → Emits now.args.out.old (code_body now.args.count now.args.size (body_of now.args.body))
+              last);
+}

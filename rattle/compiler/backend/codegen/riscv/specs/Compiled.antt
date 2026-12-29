@@ -1,0 +1,24 @@
+-- What the bytes of a whole function are.
+
+from Rattle.base.specs.Text use Bytes
+from Rattle.riscv_backend.specs.Emits use Emits
+from Rattle.riscv_refinement.specs.Code use Nest, Plan, code_of
+from RattleLanguage.Syntax use Function
+from RattleTables.Requests use Needs
+from std.Bool use Bool, false
+from std.List use []
+
+-- Its table isn't in its frame. Nothing else in a plan but the function matters yet.
+abbrev pub plan_of : Function → Needs → (is_plain : Bool) → Nest → Plan
+plan_of f needs is_plain nest = record {
+  f = f;
+  instantiates = false;
+  needs = needs;
+  is_plain = is_plain;
+  nest = nest;
+}
+
+abbrev pub IsCompiled : Function → Bytes → Type 0
+IsCompiled f bytes =
+    (needs : Needs) (is_plain : Bool) (nest : Nest)
+    → Emits [] (code_of (plan_of f needs is_plain nest)) bytes

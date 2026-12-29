@@ -1,0 +1,359 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Integers as widened words, and what the instructions compute from them.
+
+from Prim.Native.Nat use
+    bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.riscv_refinement.specs.Convention use widened
+from RattleIntegers.Integer use
+    eqb_ℤ, leb_ℤ, ltb_ℤ, modulo, negative_part, negsuc, pos, positive_part, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from RattleIntegers.Proofs.Modulo use modulo-add, modulo-lt, modulo-mul, modulo-sub
+from RattleLanguage.Proofs.Value use to_bits-from_bits, to_bits-lt
+from RattleLanguage.Syntax use IntTy, Ty, i128, i16, i32, i64, i8, u128, u16, u32, u64, u8
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Value, bool, fits, from_bits, int, is_signed, to_bits, width
+from SailRV64.Bits use
+    add_bits, shift_left, shift_right, shift_right_arith, sign_extend, signed, signed_less, sub_bits
+from SailRV64.Execute use iop_value, mul_value, rop_value, sop_value
+use SailRV64.Syntax
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use eqb, leb, ltb
+use native.Int as Z
+from native.Int use neg_succ, of_nat
+use native.Nat
+from std.Bool use Bool, cond, false, not, true
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The types that a word holds
+abbrev pub is_short : IntTy → Bool
+is_short u128 = false
+is_short i128 = false
+is_short _ = true
+
+abbrev pub wide : IntTy → ℕ → ℕ
+wide ty = widened (scalar (Ty.int ty))
+
+-- The word that stands for a value
+abbrev pub word_of : Value → ℕ
+word_of (int ty n) = wide ty (to_bits ty n)
+word_of (bool b) = cond b 1 0
+word_of _ = 0
+
+pub wide-lt : (ty : IntTy) (n : ℕ) → is_short ty ≡ true → n < 2 ^ 64 → wide ty n < 2 ^ 64
+unfolding sign_extend
+wide-lt u128 _ never _ = absurd (cc only never)
+wide-lt i128 _ never _ = absurd (cc only never)
+wide-lt _ n _ small = grind
+
+-- Widening keeps the low bits,
+pub wide-mod : (ty : IntTy) (n : ℕ)
+    → is_short ty ≡ true
+    → n < 2 ^ 64
+    → wide ty n % 2 ^ width ty ≡ n % 2 ^ width ty
+unfolding sign_extend
+wide-mod u128 _ never _ = absurd (cc only never)
+wide-mod i128 _ never _ = absurd (cc only never)
+wide-mod _ n _ small = grind
+
+-- and depends on nothing else.
+pub wide_of_mod :
+    (ty : IntTy) (n : ℕ) → is_short ty ≡ true → n < 2 ^ 64 → wide ty (n % 2 ^ width ty) ≡ wide ty n
+unfolding sign_extend
+wide_of_mod u128 _ never _ = absurd (cc only never)
+wide_of_mod i128 _ never _ = absurd (cc only never)
+wide_of_mod _ n _ small = grind
+
+-- ## The model's signed numbers
+
+-- A signed word, in the form that `native.Int` computes with
+abbrev pub reading : (a : ℕ) → Bool → Z.ℤ
+reading a below = cond below (of_nat a) (neg_succ (2 ^ 64 - 1 - a))
+
+pub reads : (a : ℕ) → a < 2 ^ 64 → signed 64 a ≡ reading a (ltb a (2 ^ 63))
+unfolding signed
+reads a small = go (ltb a (2 ^ 63)) refl
+  where
+    go : (b : Bool)
+        → ltb a (2 ^ 63) ≡ b
+        → cond b (of_nat a) (of_nat a Z.- of_nat (2 ^ 64)) ≡ reading a b
+    go true _ = refl
+    go false _ = omega Z.linear
+
+pub signed_less_is : (a b : ℕ)
+    → a < 2 ^ 64
+    → b < 2 ^ 64
+    → signed_less 64 a b ≡ ltb ((a + 2 ^ 63) % 2 ^ 64) ((b + 2 ^ 63) % 2 ^ 64)
+signed_less_is a b small_a small_b =
+    rw (reads a small_a, reads b small_b) (go (ltb a (2 ^ 63)) (ltb b (2 ^ 63)) refl refl)
+  where
+    go : (p q : Bool)
+        → ltb a (2 ^ 63) ≡ p
+        → ltb b (2 ^ 63) ≡ q
+        → Z.ltb (reading a p) (reading b q) ≡ ltb ((a + 2 ^ 63) % 2 ^ 64) ((b + 2 ^ 63) % 2 ^ 64)
+    go true true h k = grind Z.linear
+    go true false h k = grind Z.linear
+    go false true h k = grind Z.linear
+    go false false h k = grind Z.linear
+
+over : (m p : ℕ) → 0 < p → neg_succ m Z./ of_nat p ≡ neg_succ (m / p)
+over m zero positive = absurd omega
+over m (suc p) _ = Z.neg_succ-div-of_nat m p
+
+low_of_positive : (n : ℕ) → n < 2 ^ 64 → Z.up (of_nat n Z.% of_nat (2 ^ 64)) ≡ n
+unfolding Z.computes
+low_of_positive n small = native.Nat.mod-eq_of_lt small
+
+low_of_negative : (n : ℕ) → n < 2 ^ 64 → Z.up (neg_succ n Z.% of_nat (2 ^ 64)) ≡ 2 ^ 64 - 1 - n
+unfolding Z.computes
+low_of_negative n small = grind_qf only small
+
+arith : (count a : ℕ)
+    → a < 2 ^ 64
+    → 0 < 2 ^ count
+    → shift_right_arith 64 a count
+      ≡ cond (ltb a (2 ^ 63)) (a / 2 ^ count) (2 ^ 64 - 1 - (2 ^ 64 - 1 - a) / 2 ^ count)
+unfolding shift_right_arith SailRV64.Bits.to_bits
+arith count a small positive = rw (reads a small) (go (ltb a (2 ^ 63)))
+  where
+    go : (b : Bool)
+        → Z.up (reading a b Z./ of_nat (2 ^ count) Z.% of_nat (2 ^ 64))
+          ≡ cond b (a / 2 ^ count) (2 ^ 64 - 1 - (2 ^ 64 - 1 - a) / 2 ^ count)
+    go true =
+        ap (λ x. Z.up (x Z.% of_nat (2 ^ 64))) (sym (Z.of_nat-div a (2 ^ count)))
+        ∙ low_of_positive (a / 2 ^ count) (omega (small, native.Nat.div-le_self a (2 ^ count)))
+    go false =
+        ap (λ x. Z.up (x Z.% of_nat (2 ^ 64))) (over (2 ^ 64 - 1 - a) (2 ^ count) positive)
+        ∙ low_of_negative ((2 ^ 64 - 1 - a) / 2 ^ count)
+            (omega (native.Nat.div-le_self (2 ^ 64 - 1 - a) (2 ^ count)))
+
+-- ## `narrow`
+
+pub by_and : (n : ℕ) → n < 2 ^ 64 → iop_value Syntax.ANDI n 255 ≡ wide u8 n
+unfolding iop_value
+by_and n small = bit_and-two-pow-sub-one 8 n
+
+pub by_shifts : (n : ℕ) → n < 2 ^ 64 → shift_right (shift_left 64 n 48) 48 ≡ wide u16 n
+unfolding shift_right shift_left
+by_shifts n small = grind
+
+pub by_arith_8 : (n : ℕ) → n < 2 ^ 64 → shift_right_arith 64 (shift_left 64 n 56) 56 ≡ wide i8 n
+unfolding shift_left sign_extend
+by_arith_8 n small = arith 56 (n * 2 ^ 56 % 2 ^ 64) omega omega ∙ grind
+
+pub by_arith_16 : (n : ℕ) → n < 2 ^ 64 → shift_right_arith 64 (shift_left 64 n 48) 48 ≡ wide i16 n
+unfolding shift_left sign_extend
+by_arith_16 n small = arith 48 (n * 2 ^ 48 % 2 ^ 64) omega omega ∙ grind
+
+pub by_addiw : (n : ℕ)
+    → n < 2 ^ 64
+    → sign_extend 32 64 (add_bits 64 n (sign_extend 12 64 0) % 2 ^ 32) ≡ wide u32 n
+unfolding sign_extend add_bits
+by_addiw n small = grind
+
+-- ## Order
+
+pub less-unsigned : (ty : IntTy) (a b : ℤ)
+    → is_short ty ≡ true
+    → is_signed ty ≡ false
+    → fits ty a ≡ true
+    → fits ty b ≡ true
+    → ltb (wide ty (to_bits ty a)) (wide ty (to_bits ty b)) ≡ ltb_ℤ a b
+unfolding sign_extend
+less-unsigned u8 a b _ _ x y = grind
+less-unsigned u16 a b _ _ x y = grind
+less-unsigned u32 a b _ _ x y = grind
+less-unsigned u64 a b _ _ x y = grind
+less-unsigned _ a b short unsigned _ _ = absurd (cc only (short, unsigned))
+
+pub less-signed : (ty : IntTy) (a b : ℤ)
+    → is_short ty ≡ true
+    → is_signed ty ≡ true
+    → fits ty a ≡ true
+    → fits ty b ≡ true
+    → signed_less 64 (wide ty (to_bits ty a)) (wide ty (to_bits ty b)) ≡ ltb_ℤ a b
+unfolding sign_extend
+less-signed i8 a b _ _ x y = signed_less_is _ _ grind grind ∙ grind
+less-signed i16 a b _ _ x y = signed_less_is _ _ grind grind ∙ grind
+less-signed i32 a b _ _ x y = signed_less_is _ _ grind grind ∙ grind
+less-signed i64 a b _ _ x y = signed_less_is _ _ grind grind ∙ grind
+less-signed _ a b short is_signed _ _ = absurd (cc only (short, is_signed))
+
+-- ## The value of each operator
+
+-- A word that agrees with the value's bits, however it was made
+pub wide_from_low : (ty : IntTy) (n : ℕ) (value : ℤ)
+    → is_short ty ≡ true
+    → n < 2 ^ 64
+    → n % 2 ^ width ty ≡ to_bits ty value
+    → wide ty n ≡ wide ty (to_bits ty value)
+wide_from_low ty n value short small same = sym (wide_of_mod ty n short small) ∙ ap (wide ty) same
+
+-- A narrower remainder of a remainder at 64 bits
+pub low_of_word :
+    (ty : IntTy) (n : ℕ) → is_short ty ≡ true → n % 2 ^ 64 % 2 ^ width ty ≡ n % 2 ^ width ty
+low_of_word u128 _ never = absurd (cc only never)
+low_of_word i128 _ never = absurd (cc only never)
+low_of_word _ n _ = omega
+
+low_difference : (ty : IntTy) (m n : ℕ)
+    → is_short ty ≡ true
+    → m < 2 ^ 64
+    → n < 2 ^ 64
+    → (2 ^ 64 + m - n) % 2 ^ 64 % 2 ^ width ty
+      ≡ (m % 2 ^ width ty + (2 ^ width ty - n % 2 ^ width ty)) % 2 ^ width ty
+low_difference u128 _ _ never _ _ = absurd (cc only never)
+low_difference i128 _ _ never _ _ = absurd (cc only never)
+low_difference _ m n _ small_m small_n = omega
+
+mod _ (ty : IntTy) (short : is_short ty ≡ true) (a b : ℤ) where
+  abbrev x : ℕ
+  x = wide ty (to_bits ty a)
+
+  abbrev y : ℕ
+  y = wide ty (to_bits ty b)
+
+  bits_small : (n : ℤ) → to_bits ty n < 2 ^ 64
+  bits_small n = small ty short (to_bits-lt ty n)
+    where
+      small : (ty : IntTy) → is_short ty ≡ true → {m : ℕ} → m < 2 ^ width ty → m < 2 ^ 64
+      small u128 never _ = absurd (cc only never)
+      small i128 never _ = absurd (cc only never)
+      small _ _ less = omega less
+
+  pub word_small : (n : ℤ) → wide ty (to_bits ty n) < 2 ^ 64
+  word_small n = wide-lt ty (to_bits ty n) short (bits_small n)
+
+  pub word_low : (n : ℤ) → wide ty (to_bits ty n) % 2 ^ width ty ≡ to_bits ty n
+  word_low n =
+      wide-mod ty (to_bits ty n) short (bits_small n) ∙ native.Nat.mod-eq_of_lt (to_bits-lt ty n)
+
+  positive : 0 < 2 ^ width ty
+  positive = native.Bits.two-pow-pos (width ty)
+
+  pub adds : wide ty (add_bits 64 x y) ≡ wide ty (to_bits ty (a +ℤ b))
+  unfolding add_bits
+  adds = wide_from_low ty _ (a +ℤ b) short omega (
+      low_of_word ty (x + y) short
+      ∙ native.Nat.add-mod x y (2 ^ width ty)
+      ∙ ap₂ (λ p q. (p + q) % 2 ^ width ty) (word_low a) (word_low b)
+      ∙ sym (modulo-add (2 ^ width ty) positive a b))
+
+  pub subtracts : wide ty (sub_bits 64 x y) ≡ wide ty (to_bits ty (a -ℤ b))
+  unfolding sub_bits
+  subtracts = wide_from_low ty _ (a -ℤ b) short omega (
+      low_difference ty x y short (word_small a) (word_small b)
+      ∙ ap₂ (λ p q. (p + (2 ^ width ty - q)) % 2 ^ width ty) (word_low a) (word_low b)
+      ∙ sym (modulo-sub (2 ^ width ty) positive a b))
+
+  pub multiplies : wide ty (x * y % 2 ^ 64) ≡ wide ty (to_bits ty (a *ℤ b))
+  multiplies = wide_from_low ty _ (a *ℤ b) short omega (
+      low_of_word ty (x * y) short
+      ∙ native.Nat.mul-mod x y (2 ^ width ty)
+      ∙ ap₂ (λ p q. p * q % 2 ^ width ty) (word_low a) (word_low b)
+      ∙ sym (modulo-mul (2 ^ width ty) positive a b))
+
+  pub bitwise_is : (f : ℕ → ℕ → ℕ)
+      → ((k p q : ℕ) → f p q % 2 ^ k ≡ f (p % 2 ^ k) (q % 2 ^ k))
+      → wide ty (f x y) ≡ wide ty (to_bits ty (from_bits ty (f (to_bits ty a) (to_bits ty b))))
+  bitwise_is f keeps =
+      let small : (k p q : ℕ) → p < 2 ^ k → q < 2 ^ k → f p q < 2 ^ k = λ k p q less_p less_q.
+        subst (λ n. n < 2 ^ k)
+          (keeps k p q ∙ ap₂ f (native.Nat.mod-eq_of_lt less_p) (native.Nat.mod-eq_of_lt less_q))
+          (native.Nat.mod-lt (f p q) (native.Bits.two-pow-pos k)) in
+      wide_from_low ty (f x y) _ short (small 64 x y (word_small a) (word_small b)) (
+        keeps (width ty) x y
+        ∙ ap₂ f (word_low a) (word_low b)
+        ∙ sym (
+            to_bits-from_bits ty _
+              (small (width ty) (to_bits ty a) (to_bits ty b) (to_bits-lt ty a) (to_bits-lt ty b))))
+
+-- ## Multiplication in the model
+
+product_bits : (n : ℕ) (z c : Z.ℤ)
+    → z ≡ of_nat n Z.+ of_nat (2 ^ 128) Z.* c
+    → SailRV64.Bits.to_bits 128 z ≡ n % 2 ^ 128
+unfolding SailRV64.Bits.to_bits Z.computes
+product_bits n z c same =
+    ap (λ x. Z.up (x Z.% of_nat (2 ^ 128))) same
+    ∙ ap Z.up (Z.add-mul-mod_self_left (of_nat n) (of_nat (2 ^ 128)) c)
+
+negatives : (m n : ℕ) → neg_succ m Z.* neg_succ n ≡ of_nat (suc m * suc n)
+unfolding Z.computes
+negatives m n = Z.diff-mul-diff 0 (suc m) 0 (suc n) ∙ Z.diff-eq _ _ (suc m * suc n) 0 omega
+
+left_negative : (m n : ℕ) → neg_succ m Z.* of_nat n ≡ Z.neg_of_nat (suc m * n)
+unfolding Z.computes
+left_negative m n =
+    Z.diff-mul-diff 0 (suc m) n 0
+    ∙ Z.diff-eq _ _ 0 (suc m * n) omega
+    ∙ Z.diff-eq-sub 0 (suc m * n)
+    ∙ Z.zero-add _
+
+right_negative : (m n : ℕ) → of_nat m Z.* neg_succ n ≡ Z.neg_of_nat (m * suc n)
+unfolding Z.computes
+right_negative m n =
+    Z.diff-mul-diff m 0 0 (suc n)
+    ∙ Z.diff-eq _ _ 0 (m * suc n) omega
+    ∙ Z.diff-eq-sub 0 (m * suc n)
+    ∙ Z.zero-add _
+
+crossed : (m a b x y : ℕ) → x + a ≡ m → y + b ≡ m → x * y + m * (a + b) ≡ a * b + m * m
+crossed m a b x y p q = rw (sym p) (omega (ap (x *◌) (q ∙ sym p), ap (a *◌) (q ∙ sym p)))
+
+product_reading : (a b : ℕ) (p q : Bool)
+    → a < 2 ^ 64
+    → b < 2 ^ 64
+    → SailRV64.Bits.to_bits 128 (reading a p Z.* reading b q)
+      ≡ (a * b + 2 ^ 64 * (cond p 0 (2 ^ 64 - b) + cond q 0 (2 ^ 64 - a))) % 2 ^ 128
+product_reading a b true true _ _ = product_bits _ _ Z.𝟘 (sym (Z.of_nat-mul a b) ∙ omega Z.linear)
+product_reading a b true false less_a less =
+    let e : a * suc (2 ^ 64 - 1 - b) + a * b ≡ 2 ^ 64 * a =
+      omega (ap (a *◌) {x = suc (2 ^ 64 - 1 - b) + b} {y = 2 ^ 64} omega) in
+    product_bits _ _ (neg_succ 0) (right_negative _ _ ∙ omega (Z.linear, e))
+product_reading a b false true less less_b =
+    let e : suc (2 ^ 64 - 1 - a) * b + a * b ≡ 2 ^ 64 * b =
+      omega (ap (◌* b) {x = suc (2 ^ 64 - 1 - a) + a} {y = 2 ^ 64} omega) in
+    product_bits _ _ (neg_succ 0) (left_negative _ _ ∙ omega (Z.linear, e))
+product_reading a b false false less_a less_b =
+    let e = crossed (2 ^ 64) a b (suc (2 ^ 64 - 1 - a)) (suc (2 ^ 64 - 1 - b)) omega omega in
+    product_bits _ _ (neg_succ 0) (negatives _ _ ∙ omega (Z.linear, e))
+
+low_part : (n c : ℕ) → (n + 2 ^ 64 * c) % 2 ^ 128 / 2 ^ 0 % 2 ^ 64 ≡ n % 2 ^ 64
+low_part n c = omega
+
+pub mul_is : (a b : ℕ) → a < 2 ^ 64 → b < 2 ^ 64 → mul_value Syntax.low_signed a b ≡ a * b % 2 ^ 64
+unfolding mul_value
+mul_is a b less_a less_b =
+    ap₂ (λ x y. SailRV64.Bits.to_bits 128 (x Z.* y) / 2 ^ 0 % 2 ^ 64) (reads a less_a)
+      (reads b less_b)
+    ∙ ap (λ n. n / 2 ^ 0 % 2 ^ 64)
+        (product_reading a b (ltb a (2 ^ 63)) (ltb b (2 ^ 63)) less_a less_b)
+    ∙ low_part (a * b) _
+
+-- ## Equality and order
+
+pub same_words : (ty : IntTy) (a b : ℤ)
+    → is_short ty ≡ true
+    → fits ty a ≡ true
+    → fits ty b ≡ true
+    → eqb (wide ty (to_bits ty a)) (wide ty (to_bits ty b)) ≡ eqb_ℤ a b
+unfolding sign_extend
+same_words u128 _ _ never _ _ = absurd (cc only never)
+same_words i128 _ _ never _ _ = absurd (cc only never)
+same_words _ a b _ x y = grind
+
+pub not_less : (a b : ℤ) → not (ltb_ℤ b a) ≡ leb_ℤ a b
+not_less a b = grind
+
+pub is_zero : (m n : ℕ) → m < 2 ^ 64 → n < 2 ^ 64 → ltb (sub_bits 64 m n) 1 ≡ eqb m n
+unfolding sub_bits
+is_zero m n less_m less_n = grind
+
+pub is_nonzero : (m n : ℕ) → m < 2 ^ 64 → n < 2 ^ 64 → ltb 0 (sub_bits 64 m n) ≡ not (eqb m n)
+unfolding sub_bits
+is_nonzero m n less_m less_n = grind
+
+pub flipped : (b : Bool) → bit_xor (cond b 1 0) 1 ≡ cond (not b) 1 0
+flipped true = refl
+flipped false = refl

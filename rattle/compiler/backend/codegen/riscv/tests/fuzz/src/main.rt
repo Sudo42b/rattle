@@ -1,0 +1,301 @@
+//! Tests the generator against the interpreter, on random functions over integers.
+//!
+//! This prints an assembly file with each function's code, the arguments of its call and the result
+//! that the interpreter gives. `check.c` makes the calls on RV64, and `compare.sh` runs it all.
+
+use base::ItemId;
+use interpreter::{Options, Outcome, Program};
+use mir::{
+    BinaryOp, BodyBuf, Entry, Format, Function, Generics, IntTy, List, Mode, Operand,
+    PackedFunction, Rvalue, Statement, Ty, UnaryOp,
+};
+
+const USAGE: &str = "usage: riscv_fuzz SEED COUNT";
+
+const TYPES: [Ty; 11] = [
+    Ty::Bool,
+    Ty::Usize,
+    Ty::Isize,
+    Ty::Int(IntTy::U8),
+    Ty::Int(IntTy::U16),
+    Ty::Int(IntTy::U32),
+    Ty::Int(IntTy::U64),
+    Ty::Int(IntTy::I8),
+    Ty::Int(IntTy::I16),
+    Ty::Int(IntTy::I32),
+    Ty::Int(IntTy::I64),
+];
+
+const MODES: [Mode; 8] = [
+    Mode::Strict,
+    Mode::Wrapping,
+    Mode::Wrapping,
+    Mode::Wrapping,
+    Mode::Wrapping,
+    Mode::Wrapping,
+    Mode::Wrapping,
+    Mode::Wrapping,
+];
+
+fn main() {
+    let words: Vec<String> = std::env::args().collect();
+    let seed = words.get(1).expect(USAGE).parse::<u64>().expect(USAGE);
+    let count = words.get(2).expect(USAGE).parse::<u32>().expect(USAGE);
+    check_refusals();
+
+    let mut random = Random::new(seed);
+    let (mut code, mut calls) = (String::new(), String::new());
+    let (mut made, mut faulted) = (0u32, 0u32);
+    while made < count {
+        let packed = random_function(&mut random);
+        let function = packed.get();
+        let arguments: Vec<u64> = function
+            .parameters
+            .clone()
+            .map(|ty| random.integer(width(ty)))
+            .collect();
+        let Some(result) = interpret(&packed, &arguments) else {
+            faulted += 1;
+            continue;
+        };
+
+        let bytes = riscv_backend::compile(&function).expect("the generator covers it");
+        code.push_str(&format!("f{made}:\n"));
+        for word in bytes.chunks_exact(4) {
+            let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+            code.push_str(&format!(".4byte {word}\n"));
+        }
+
+        calls.push_str(
+            &format!(".quad f{made}, {}, {result}, {}", kind(function.result), arguments.len()),
+        );
+        let mut types = function.parameters.clone();
+        for index in 0..8 {
+            let ty = types.next().unwrap_or(Ty::Usize);
+            let bits = arguments.get(index).copied().unwrap_or(0);
+            calls.push_str(&format!(", {}, {bits}", kind(ty)));
+        }
+        calls.push_str("\n");
+        made += 1;
+    }
+
+    println!(".text\n.balign 4\n{code}");
+    println!(".section .rodata\n.balign 8\n.globl calls\ncalls:\n{calls}.quad 0");
+    eprintln!("seed {seed}: {made} functions, and {faulted} left out for undefined behavior");
+}
+
+fn width(ty: Ty) -> u32 {
+    match ty {
+        Ty::Bool => 1,
+        Ty::Int(own) => own.width(),
+        _ => 64,
+    }
+}
+
+/// How `check.c` names the type.
+fn kind(ty: Ty) -> u32 {
+    let is_signed = match ty {
+        Ty::Int(own) => own.is_signed(),
+        _ => ty == Ty::Isize,
+    };
+    width(ty) + is_signed as u32
+}
+
+/// The result's bits, unless the run has undefined behavior.
+fn interpret(function: &PackedFunction, arguments: &[u64]) -> Option<u64> {
+    let mut program = Program::new(limits::CompilationConfig::default());
+    let id = ItemId::root("f");
+    program.add_function(id, "f", function.clone());
+    let arguments: Vec<u128> = arguments.iter().map(|bits| *bits as u128).collect();
+
+    let run = program.run(id, arguments.as_slice(), &Options::new());
+    match run.outcome() {
+        Outcome::Returned(bits) => Some(bits as u64),
+        Outcome::Faulted(interpreter::Fault::Overflow) => None,
+        _ => {
+            eprintln!("{run}");
+            panic!("the run didn't return");
+        }
+    }
+}
+
+/// Reads only locals that have a value.
+fn random_function(random: &mut Random) -> PackedFunction {
+    let parameter_count = random.below(9);
+    let count = if random.one_in(50) {
+        253
+    } else {
+        parameter_count + random.below(8) + 1
+    };
+    let types: Vec<Ty> = (0..count).map(|_| random.pick(&TYPES)).collect();
+    let (parameters, variables) = types.split_at(parameter_count as usize);
+    let mut ready: Vec<u32> = (0..parameter_count).collect();
+
+    let mut body = BodyBuf::new();
+    for _ in 0..random.below(30) + 1 {
+        let target = random.below(count);
+        let ty = types[target as usize];
+        let value = random_value(random, ty, &types, &ready);
+        body.push(&Statement::Assign(target, value));
+        if !ready.contains(&target) {
+            ready.push(target);
+        }
+    }
+
+    let result = match random.below(ready.len() as u32 + 1) {
+        0 => random.pick(&TYPES),
+        chosen => types[ready[chosen as usize - 1] as usize],
+    };
+    body.push(&Statement::Return(random_operand(random, result, &types, &ready)));
+    pack(parameters, result, variables, &body)
+}
+
+fn random_value(random: &mut Random, ty: Ty, types: &[Ty], ready: &[u32]) -> Rvalue<'static> {
+    if random.one_in(6) {
+        return Rvalue::Operand(random_operand(random, ty, types, ready));
+    }
+    let (op, of) = if ty == Ty::Bool {
+        let tests = [
+            BinaryOp::Eq,
+            BinaryOp::Ne,
+            BinaryOp::Lt,
+            BinaryOp::Gt,
+            BinaryOp::Le,
+            BinaryOp::Ge,
+        ];
+        (random.pick(&tests), random.pick(&TYPES[1..]))
+    } else {
+        let mode = random.pick(&MODES);
+        let ops = [
+            BinaryOp::Add(mode),
+            BinaryOp::Sub(mode),
+            BinaryOp::Mul(mode),
+            BinaryOp::BitAnd,
+            BinaryOp::BitOr,
+            BinaryOp::BitXor,
+        ];
+        (random.pick(&ops), ty)
+    };
+    let left = random_operand(random, of, types, ready);
+    Rvalue::Binary(op, of, left, random_operand(random, of, types, ready))
+}
+
+fn random_operand(random: &mut Random, ty: Ty, types: &[Ty], ready: &[u32]) -> Operand {
+    let alike: Vec<u32> = ready
+        .iter()
+        .copied()
+        .filter(|local| types[*local as usize] == ty)
+        .collect();
+    if alike.is_empty() || random.one_in(4) {
+        return Operand::Constant(ty, random.integer(width(ty)));
+    }
+    Operand::Copy(random.pick(alike.as_slice()))
+}
+
+fn pack(parameters: &[Ty], result: Ty, variables: &[Ty], body: &BodyBuf) -> PackedFunction {
+    PackedFunction::new(&Function {
+        generics: Generics {
+            parameter_count: 0,
+            terms: List::empty(),
+        },
+        parameters: List::new(parameters),
+        result,
+        variables: List::new(variables),
+        entry: Entry::Start,
+        body: body.as_body(),
+    })
+}
+
+/// The generator refuses what its proof doesn't cover.
+fn check_refusals() {
+    let (word, wide) = (Ty::Int(IntTy::U64), Ty::Int(IntTy::U128));
+    let float = Ty::Float(Format::Binary64);
+    let zero = Operand::Constant(word, 0);
+    let returning = |ty: Ty, bits: u64| {
+        let mut body = BodyBuf::new();
+        body.push(&Statement::Return(Operand::Constant(ty, bits)));
+        body
+    };
+    let assigning = |value: Rvalue<'_>| {
+        let mut body = BodyBuf::new();
+        body.push(&Statement::Assign(0, value));
+        body.push(&Statement::Return(Operand::Copy(0)));
+        body
+    };
+    let is_refused = |function: PackedFunction| riscv_backend::compile(&function.get()).is_none();
+
+    let plain = returning(word, 0);
+    assert!(!is_refused(pack(&[word; 8], word, &[word; 245], &plain)));
+    assert!(is_refused(pack(&[word; 9], word, &[], &plain)));
+    assert!(is_refused(pack(&[word; 8], word, &[word; 246], &plain)));
+    assert!(is_refused(pack(&[], word, &[float], &plain)));
+    assert!(is_refused(pack(&[], word, &[wide], &plain)));
+    assert!(is_refused(pack(&[], word, &[Ty::NonNull], &plain)));
+    assert!(is_refused(pack(&[], float, &[], &returning(float, 0))));
+
+    let divided = Rvalue::Binary(BinaryOp::Div(Mode::Strict), word, zero, zero);
+    let unary = Rvalue::Unary(UnaryOp::Not, word, zero);
+    let missing = Rvalue::Operand(Operand::Copy(1));
+    assert!(is_refused(pack(&[], word, &[word], &assigning(divided))));
+    assert!(is_refused(pack(&[], word, &[word], &assigning(unary))));
+    assert!(is_refused(pack(&[], word, &[word], &assigning(missing))));
+
+    let mut nested = BodyBuf::new();
+    nested.push(&Statement::Block(plain.as_body()));
+    assert!(is_refused(pack(&[], word, &[], &nested)));
+
+    let function = pack(&[], word, &[], &plain);
+    let generic = PackedFunction::new(&Function {
+        generics: Generics {
+            parameter_count: 1,
+            terms: List::empty(),
+        },
+        ..function.get()
+    });
+    assert!(is_refused(generic));
+}
+
+/// SplitMix64.
+#[derive(Drop)]
+struct Random {
+    state: u64,
+}
+
+impl Random {
+    fn new(seed: u64) -> Random {
+        Random { state: seed }
+    }
+
+    fn word(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mixed = (self.state ^ (self.state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        mixed ^ (mixed >> 31)
+    }
+
+    fn below(&mut self, count: u32) -> u32 {
+        (self.word() % count as u64) as u32
+    }
+
+    fn one_in(&mut self, count: u32) -> bool {
+        self.below(count) == 0
+    }
+
+    fn pick<T: Copy>(&mut self, choices: &[T]) -> T {
+        choices[self.below(choices.len() as u32) as usize]
+    }
+
+    /// An integer's bits, often next to a power of two or its negation.
+    fn integer(&mut self, width: u32) -> u64 {
+        let near = (1u64 << self.below(width))
+            .wrapping_add(self.below(3) as u64)
+            .wrapping_sub(1);
+        let bits = match self.below(4) {
+            0 => near,
+            1 => 0u64.wrapping_sub(near),
+            2 => self.below(4) as u64,
+            _ => self.word(),
+        };
+        bits & (u64::MAX >> (64 - width))
+    }
+}

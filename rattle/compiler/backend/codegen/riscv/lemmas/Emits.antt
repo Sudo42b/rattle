@@ -1,0 +1,207 @@
+-- How the promises of what each part emits come together.
+
+from Prim use cc, grind_qf, omega, rw
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.base.specs.Text use Bytes
+from Rattle.mir.specs.Meaning use int_ty_of
+from Rattle.riscv_assembler.specs.Encoding use IsSupported, encode
+from Rattle.riscv_assembler.specs.Instructions use
+    A0, A1, A2, A3, A4, A5, A6, A7, Addi, Instruction, OpImm, Register, T0
+from Rattle.riscv_backend.specs.Compiled use plan_of
+from Rattle.riscv_backend.specs.Emits use AreSupported, Emits, IsScalar, OnSome, bytes_of
+from Rattle.riscv_backend.types use statement-Scalar as Scalar
+from Rattle.riscv_refinement.specs.Code use
+    Code, Nest, an_int, code_body, code_of, code_rvalue, frame_size, has_code, leave, load_operand,
+    operate, scalar_of, store_home, store_parameters
+from Rattle.riscv_refinement.specs.Convention use word_register
+from RattleLanguage.Options use all, bind, only_if
+from RattleLanguage.Syntax use
+    BinaryOp, Body, Function, Generics, IntTy, Local, Operand, Rvalue, Term, Ty, assign, binary,
+    local_types, return, skip, unreachable, ◌⨾◌
+from RattleTables.Requests use Needs
+from native.Bool use leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+bytes_of-append : (xs ys : List Instruction) → bytes_of (xs ++ ys) ≡ bytes_of xs ++ bytes_of ys
+bytes_of-append [] _ = refl
+bytes_of-append (first ∷ rest) ys =
+    ap (λ it. encode first ++ it) (bytes_of-append rest ys)
+    ∙ sym (append_assoc (encode first) (bytes_of rest) (bytes_of ys))
+
+both_supported :
+    (xs ys : List Instruction) → AreSupported xs → AreSupported ys → AreSupported (xs ++ ys)
+both_supported [] _ _ theirs = theirs
+both_supported (_ ∷ rest) ys (first, others) theirs = (first, both_supported rest ys others theirs)
+
+pub one : (i : Instruction) (old new : Bytes)
+    → IsSupported i
+    → new ≡ old ++ encode i
+    → Emits old (some [ i ]) new
+one i old new can is = record {
+  code = [ i ];
+  is_code = refl;
+  is_new = is ∙ ap (λ it. old ++ it) (sym (append-nil (encode i)));
+  are_supported = (can, tt);
+}
+
+pub nothing : (old new : Bytes) → new ≡ old → Emits old (some []) new
+nothing old new is = record {
+  code = [];
+  is_code = refl;
+  is_new = is ∙ sym (append-nil old);
+  are_supported = tt;
+}
+
+some-same : {A : Type 0} {x y : A} → some x ≡ some y → x ≡ y
+some-same is = cc only is
+
+-- One after the other
+pub both : {xs ys : List Instruction} {a b c : Bytes}
+    → Emits a (some xs) b
+    → Emits b (some ys) c
+    → Emits a (some (xs ++ ys)) c
+both {xs} {ys} {a} {b} {c} first second = record {
+  code = xs ++ ys;
+  is_code = refl;
+  is_new =
+      second.is_new
+      ∙ ap (λ it. it ++ bytes_of second.code) first.is_new
+      ∙ append_assoc a (bytes_of first.code) (bytes_of second.code)
+      ∙ ap (λ it. a ++ it) (sym (bytes_of-append first.code second.code))
+      ∙ ap (λ it. a ++ bytes_of (it ++ second.code)) (sym (some-same first.is_code))
+      ∙ ap (λ it. a ++ bytes_of (xs ++ it)) (sym (some-same second.is_code));
+  are_supported =
+      both_supported xs ys (subst AreSupported (sym (some-same first.is_code)) first.are_supported)
+        (subst AreSupported (sym (some-same second.is_code)) second.are_supported);
+}
+
+pub known_code : {wanted : Code} {a b : Bytes} (it : Emits a wanted b) → Emits a (some it.code) b
+known_code it = record {
+  code = it.code;
+  is_code = refl;
+  is_new = it.is_new;
+  are_supported = it.are_supported;
+}
+
+pub on_some : {Fact Other : Type 0} (found : Option Unit)
+    → (Fact → Other)
+    → OnSome found Fact
+    → OnSome found Other
+on_some (some _) f fact = f fact
+on_some none _ _ = tt
+
+-- ## Statements
+
+mod _ (count : ℕ) where
+  pub binary_code : (op : BinaryOp) (ty : Ty) (own : IntTy) (left right : Operand) {a b c d : Bytes}
+      → scalar_of ty ≡ some (an_int own)
+      → Emits a (load_operand count T0 left) b
+      → Emits b (load_operand count Register.T1 right) c
+      → Emits c (operate op own) d
+      → Emits a (code_rvalue count (binary op ty left right)) d
+  binary_code op ty own left right is first second third =
+      rw (is, first.is_code, second.is_code, third.is_code)
+        (both (both (known_code first) (known_code second)) (known_code third))
+
+  mod _ (size : ℕ) where
+    pub assign_code : (target : Local) (value : Rvalue) (rest : Body) {a b c d : Bytes}
+        → target < count
+        → Emits a (code_rvalue count value) b
+        → Emits b (some [ store_home T0 target ]) c
+        → Emits c (code_body count size rest) d
+        → Emits a (code_body count size (assign target value ⨾ rest)) d
+    assign_code target value rest less first second others =
+        let within : ltb target count ≡ true = grind_qf only less in
+        rw (within, first.is_code, others.is_code)
+          (both (known_code first) (both second (known_code others)))
+
+    pub return_code : (source : Operand) (rest : Body) {a b c : Bytes}
+        → Emits a (load_operand count Register.A0 source) b
+        → Emits b (some (leave size)) c
+        → Emits a (code_body count size (return source ⨾ rest)) c
+    return_code source rest first second = rw first.is_code (both (known_code first) second)
+
+-- ## Parameters
+
+pub store_more : (index count : ℕ) {a b c : Bytes}
+    → 0 < count
+    → Emits a (some [ store_home (word_register index) index ]) b
+    → Emits b (some (store_parameters (index + 1) (count - 1))) c
+    → Emits a (some (store_parameters index count)) c
+store_more index zero less _ _ = absurd (omega only less)
+store_more index (suc count) _ first rest =
+    let same : suc count - 1 ≡ count = omega in
+    both first (subst (λ it. Emits _ (some (store_parameters (index + 1) it)) _) same rest)
+
+pub is_argument : (index : ℕ) (r : Register)
+    → get_elem? [ A0, A1, A2, A3, A4, A5, A6, A7 ] index ≡ some r
+    → r ≡ word_register index
+is_argument zero _ is = sym (some-same is)
+is_argument (suc zero) _ is = sym (some-same is)
+is_argument (suc (suc zero)) _ is = sym (some-same is)
+is_argument (suc (suc (suc zero))) _ is = sym (some-same is)
+is_argument (suc (suc (suc (suc zero)))) _ is = sym (some-same is)
+is_argument (suc (suc (suc (suc (suc zero))))) _ is = sym (some-same is)
+is_argument (suc (suc (suc (suc (suc (suc zero)))))) _ is = sym (some-same is)
+is_argument (suc (suc (suc (suc (suc (suc (suc zero))))))) _ is = sym (some-same is)
+is_argument (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) _ never = absurd (cc only never)
+
+-- ## Functions
+
+pub is_scalar : (ty : Ty) (found : Option Scalar)
+    → IsScalar ty found
+    → elim found [ some _ ↦ false | none ↦ true ] ≡ false
+    → has_code (scalar_of ty) ≡ true
+is_scalar ty (some Scalar.Bool) is _ = rw is refl
+is_scalar ty (some (Scalar.Int _)) is _ = rw is refl
+is_scalar _ none _ never = absurd (cc only never)
+
+all-append : (test : Ty → Bool) (xs ys : List Ty)
+    → all test xs ≡ true
+    → all test ys ≡ true
+    → all test (xs ++ ys) ≡ true
+all-append _ [] _ _ others = others
+all-append test (first ∷ rest) ys are others =
+    let is : test first ≡ true = grind_qf only are in
+    let rest_are : all test rest ≡ true = grind_qf only are in
+    rw is (all-append test rest ys rest_are others)
+
+pub no_generics : {A : Type 0} (term_of : A → Term) (count : ℕ) (terms : List A)
+    → count ≤ 0
+    → length terms ≤ 0
+    → ◌≡◌ {A = Generics}
+        (record { parameter_count = count; terms = map term_of terms })
+        (record { parameter_count = 0; terms = [] })
+no_generics _ zero [] _ _ = refl
+no_generics _ (suc _) _ never _ = absurd (omega only never)
+no_generics _ _ (_ ∷ _) _ never = absurd (omega only never)
+
+mod _ (f : Function) (needs : Needs) (is_plain : Bool) (nest : Nest) where
+  abbrev count : ℕ
+  count = length (local_types f)
+
+  abbrev types_have : List Ty → Bool
+  types_have = all λ ty. has_code (scalar_of ty)
+
+  pub function_code : {a b c : Bytes}
+      → f.generics ≡ record { parameter_count = 0; terms = [] }
+      → length f.parameters ≤ 8
+      → count ≤ 253
+      → has_code (scalar_of f.result) ≡ true
+      → types_have f.parameters ≡ true
+      → types_have f.variables ≡ true
+      → Emits [] (some [ OpImm Addi Register.Sp Register.Sp (2 ^ 12 - frame_size count) ]) a
+      → Emits a (some (store_parameters 0 (length f.parameters))) b
+      → Emits b (code_body count (frame_size count) f.body) c
+      → Emits [] (code_of (plan_of f needs is_plain nest)) c
+  function_code generics few small result parameters variables first second body =
+      let is_few : leb (length f.parameters) 8 ≡ true = grind_qf only few in
+      let is_small : leb count 253 ≡ true = grind_qf only small in
+      rw (generics, is_few, is_small, result,
+          all-append (λ ty. has_code (scalar_of ty)) f.parameters f.variables parameters variables,
+          body.is_code)
+        (both first (both second (known_code body)))

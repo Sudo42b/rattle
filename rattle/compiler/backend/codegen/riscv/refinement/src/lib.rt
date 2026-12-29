@@ -1,6 +1,6 @@
-//! What the RISC-V baseline generator will be proved to do. It has no Rattle code.
+//! The code of the RISC-V baseline generator, and that it does what its MIR does. It has no Rattle code.
 //!
-//! `specs/Convention.antt` is the ABI.
+//! `specs/Convention.antt` is the ABI, and `specs/Code.antt` says which code each function gets.
 
 #![targets("x86_64-linux")]
 #![total]

@@ -1,0 +1,11 @@
+//! Compiles MIR to RV64IM code, one function at a time. `refinement/specs/Code.antt` says which code.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+mod emit;
+mod function;
+mod statement;
+
+pub use function::compile;

@@ -1,0 +1,383 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code of an operator computes the word of its value.
+
+use Prim.Native.Nat as N
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.riscv_assembler.specs.Encoding use number
+from Rattle.riscv_assembler.specs.Instructions use
+    Add, Addi, Addiw, And, Andi, Instruction, Mul, Multiply, OpImm, Or, Reg, Register, Shift, Slli,
+    Slt, Sltiu, Sltu, Srai, Srli, Sub, T0, T1, Xor, Xori, Zero
+from Rattle.riscv_assembler.specs.Machine use
+    CanExecute, Core, access_of, destination, execute, read, set
+from Rattle.riscv_refinement.specs.Code use Scalar, an_int, less, narrow, operate
+from Rattle.riscv_refinement.specs.Lemmas.Runs use HasRoom, InFrame, Runs, StaysIn, computes
+from Rattle.riscv_refinement.specs.Lemmas.Values use IsA, is_bool, is_int, word_fits
+use Rattle.riscv_refinement.specs.Lemmas.Words
+from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, wide, word_of
+from Rattle.riscv_refinement.specs.Processor use HasCode
+from RattleFunction.Processor use Image
+from RattleIntegers.Integer use eqb_ℤ, leb_ℤ, ltb_ℤ, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from RattleLanguage.Bytes use range
+from RattleLanguage.Operators use bitwise, int_binary, int_result, wrap
+from RattleLanguage.Options use only_if
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Proofs.Value use to_bits-from_bits, to_bits-lt
+from RattleLanguage.Syntax use
+    BinaryOp, IntTy, add, bit_and, bit_or, bit_xor, eq, ge, gt, i128, i16, i32, i64, i8, le, lt,
+    mul, ne, strict, sub, u128, u16, u32, u64, u8, wrapping
+from RattleLanguage.Value use Value, bool, eqb_IntTy, fits, int, is_signed, to_bits
+from SailRV64.Bits use add_bits, shift_left, shift_right, shift_right_arith, sign_extend, sub_bits
+from SailRV64.Execute use iop_value, mul_value, rop_value, sop_value
+use SailRV64.Syntax
+use native.Bits
+from native.Bool use eqb, ltb
+use native.Nat
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {image : Image} {is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47}
+    {Goal : ℕ → Core → Type 0} {start : Core} {count low top : ℕ} (room : HasRoom count low top)
+    {word : ℕ → Option ℕ} where
+  abbrev Goes : ℕ → Core → Type 0
+  Goes = Runs image (range low (top - low)) Goal
+
+  -- The code goes on after some instructions, with this word in `t0`.
+  abbrev pub With : (rest : List Instruction) (n : ℕ) → Type 0
+  With rest n =
+      (there : ℕ) (after : Core)
+      → HasCode image there rest
+      → InFrame start low top word after
+      → read T0 after ≡ n
+      → Goes there after
+
+  -- One instruction that computes in `t0`
+  t0 : {here : ℕ} {s : Core} (i : Instruction) (rest : List Instruction) (n : ℕ)
+      → HasCode image here (i ∷ rest)
+      → CanExecute i here s
+      → destination i here s ≡ add_bits 64 here 4
+      → StaysIn (range low (top - low)) (access_of i s)
+      → execute i here s ≡ set T0 n s
+      → InFrame start low top word s
+      → With rest n
+      → Goes here s
+  t0 i rest n has can on stays is frame next =
+      computes {is_low = is_low} room i T0 n refl has can on stays is frame
+        λ after more kept is_n _. next _ after more kept is_n
+
+  -- Only its first operand is in `t0`, and the other is an immediate.
+  shifts :
+      (rest : List Instruction) (by : ℕ) (second : Instruction) (n made : ℕ) {here : ℕ} {s : Core}
+      → by < 64
+      → HasCode image here (Shift Slli T0 T0 by ∷ second ∷ rest)
+      → ((here : ℕ) (s : Core)
+          → read T0 s ≡ shift_left 64 n by
+          → (execute second here s ≡ set T0 made s)
+            × CanExecute second here s
+            × (destination second here s ≡ add_bits 64 here 4)
+            × StaysIn (range low (top - low)) (access_of second s))
+      → InFrame start low top word s
+      → read T0 s ≡ n
+      → With rest made
+      → Goes here s
+  unfolding sop_value
+  shifts rest by second n made {s} _ has does frame holds next =
+      t0 (Shift Slli T0 T0 by) (second ∷ rest) (shift_left 64 n by) has tt refl tt
+        (ap (λ w. set T0 (shift_left 64 w by) s) holds) frame
+        λ there after more kept shifted.
+          let it = does there after shifted in
+          t0 second rest made more it.1 it.2 it.3 it.0 kept next
+
+  narrows : (own : IntTy) (rest : List Instruction) (n : ℕ) {here : ℕ} {s : Core}
+      → is_short own ≡ true
+      → n < 2 ^ 64
+      → HasCode image here (narrow own ++ rest)
+      → InFrame start low top word s
+      → read T0 s ≡ n
+      → With rest (wide own n)
+      → Goes here s
+  unfolding sop_value sign_extend
+  narrows u8 rest n {s} _ small has frame holds next =
+      t0 (OpImm Andi T0 T0 255) rest (wide u8 n) has tt refl tt
+        (ap (λ w. set T0 (iop_value Syntax.ANDI w 255) s) holds
+          ∙ ap (λ w. set T0 w s) (Words.by_and n small))
+        frame next
+  narrows u16 rest n _ small has frame holds next =
+      shifts rest 48 (Shift Srli T0 T0 48) n (wide u16 n) omega has
+        (λ here s shifted.
+          (ap (λ w. set T0 (shift_right w 48) s) shifted
+              ∙ ap (λ w. set T0 w s) (Words.by_shifts n small),
+            tt, refl, tt))
+        frame holds next
+  narrows i8 rest n _ small has frame holds next =
+      shifts rest 56 (Shift Srai T0 T0 56) n (wide i8 n) omega has
+        (λ here s shifted.
+          (ap (λ w. set T0 (shift_right_arith 64 w 56) s) shifted
+              ∙ ap (λ w. set T0 w s) (Words.by_arith_8 n small),
+            tt, refl, tt))
+        frame holds next
+  narrows i16 rest n _ small has frame holds next =
+      shifts rest 48 (Shift Srai T0 T0 48) n (wide i16 n) omega has
+        (λ here s shifted.
+          (ap (λ w. set T0 (shift_right_arith 64 w 48) s) shifted
+              ∙ ap (λ w. set T0 w s) (Words.by_arith_16 n small),
+            tt, refl, tt))
+        frame holds next
+  narrows u32 rest n {s} _ small has frame holds next =
+      t0 (Addiw T0 T0 0) rest (wide u32 n) has tt refl tt
+        (ap (λ w. set T0 (sign_extend 32 64 (add_bits 64 w (sign_extend 12 64 0) % 2 ^ 32)) s) holds
+          ∙ ap (λ w. set T0 w s) (Words.by_addiw n small))
+        frame next
+  narrows i32 rest n {s} _ small has frame holds next =
+      t0 (Addiw T0 T0 0) rest (wide i32 n) has tt refl tt
+        (ap (λ w. set T0 (sign_extend 32 64 (add_bits 64 w (sign_extend 12 64 0) % 2 ^ 32)) s) holds
+          ∙ ap (λ w. set T0 w s) (Words.by_addiw n small))
+        frame next
+  narrows u64 rest n _ _ has frame holds next = next _ _ has frame holds
+  narrows i64 rest n _ _ has frame holds next = next _ _ has frame holds
+  narrows u128 _ _ never _ _ _ _ _ = absurd (cc only never)
+  narrows i128 _ _ never _ _ _ _ _ = absurd (cc only never)
+
+  -- One instruction from `t0` and `t1`, and then `narrow`
+  arithmetic :
+      (own : IntTy) (i : Instruction) (rest : List Instruction) (made result : ℕ) {here : ℕ}
+      {s : Core}
+      → is_short own ≡ true
+      → HasCode image here (i ∷ narrow own ++ rest)
+      → CanExecute i here s
+      → destination i here s ≡ add_bits 64 here 4
+      → StaysIn (range low (top - low)) (access_of i s)
+      → execute i here s ≡ set T0 made s
+      → made < 2 ^ 64
+      → wide own made ≡ result
+      → InFrame start low top word s
+      → With rest result
+      → Goes here s
+  arithmetic own i rest made result short has can on stays is small same frame next =
+      t0 i (narrow own ++ rest) made has can on stays is frame λ _ after more kept is_made.
+        narrows own rest made short small more kept is_made
+          λ there last code still is_wide. next there last code still (is_wide ∙ same)
+
+  -- A comparison leaves a `bool`'s word.
+  compares : (i : Instruction) (rest : List Instruction) (b : Bool) {here : ℕ} {s : Core}
+      → HasCode image here (i ∷ rest)
+      → CanExecute i here s
+      → destination i here s ≡ add_bits 64 here 4
+      → StaysIn (range low (top - low)) (access_of i s)
+      → execute i here s ≡ set T0 (cond b 1 0) s
+      → InFrame start low top word s
+      → With rest (word_of (bool b))
+      → Goes here s
+  compares i rest b = t0 i rest (cond b 1 0)
+
+  coded : {mine code : List Instruction} (rest : List Instruction) {here : ℕ}
+      → some mine ≡ some code
+      → HasCode image here (code ++ rest)
+      → HasCode image here (mine ++ rest)
+  coded {mine} {code} rest {here} same =
+      subst (λ it. HasCode image here (it ++ rest)) (sym (some-injective mine code same))
+
+  mod _ (own : IntTy) (short : is_short own ≡ true) (a b : ℤ) (fits_a : fits own a ≡ true)
+      (fits_b : fits own b ≡ true) where
+    abbrev x : ℕ
+    x = wide own (to_bits own a)
+
+    abbrev y : ℕ
+    y = wide own (to_bits own b)
+
+    abbrev Loaded : Core → Type 0
+    Loaded s = (read T0 s ≡ x) × (read T1 s ≡ y)
+
+    small_x : x < 2 ^ 64
+    small_x = Words.word_small own short a b a
+
+    small_y : y < 2 ^ 64
+    small_y = Words.word_small own short a b b
+
+    -- `rop_value` of the two registers
+    on_both : (f : ℕ → ℕ → ℕ) {s : Core}
+        → Loaded s
+        → set T0 (f (read T0 s) (read T1 s)) s ≡ set T0 (f x y) s
+    on_both f {s} loaded = ap₂ (λ p q. set T0 (f p q) s) loaded.0 loaded.1
+
+    -- What `less` computes, with its operands in either order
+    is_less : (signed : Bool)
+        → is_signed own ≡ signed
+        → {here : ℕ} {s : Core} → Loaded s
+        → (execute (Reg (cond signed Slt Sltu) T0 T0 T1) here s ≡ set T0 (cond (ltb_ℤ a b) 1 0) s)
+          × (execute (Reg (cond signed Slt Sltu) T0 T1 T0) here s ≡ set T0 (cond (ltb_ℤ b a) 1 0) s)
+    unfolding rop_value
+    is_less true is {s = s} loaded =
+        (on_both (λ p q. cond (SailRV64.Bits.signed_less 64 p q) 1 0) loaded
+            ∙ ap (λ it. set T0 (cond it 1 0) s) (Words.less-signed own a b short is fits_a fits_b),
+          on_both (λ p q. cond (SailRV64.Bits.signed_less 64 q p) 1 0) loaded
+            ∙ ap (λ it. set T0 (cond it 1 0) s) (Words.less-signed own b a short is fits_b fits_a))
+    is_less false is {s = s} loaded =
+        (on_both (λ p q. cond (ltb p q) 1 0) loaded
+            ∙ ap (λ it. set T0 (cond it 1 0) s)
+                (Words.less-unsigned own a b short is fits_a fits_b),
+          on_both (λ p q. cond (ltb q p) 1 0) loaded
+            ∙ ap (λ it. set T0 (cond it 1 0) s)
+                (Words.less-unsigned own b a short is fits_b fits_a))
+
+    strict_word : (made : ℤ) (value : Value)
+        → int_result strict own made ≡ some value
+        → word_of (int own made) ≡ word_of value
+    strict_word made value found = ap word_of (only_if_found (fits own made) (int own made) found).1
+
+    wrapped_word : (made : ℤ) (value : Value)
+        → int_result wrapping own made ≡ some value
+        → word_of (int own made) ≡ word_of value
+    wrapped_word made value found =
+        ap (wide own) (sym (to_bits-from_bits own (to_bits own made) (to_bits-lt own made)))
+        ∙ ap word_of (some-injective (int own (wrap own made)) value found)
+
+    bits_word : (f : ℕ → ℕ → ℕ) (value : Value)
+        → ((k p q : ℕ) → f p q % 2 ^ k ≡ f (p % 2 ^ k) (q % 2 ^ k))
+        → some (int own (bitwise f own a b)) ≡ some value
+        → wide own (f x y) ≡ word_of value
+    bits_word f value keeps found =
+        Words.bitwise_is own short a b f keeps
+        ∙ ap word_of (some-injective (int own (bitwise f own a b)) value found)
+
+    bits_small :
+        (f : ℕ → ℕ → ℕ) → ((k p q : ℕ) → f p q % 2 ^ k ≡ f (p % 2 ^ k) (q % 2 ^ k)) → f x y < 2 ^ 64
+    bits_small f keeps =
+        subst (λ n. n < 2 ^ 64)
+          (keeps 64 x y ∙ ap₂ f (native.Nat.mod-eq_of_lt small_x) (native.Nat.mod-eq_of_lt small_y))
+          (native.Nat.mod-lt (f x y) (native.Bits.two-pow-pos 64))
+
+    told : (b : Bool) (value : Value) (rest : List Instruction)
+        → some (bool b) ≡ some value
+        → With rest (word_of value)
+        → With rest (word_of (bool b))
+    told b value rest found =
+        subst (λ v. With rest (word_of v)) (sym (some-injective (bool b) value found))
+
+    abbrev Code : Instruction → (rest : List Instruction) → ℕ → Type 0
+    Code i rest here = HasCode image here (i ∷ narrow own ++ rest)
+
+    mod _ (value : Value) (rest : List Instruction) {here : ℕ} {s : Core}
+        (frame : InFrame start low top word s) (loaded : Loaded s)
+        (next : With rest (word_of value)) where
+      unfolding rop_value add_bits sub_bits
+
+      adds :
+          Code (Reg Add T0 T0 T1) rest here
+          → word_of (int own (a +ℤ b)) ≡ word_of value
+          → Goes here s
+      adds has same =
+          arithmetic own (Reg Add T0 T0 T1) rest (add_bits 64 x y) (word_of value) short has tt refl
+            tt (on_both (add_bits 64) loaded) omega (Words.adds own short a b ∙ same) frame next
+
+      subtracts :
+          Code (Reg Sub T0 T0 T1) rest here
+          → word_of (int own (a -ℤ b)) ≡ word_of value
+          → Goes here s
+      subtracts has same =
+          arithmetic own (Reg Sub T0 T0 T1) rest (sub_bits 64 x y) (word_of value) short has tt refl
+            tt (on_both (sub_bits 64) loaded) omega (Words.subtracts own short a b ∙ same) frame
+            next
+
+      multiplies :
+          Code (Multiply Mul T0 T0 T1) rest here
+          → word_of (int own (a *ℤ b)) ≡ word_of value
+          → Goes here s
+      multiplies has same =
+          arithmetic own (Multiply Mul T0 T0 T1) rest (x * y % 2 ^ 64) (word_of value) short has tt
+            refl tt
+            (on_both (mul_value Syntax.low_signed) loaded
+              ∙ ap (λ w. set T0 w s) (Words.mul_is x y small_x small_y))
+            omega (Words.multiplies own short a b ∙ same) frame next
+
+    pub operates :
+        (op : BinaryOp) (value : Value) (code rest : List Instruction) {here : ℕ} {s : Core}
+        → operate op own ≡ some code
+        → int_binary op own a b ≡ some value
+        → HasCode image here (code ++ rest)
+        → InFrame start low top word s
+        → Loaded s
+        → With rest (word_of value)
+        → Goes here s
+    unfolding rop_value iop_value sub_bits sign_extend
+    operates (add strict) value code rest is found has frame loaded next =
+        adds value rest frame loaded next (coded rest is has) (strict_word (a +ℤ b) value found)
+    operates (add wrapping) value code rest is found has frame loaded next =
+        adds value rest frame loaded next (coded rest is has) (wrapped_word (a +ℤ b) value found)
+    operates (sub strict) value code rest is found has frame loaded next =
+        subtracts value rest frame loaded next (coded rest is has)
+          (strict_word (a -ℤ b) value found)
+    operates (sub wrapping) value code rest is found has frame loaded next =
+        subtracts value rest frame loaded next (coded rest is has)
+          (wrapped_word (a -ℤ b) value found)
+    operates (mul strict) value code rest is found has frame loaded next =
+        multiplies value rest frame loaded next (coded rest is has)
+          (strict_word (a *ℤ b) value found)
+    operates (mul wrapping) value code rest is found has frame loaded next =
+        multiplies value rest frame loaded next (coded rest is has)
+          (wrapped_word (a *ℤ b) value found)
+    operates bit_and value code rest is found has frame loaded next =
+        arithmetic own (Reg And T0 T0 T1) rest (N.bit_and x y) (word_of value) short
+          (coded rest is has) tt refl tt (on_both N.bit_and loaded)
+          (bits_small N.bit_and native.Bits.bit_and-mod-two-pow)
+          (bits_word N.bit_and value native.Bits.bit_and-mod-two-pow found) frame next
+    operates bit_or value code rest is found has frame loaded next =
+        arithmetic own (Reg Or T0 T0 T1) rest (N.bit_or x y) (word_of value) short
+          (coded rest is has) tt refl tt (on_both N.bit_or loaded)
+          (bits_small N.bit_or native.Bits.bit_or-mod-two-pow)
+          (bits_word N.bit_or value native.Bits.bit_or-mod-two-pow found) frame next
+    operates bit_xor value code rest is found has frame loaded next =
+        arithmetic own (Reg Xor T0 T0 T1) rest (N.bit_xor x y) (word_of value) short
+          (coded rest is has) tt refl tt (on_both N.bit_xor loaded)
+          (bits_small N.bit_xor native.Bits.bit_xor-mod-two-pow)
+          (bits_word N.bit_xor value native.Bits.bit_xor-mod-two-pow found) frame next
+    operates eq value code rest is found has frame loaded next =
+        t0 (Reg Sub T0 T0 T1) (OpImm Sltiu T0 T0 1 ∷ rest) (sub_bits 64 x y) (coded rest is has) tt
+          refl tt (on_both (sub_bits 64) loaded) frame
+          λ _ after more kept is_made.
+            compares (OpImm Sltiu T0 T0 1) rest (eqb_ℤ a b) more tt refl tt
+              (ap (λ w. set T0 (cond (ltb w 1) 1 0) after) is_made
+                ∙ ap (λ it. set T0 (cond it 1 0) after)
+                    (Words.is_zero x y small_x small_y
+                      ∙ Words.same_words own a b short fits_a fits_b))
+              kept (told (eqb_ℤ a b) value rest found next)
+    operates ne value code rest is found has frame loaded next =
+        t0 (Reg Sub T0 T0 T1) (Reg Sltu T0 Zero T0 ∷ rest) (sub_bits 64 x y) (coded rest is has) tt
+          refl tt (on_both (sub_bits 64) loaded) frame
+          λ _ after more kept is_made.
+            compares (Reg Sltu T0 Zero T0) rest (not (eqb_ℤ a b)) more tt refl tt
+              (ap (λ w. set T0 (cond (ltb 0 w) 1 0) after) is_made
+                ∙ ap (λ it. set T0 (cond it 1 0) after)
+                    (Words.is_nonzero x y small_x small_y
+                      ∙ ap not (Words.same_words own a b short fits_a fits_b)))
+              kept (told (not (eqb_ℤ a b)) value rest found next)
+    operates lt value code rest {here} is found has frame loaded next =
+        compares (less own T0 T1) rest (ltb_ℤ a b) (coded rest is has) tt refl tt
+          (is_less (is_signed own) refl {here = here} loaded).0 frame
+          (told (ltb_ℤ a b) value rest found next)
+    operates gt value code rest {here} is found has frame loaded next =
+        compares (less own T1 T0) rest (ltb_ℤ b a) (coded rest is has) tt refl tt
+          (is_less (is_signed own) refl {here = here} loaded).1 frame
+          (told (ltb_ℤ b a) value rest found next)
+    operates le value code rest {here} is found has frame loaded next =
+        compares (less own T1 T0) (OpImm Xori T0 T0 1 ∷ rest) (ltb_ℤ b a) (coded rest is has) tt
+          refl tt (is_less (is_signed own) refl {here = here} loaded).1 frame
+          λ _ after more kept is_made.
+            compares (OpImm Xori T0 T0 1) rest (leb_ℤ a b) more tt refl tt
+              (ap (λ w. set T0 (N.bit_xor w 1) after) is_made
+                ∙ ap (λ w. set T0 w after)
+                    (Words.flipped (ltb_ℤ b a) ∙ ap (λ it. cond it 1 0) (Words.not_less a b)))
+              kept (told (leb_ℤ a b) value rest found next)
+    operates ge value code rest {here} is found has frame loaded next =
+        compares (less own T0 T1) (OpImm Xori T0 T0 1 ∷ rest) (ltb_ℤ a b) (coded rest is has) tt
+          refl tt (is_less (is_signed own) refl {here = here} loaded).0 frame
+          λ _ after more kept is_made.
+            compares (OpImm Xori T0 T0 1) rest (leb_ℤ b a) more tt refl tt
+              (ap (λ w. set T0 (N.bit_xor w 1) after) is_made
+                ∙ ap (λ w. set T0 w after)
+                    (Words.flipped (ltb_ℤ a b) ∙ ap (λ it. cond it 1 0) (Words.not_less b a)))
+              kept (told (leb_ℤ b a) value rest found next)
+    operates _ value code rest never _ _ _ _ _ = absurd (none-ne-some code never)

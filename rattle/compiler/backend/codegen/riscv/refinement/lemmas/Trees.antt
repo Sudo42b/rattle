@@ -1,0 +1,266 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The tree of a covered function, after it has reserved its frame: it faults, or it runs its body
+-- with well-typed arguments in its first locals.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from Rattle.riscv_refinement.specs.Code use Scalar, has_code, is_generic, scalar_of
+from Rattle.riscv_refinement.specs.Lemmas.Bodies use AreKnown
+from Rattle.riscv_refinement.specs.Lemmas.Values use CanCarry, IsA, carried, type_of_scalar, typed
+from RattleDenotation.Context use Context, concrete, has_type, have_types, type_layout
+from RattleDenotation.Denotation use
+    aborting, can_start, check_result, context_of, denotation, goes_on, or_fault, prologue,
+    returned_value, returning, run_body, run_function
+from RattleDenotation.Expressions use holds_of
+from RattleDenotation.Operations use Call, Op
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use all, bind, is_some, only_if
+from RattleLanguage.Syntax use Function, Generics, Ty, local_types, type_overflow
+from RattleLanguage.Target use bits64
+from RattleLanguage.Types use Concrete, Declarations, compare_concrete, instantiate, same_type
+from RattleLanguage.Value use Value
+from RattleTrees.Node use fault, ◌⊕◌
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind
+from RattleTrees.Tree use Tree, node, pure, ◌>>=◌
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+eq_of_same_type : (a b : Concrete) → same_type a b ≡ true → a ≡ b
+eq_of_same_type a b = by_decision (compare_concrete a b)
+  where
+    by_decision : (decision : Dec (a ≡ b))
+        → (elim decision as (λ _. Bool) [ yes _ ↦ true | no _ ↦ false ]) ≡ true
+        → a ≡ b
+    by_decision (yes same) _ = same
+    by_decision (no _) never = absurd (cc only never)
+
+abbrev pub HaveCode : List Ty → Type 0
+HaveCode types = all (λ ty. has_code (scalar_of ty)) types ≡ true
+
+-- The scalar of a type that has code
+pub scalar_for : (ty : Ty)
+    → has_code (scalar_of ty) ≡ true
+    → (kind : Scalar) × (scalar_of ty ≡ some kind) × (has_code (some kind) ≡ true)
+scalar_for ty has = by_kind (scalar_of ty) refl has
+  where
+    by_kind : (found : Option Scalar)
+        → scalar_of ty ≡ found
+        → has_code found ≡ true
+        → (kind : Scalar) × (scalar_of ty ≡ some kind) × (has_code (some kind) ≡ true)
+    by_kind (some kind) is has = (kind, is, has)
+    by_kind none _ never = absurd (cc only never)
+
+mod _ (context : Context) (has_words : context.declarations.target.pointer_size ≡ bits64) where
+  pub is_a : (ty : Ty) (value : Value)
+      → has_code (scalar_of ty) ≡ true
+      → has_type context value ty ≡ true
+      → (kind : Scalar) × (concrete context ty ≡ some (type_of_scalar kind)) × IsA kind value
+  is_a ty value has right =
+      let (kind, is, code) = scalar_for ty has in
+      let (is_type, can) = carried context has_words ty kind is code in
+      (kind, is_type, typed context has_words kind ty value is_type can right)
+
+  has_layout : (ty : Ty) → has_code (scalar_of ty) ≡ true → is_some (type_layout context ty) ≡ true
+  has_layout ty has =
+      let (kind, is, code) = scalar_for ty has in
+      let (is_type, can) = carried context has_words ty kind is code in
+      ap (λ found. is_some (bind found (layout_of context.declarations))) is_type
+      ∙ by_kind kind code
+    where
+      by_kind : (kind : Scalar)
+          → has_code (some kind) ≡ true
+          → is_some (layout_of context.declarations (type_of_scalar kind)) ≡ true
+      by_kind Scalar.a_bool _ = refl
+      by_kind (Scalar.an_int _) _ = refl
+      by_kind (Scalar.a_float _) never = absurd (cc only never)
+
+  have_layouts :
+      (types : List Ty) → HaveCode types → all (λ ty. is_some (type_layout context ty)) types ≡ true
+  have_layouts [] _ = refl
+  have_layouts (ty ∷ rest) have =
+      let here = has_layout ty (grind_qf only have) in
+      let others = have_layouts rest (grind_qf only have) in grind_qf only (here, others)
+
+  -- Each argument is of its parameter's type.
+  pub known_arguments : (arguments : List Value) (types : List Ty)
+      → HaveCode types
+      → have_types context arguments types ≡ true
+      → AreKnown (get_elem? arguments)
+  known_arguments [] [] _ _ local value never = absurd (none-ne-some value never)
+  known_arguments (first ∷ arguments) (ty ∷ types) have right zero value found =
+      let (kind, _, is) = is_a ty first (grind_qf only have) (grind_qf only right) in
+      (kind, subst (IsA kind) (some-injective first value found) is)
+  known_arguments (first ∷ arguments) (ty ∷ types) have right (suc local) value found =
+      known_arguments arguments types (grind_qf only have) (grind_qf only right) local value found
+  known_arguments [] (_ ∷ _) _ never _ _ _ = absurd (cc only never)
+  known_arguments (_ ∷ _) [] _ never _ _ _ = absurd (cc only never)
+
+-- ## The tree
+
+abbrev pub own_context : Declarations → Context
+own_context declarations = record { declarations = declarations; environment = [] }
+
+-- What is left of `denotation` once the frame is there
+abbrev pub entered :
+    Declarations → Function → List Concrete → List Value → Concrete → Tree (Op ⊕ Call) Value
+entered declarations f generic_args arguments result =
+    or_fault (context_of declarations f generic_args) >>= λ context.
+    cond (goes_on context f arguments result)
+      (or_fault (check_result context f result) >>= λ _. run_function context f arguments)
+      (aborting type_overflow)
+
+mod _ (declarations : Declarations) (has_words : declarations.target.pointer_size ≡ bits64)
+    (f : Function) (is_plain : is_generic f.generics ≡ false)
+    (has_result : has_code (scalar_of f.result) ≡ true) (have : HaveCode (local_types f)) where
+  abbrev context : Context
+  context = own_context declarations
+
+  abbrev pub body_tree : List Value → Tree (Op ⊕ Call) Value
+  body_tree arguments = run_body context (local_types f) f.body (get_elem? arguments) >>= λ flow.
+      or_fault (returned_value context f.result flow)
+
+  pub record IsEntered (generic_args : List Concrete) (arguments : List Value) (result : Concrete)
+      : Type 0 where
+    pub has_none : generic_args ≡ []
+    pub are_typed : have_types context arguments f.parameters ≡ true
+    pub kind : Scalar
+    pub can : CanCarry kind
+    pub is_result : result ≡ type_of_scalar kind
+    pub is_tree : entered declarations f generic_args arguments result ≡ body_tree arguments
+
+  starts : can_start context f ≡ true
+  starts =
+      let here = has_layout context has_words f.result has_result in
+      let others = have_layouts context has_words (local_types f) have in
+      grind_qf only (here, others)
+
+  no_context : (generic_args : List Concrete)
+      → (generic_args ≡ []) × (context_of declarations f generic_args ≡ some context)
+        ⊎ (context_of declarations f generic_args ≡ none)
+  no_context generic_args = by_generics f.generics refl is_plain generic_args
+    where
+      context_by : Generics → List Concrete → Option Context
+      context_by generics given =
+          bind (instantiate declarations generics given)
+            λ environment. some (record { declarations = declarations; environment = environment })
+
+      by_generics : (generics : Generics)
+          → f.generics ≡ generics
+          → is_generic generics ≡ false
+          → (generic_args : List Concrete)
+          → (generic_args ≡ []) × (context_of declarations f generic_args ≡ some context)
+            ⊎ (context_of declarations f generic_args ≡ none)
+      by_generics record { parameter_count = zero; terms = [] } is _ [] =
+          inl (refl, ap (λ it. context_by it []) is)
+      by_generics record { parameter_count = zero; terms = [] } is _ (first ∷ rest) =
+          let differs : eqb (suc (length rest)) 0 ≡ false = grind_qf in
+          inr (ap (λ it. context_by it (first ∷ rest)) is ∙ rw differs refl)
+      by_generics record { parameter_count = zero; terms = _ ∷ _ } _ never _ =
+          absurd (cc only never)
+      by_generics record { parameter_count = suc _; terms = _ } _ never _ = absurd (cc only never)
+
+  pub enters : (generic_args : List Concrete) (arguments : List Value) (result : Concrete)
+      → (entered declarations f generic_args arguments result ≡ node fault)
+        ⊎ IsEntered generic_args arguments result
+  enters generic_args arguments result = by_context (no_context generic_args)
+    where
+      Result : Type 0
+      Result =
+          (entered declarations f generic_args arguments result ≡ node fault)
+          ⊎ IsEntered generic_args arguments result
+
+      with_context : Context → Tree (Op ⊕ Call) Value
+      with_context context =
+          cond (goes_on context f arguments result)
+            (or_fault (check_result context f result) >>= λ _. run_function context f arguments)
+            (aborting type_overflow)
+
+      with_locals : (ℕ → Option Value) → Tree (Op ⊕ Call) Value
+      with_locals locals = run_body context (local_types f) f.body locals >>= λ flow.
+          or_fault (returned_value context f.result flow)
+
+      by_types : (kind : Scalar) (test : Bool)
+          → CanCarry kind
+          → generic_args ≡ []
+          → result ≡ type_of_scalar kind
+          → entered declarations f generic_args arguments result ≡ run_function context f arguments
+          → have_types context arguments f.parameters ≡ test
+          → Result
+      by_types _ false _ _ _ goes wrong = inl (
+          goes
+          ∙ ap (λ t. or_fault (only_if t (get_elem? arguments)) >>= with_locals) wrong
+          ∙ fault-bind with_locals)
+      by_types kind true can has_none is_result goes right = inr (record {
+        has_none = has_none;
+        are_typed = right;
+        kind = kind;
+        can = can;
+        is_result = is_result;
+        is_tree =
+            goes
+            ∙ ap (λ t. or_fault (only_if t (get_elem? arguments)) >>= with_locals) right
+            ∙ pure-bind (get_elem? arguments) with_locals;
+      })
+
+      onward : Unit {0} → Tree (Op ⊕ Call) Value
+      onward _ = run_function context f arguments
+
+      by_result : (kind : Scalar) (test : Bool)
+          → CanCarry kind
+          → generic_args ≡ []
+          → concrete context f.result ≡ some (type_of_scalar kind)
+          → entered declarations f generic_args arguments result
+            ≡ (or_fault (check_result context f result) >>= onward)
+          → same_type (type_of_scalar kind) result ≡ test
+          → Result
+      by_result kind test can has_none is_type goes same = by_test test same
+        where
+          checked : (test : Bool)
+              → same_type (type_of_scalar kind) result ≡ test
+              → entered declarations f generic_args arguments result
+                ≡ (or_fault (only_if test tt) >>= onward)
+          checked test same =
+              goes
+              ∙ ap
+                  (λ found.
+                    or_fault (bind found λ own. only_if (same_type own result) tt) >>= onward)
+                  is_type
+              ∙ ap (λ t. or_fault (only_if t tt) >>= onward) same
+
+          by_test : (test : Bool) → same_type (type_of_scalar kind) result ≡ test → Result
+          by_test false differs = inl (checked false differs ∙ fault-bind onward)
+          by_test true same =
+              by_types kind (have_types context arguments f.parameters) can has_none
+                (sym (eq_of_same_type (type_of_scalar kind) result same))
+                (checked true same ∙ pure-bind tt onward) refl
+
+      by_context :
+          (generic_args ≡ []) × (context_of declarations f generic_args ≡ some context)
+            ⊎ (context_of declarations f generic_args ≡ none)
+          → Result
+      by_context (inr missing) =
+          inl (ap (λ it. or_fault it >>= with_context) missing ∙ fault-bind with_context)
+      by_context (inl (has_none, is_context)) =
+          let (kind, is, code) = scalar_for f.result has_result in
+          let (is_type, can) = carried context has_words f.result kind is code in
+          by_result kind (same_type (type_of_scalar kind) result) can has_none is_type
+            (ap (λ it. or_fault it >>= with_context) is_context
+              ∙ pure-bind context with_context
+              ∙ ap
+                  (λ t.
+                    cond
+                      (t
+                        || all is_some context.environment
+                          && not (
+                              holds_of (concrete context f.result) (λ own. same_type own result)
+                              && have_types context arguments f.parameters))
+                      (or_fault (check_result context f result) >>= onward)
+                      (aborting type_overflow))
+                  starts)
+            refl

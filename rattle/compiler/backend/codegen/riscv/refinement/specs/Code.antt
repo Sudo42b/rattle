@@ -1,0 +1,205 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code of a function, as a function of its MIR. `Never` is a form that the generator refuses.
+--
+-- Every local has a home of 8 bytes in the frame, at `8 * local` from `sp`. It holds the local's value
+-- as the convention passes it: widened to the whole word. Each statement loads what it reads into `t0`
+-- and `t1`, and stores its result from `t0`.
+--
+-- It covers functions with no generics, whose locals are integers of up to 64 bits or `bool`s, and
+-- whose body only assigns and returns. `Scalar` and `Plan` have the shape that they have for x86-64, so
+-- a float and a function's tables have their places here, and `Never` for their code. They call
+-- nothing, so their frame lies in the stack that is kept below the limit, and `ra` stays where it is.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Rattle.riscv_assembler.specs.Instructions use
+    A0, Add, Addi, Addiw, And, Andi, Bits64, Instruction, Jalr, Load, Mul, Multiply, OpImm, Or, Ra,
+    Reg, Register, Shift, Slli, Slt, Sltiu, Sltu, Sp, Srai, Srli, Store, Sub, T0, T1, Xor, Xori,
+    Zero
+from Rattle.riscv_refinement.specs.Convention use widened, word_register
+from RattleDenotation.Tables use builds_tables
+from RattleIeee.Float use Format
+from RattleLanguage.Options use all, bind, only_if
+from RattleLanguage.Syntax use
+    BinaryOp, Body, Function, Generics, IntTy, Local, Operand, Rvalue, Ty, add, assign, binary,
+    bit_and, bit_or, bit_xor, constant, copy, eq, float, ge, gt, i128, i16, i32, i64, i8, int,
+    isize, le, local_types, lt, maybe_nan, mul, ne, operand, return, skip, strict, sub, u128, u16,
+    u32, u64, u8, unreachable, usize, wrapping, ◌⨾◌
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use is_signed
+from RattleTables.Requests use Needs
+from RattleTables.Table use Item
+from native.Bool use leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub Code : Type 0
+Code = Option (List Instruction)
+
+abbrev pub Never : Code
+Never = none
+
+-- ## Types
+
+pub data Scalar : Type 0 where
+  a_bool : Scalar
+  an_int : IntTy → Scalar
+  a_float : Format → Scalar
+
+-- For a scalar that fits a word. The pointers aren't covered yet.
+abbrev pub scalar_of : Ty → Option Scalar
+scalar_of Ty.bool = some a_bool
+scalar_of usize = some (an_int u64)
+scalar_of isize = some (an_int i64)
+scalar_of (int u128) = none
+scalar_of (int i128) = none
+scalar_of (int ty) = some (an_int ty)
+scalar_of (float format) = some (a_float format)
+scalar_of (maybe_nan format) = some (a_float format)
+scalar_of _ = none
+
+abbrev pub has_code : Option Scalar → Bool
+has_code (some a_bool) = true
+has_code (some (an_int _)) = true
+has_code _ = false
+
+-- Where some code is among its function's scopes
+pub record Nest : Type 0 where
+  pub item : Item  -- the function, or the scope that the code is in
+  pub scopes : (id : ℕ) → Option Needs  -- all that the function has
+
+-- What all of a function's code shares
+pub record Plan : Type 0 where
+  pub f : Function
+  pub instantiates : Bool  -- its frame holds its table
+  pub needs : Needs
+  pub is_plain : Bool  -- its table is globals
+  pub nest : Nest
+
+-- ## Operands
+
+-- Five times 11 bits, which are positive as an immediate, after the 9 on top.
+abbrev pub load_constant : Register → (word : ℕ) → List Instruction
+load_constant d word =
+    cond (ltb word (2 ^ 11)) [ OpImm Addi d Zero word ] [ OpImm Addi d Zero (word / 2 ^ 55),
+        Shift Slli d d 11, OpImm Addi d d (word / 2 ^ 44 % 2 ^ 11), Shift Slli d d 11,
+        OpImm Addi d d (word / 2 ^ 33 % 2 ^ 11), Shift Slli d d 11,
+        OpImm Addi d d (word / 2 ^ 22 % 2 ^ 11), Shift Slli d d 11,
+        OpImm Addi d d (word / 2 ^ 11 % 2 ^ 11), Shift Slli d d 11, OpImm Addi d d (word % 2 ^ 11) ]
+
+abbrev pub load_home : Register → Local → Instruction
+load_home d local = Load d Bool.false Bits64 Sp (8 * local)
+
+abbrev pub store_home : Register → Local → Instruction
+store_home from local = Store Bits64 from Sp (8 * local)
+
+-- ## Operators, from `t0` and `t1` to `t0`
+
+-- Widens the low bits again, once arithmetic has changed those above.
+abbrev pub narrow : IntTy → List Instruction
+narrow u8 = [ OpImm Andi T0 T0 255 ]
+narrow u16 = [ Shift Slli T0 T0 48, Shift Srli T0 T0 48 ]
+narrow u32 = [ Addiw T0 T0 0 ]
+narrow i8 = [ Shift Slli T0 T0 56, Shift Srai T0 T0 56 ]
+narrow i16 = [ Shift Slli T0 T0 48, Shift Srai T0 T0 48 ]
+narrow i32 = [ Addiw T0 T0 0 ]
+narrow _ = []
+
+-- shortcut: the bit operators give a widened word already, so their `narrow` can go once that is
+-- proved.
+--
+-- A `u32` is sign-extended, which keeps the order of unsigned words.
+abbrev pub less : IntTy → (a b : Register) → Instruction
+less ty a b = Reg (cond (is_signed ty) Slt Sltu) T0 a b
+
+abbrev pub operate : BinaryOp → IntTy → Code
+operate (add strict) ty = some (Reg Add T0 T0 T1 ∷ narrow ty)
+operate (add wrapping) ty = some (Reg Add T0 T0 T1 ∷ narrow ty)
+operate (sub strict) ty = some (Reg Sub T0 T0 T1 ∷ narrow ty)
+operate (sub wrapping) ty = some (Reg Sub T0 T0 T1 ∷ narrow ty)
+operate (mul strict) ty = some (Multiply Mul T0 T0 T1 ∷ narrow ty)
+operate (mul wrapping) ty = some (Multiply Mul T0 T0 T1 ∷ narrow ty)
+operate bit_and ty = some (Reg And T0 T0 T1 ∷ narrow ty)
+operate bit_or ty = some (Reg Or T0 T0 T1 ∷ narrow ty)
+operate bit_xor ty = some (Reg Xor T0 T0 T1 ∷ narrow ty)
+operate eq _ = some [ Reg Sub T0 T0 T1, OpImm Sltiu T0 T0 1 ]
+operate ne _ = some [ Reg Sub T0 T0 T1, Reg Sltu T0 Zero T0 ]
+operate lt ty = some [ less ty T0 T1 ]
+operate gt ty = some [ less ty T1 T0 ]
+operate le ty = some [ less ty T1 T0, OpImm Xori T0 T0 1 ]
+operate ge ty = some [ less ty T0 T1, OpImm Xori T0 T0 1 ]
+operate _ _ = Never
+
+abbrev pub leave : (size : ℕ) → List Instruction
+leave size = [ OpImm Addi Sp Sp size, Jalr Zero Ra 0 ]
+
+mod _ (count : ℕ) where  -- of the locals
+  abbrev pub load_operand : Register → Operand → Code
+  load_operand d (copy local) = only_if (ltb local count) [ load_home d local ]
+  load_operand d (constant ty bits) = elim (scalar_of ty) [
+    | some a_bool ↦ some (load_constant d (widened (scalar Ty.bool) bits))
+    | some (an_int own) ↦ some (load_constant d (widened (scalar (Ty.int own)) bits))
+    | _ ↦ Never
+  ]
+
+  -- ## Statements
+
+  abbrev pub code_rvalue : Rvalue → Code
+  code_rvalue (operand source) = load_operand T0 source
+  code_rvalue (binary op ty left right) = elim (scalar_of ty) [
+    | some (an_int own) ↦ bind (load_operand T0 left) λ first.
+        bind (load_operand T1 right)
+          λ second. bind (operate op own) λ rest. some (first ++ second ++ rest)
+    | _ ↦ Never
+  ]
+  code_rvalue _ = Never
+
+  -- Nothing runs after a `return`. MIR has undefined behavior if it gets to the end of a body.
+  abbrev pub code_body : (size : ℕ) → Body → Code
+  code_body _ skip = some []
+  code_body _ (unreachable ⨾ _) = some []
+  code_body size (return source ⨾ _) =
+      bind (load_operand A0 source) λ code. some (code ++ leave size)
+  code_body size (assign target rvalue ⨾ rest) = bind (only_if (ltb target count) target) λ _.
+      bind (code_rvalue rvalue)
+        λ first. bind (code_body size rest) λ others. some (first ++ store_home T0 target ∷ others)
+  code_body _ _ = Never
+
+-- ## Functions
+
+-- `sp` stays a multiple of 16. The size is never 0, and fits an immediate of either sign.
+abbrev pub frame_size : (count : ℕ) → ℕ
+frame_size count = (count / 2 + 1) * 16
+
+abbrev pub store_parameters : (index count : ℕ) → List Instruction
+store_parameters _ ℕ.zero = []
+store_parameters index (ℕ.suc count) =
+    store_home (word_register index) index ∷ store_parameters (index + 1) count
+
+abbrev pub is_generic : Generics → Bool
+is_generic record { parameter_count = ℕ.zero; terms = [] } = false
+is_generic _ = true
+
+abbrev pub is_covered : Plan → Bool
+is_covered plan =
+    let f = plan.f in
+    not (is_generic f.generics)
+    && not (builds_tables f)
+    && not plan.instantiates
+    && leb (length f.parameters) 8
+    && leb (length (local_types f)) 253
+    && has_code (scalar_of f.result)
+    && all (λ ty. has_code (scalar_of ty)) (local_types f)
+
+abbrev pub code_of : Plan → Code
+code_of plan =
+    let f = plan.f in
+    let count = length (local_types f) in
+    let size = frame_size count in
+    cond (is_covered plan)
+      (bind (code_body count size f.body) λ body.
+        some (OpImm Addi Sp Sp (2 ^ 12 - size) ∷ store_parameters 0 (length f.parameters) ++ body))
+      Never

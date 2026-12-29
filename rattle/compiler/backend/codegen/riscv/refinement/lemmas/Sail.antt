@@ -1,0 +1,313 @@
+-- A chip that is the model of RV64 after Sail, with one hart and flat memory. It meets `Follows`, so
+-- what is proved for every such chip isn't empty.
+
+from Prim use cc, grind, grind_qf, omega, rw
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.object.specs.Code use little_endian
+from Rattle.riscv_assembler.specs.Encoding use IsSupported, encode, number, to_model, word
+use Rattle.riscv_assembler.specs.Follows as Harts
+from Rattle.riscv_assembler.specs.Follows use Hart, run
+from Rattle.riscv_assembler.specs.Instructions use
+    Addiw, Auipc, Branch, Div, Divw, Instruction, Jal, Jalr, Load, Lui, Multiply, Mulw, OpImm, Reg,
+    RegWord, Register, Rem, Remw, Shift, ShiftWord, Store, Upper
+from Rattle.riscv_assembler.specs.Lemmas.Agrees use steps
+from Rattle.riscv_assembler.specs.Machine use
+    CanExecute, Core, access_of, destination, execute, read, read_number, set, write_number
+from Rattle.riscv_refinement.specs.Processor use AllPass, Allows, Chip, Follows, HasBytes, Shows
+from RattleFunction.Processor use Access, Cpu, Image, Rights, atomic, plain, reads, updates, writes
+from RattleLanguage.Bytes use Range, in_range
+from RattleLanguage.Options use bind, only_if
+from SailRV64.Encode use fields
+use SailRV64.Execute as Model
+from SailRV64.Fields use join_fits
+from SailRV64.RoundTrip use fits
+from SailRV64.Subset use in_range as in_range-model
+from native.List use get_or
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## What the hart may do
+
+abbrev pub code_byte : Image → (address : ℕ) → Option ℕ
+code_byte image address =
+    bind (image.bytes address) λ found. only_if (in_range image.code address) found
+
+abbrev pub joined : (a b c d : Option ℕ) → Option ℕ
+joined (some a) (some b) (some c) (some d) = some (a + 256 * b + 65536 * c + 16777216 * d)
+joined _ _ _ _ = none
+
+-- The word there, low byte first, if all of it is code.
+abbrev pub word_at : Image → (address : ℕ) → Option ℕ
+word_at image address =
+    joined (code_byte image address) (code_byte image (address + 1)) (code_byte image (address + 2))
+      (code_byte image (address + 3))
+
+abbrev pub all_pass : (allows : ℕ → Bool) (start size : ℕ) → Bool
+all_pass _ _ zero = true
+all_pass allows start (suc size) = allows start && all_pass allows (start + 1) size
+
+-- It refuses atomic accesses, which our instructions don't make.
+abbrev pub lets : Rights → Access → Bool
+lets (plain readable _) (reads part) = all_pass readable part.start part.size
+lets (plain _ writable) (writes part) = all_pass writable part.start part.size
+lets _ _ = false
+
+abbrev pub rights_of : Image → Rights → Harts.Rights
+rights_of image rights = record { code = word_at image; allows = lets rights }
+
+pub record Registers : Type 0 where
+  pub pc : ℕ
+  pub words : ℕ → ℕ
+  pub are_words : (n : ℕ) → words n < 2 ^ 64
+
+-- The model has no register 0, so whatever a state says of it is dropped.
+abbrev pub clean : Core → Core
+clean s = record s { register = elim [ zero ↦ 0 | suc n ↦ s.register (suc n) ] }
+
+abbrev pub hart_of : Cpu Registers → Hart
+hart_of cpu = record {
+  core = clean (record { register = cpu.registers.words; bytes = cpu.bytes });
+  pc = cpu.registers.pc;
+  next_pc = cpu.registers.pc;
+}
+
+abbrev pub turn : (zca : Bool) → Image → Rights → Cpu Registers → Option Hart
+turn zca image rights cpu = run (rights_of image rights) (Model.step zca) (hart_of cpu)
+
+-- `zca` says whether the C extension is on.
+abbrev pub sail_chip : (zca : Bool) → Chip
+sail_chip zca = record {
+  Registers = Registers;
+  program_counter = λ registers. registers.pc;
+  register = λ registers. registers.words;
+  MayRun = λ image rights cpu. (after : Hart) × (turn zca image rights cpu ≡ some after);
+  Step = λ image rights before after.
+      (then : Hart) × (turn zca image rights before ≡ some then)
+      × (after.registers.pc ≡ then.pc)
+      × ((n : ℕ) → after.registers.words (suc n) ≡ then.core.register (suc n))
+      × (after.bytes ≡ then.core.bytes);
+}
+
+-- ## Register 0
+
+read_clean : (n : ℕ) (s : Core) → read_number n (clean s) ≡ read_number n s
+read_clean zero _ = refl
+read_clean (suc _) _ = refl
+
+write_clean :
+    (n word : ℕ) (s : Core) → write_number n word (clean s) ≡ clean (write_number n word s)
+write_clean zero _ _ = refl
+write_clean (suc n) word s = λ i. record { register = λ other. same other i; bytes = s.bytes }
+  where
+    same : (other : ℕ)
+        → (write_number (suc n) word (clean s)).register other
+          ≡ (clean (write_number (suc n) word s)).register other
+    same zero = grind
+    same (suc _) = refl
+
+-- An instruction reads registers only by `read`, and writes by `set`.
+mod _ (s : Core) where
+  r : (a : Register) → read a (clean s) ≡ read a s
+  r a = read_clean (number a) s
+
+  w : (d : Register) (word : ℕ) → set d word (clean s) ≡ clean (set d word s)
+  w d word = write_clean (number d) word s
+
+  executes_clean :
+      (i : Instruction) (here : ℕ) → execute i here (clean s) ≡ clean (execute i here s)
+  executes_clean (Upper Lui d _) _ = w d _
+  executes_clean (Upper Auipc d _) _ = w d _
+  executes_clean (Jal d _) _ = w d _
+  executes_clean (Jalr d _ _) _ = w d _
+  executes_clean (Branch _ _ _ _) _ = refl
+  executes_clean (OpImm _ d a _) _ = rw (r a) (w d _)
+  executes_clean (Shift _ d a _) _ = rw (r a) (w d _)
+  executes_clean (Reg _ d a b) _ = rw (r a, r b) (w d _)
+  executes_clean (Load d _ _ a _) _ = rw (r a) (w d _)
+  executes_clean (Store _ from a _) _ = rw (r a, r from) refl
+  executes_clean (Addiw d a _) _ = rw (r a) (w d _)
+  executes_clean (RegWord _ d a b) _ = rw (r a, r b) (w d _)
+  executes_clean (ShiftWord _ d a _) _ = rw (r a) (w d _)
+  executes_clean (Multiply _ d a b) _ = rw (r a, r b) (w d _)
+  executes_clean (Div _ d a b) _ = rw (r a, r b) (w d _)
+  executes_clean (Rem _ d a b) _ = rw (r a, r b) (w d _)
+  executes_clean (Mulw d a b) _ = rw (r a, r b) (w d _)
+  executes_clean (Divw _ d a b) _ = rw (r a, r b) (w d _)
+  executes_clean (Remw _ d a b) _ = rw (r a, r b) (w d _)
+
+  goes_clean : (i : Instruction) (here : ℕ) → destination i here (clean s) ≡ destination i here s
+  goes_clean (Jalr _ a _) _ = rw (r a) refl
+  goes_clean (Branch _ a b _) _ = rw (r a, r b) refl
+  goes_clean (Upper _ _ _) _ = refl
+  goes_clean (Jal _ _) _ = refl
+  goes_clean (OpImm _ _ _ _) _ = refl
+  goes_clean (Shift _ _ _ _) _ = refl
+  goes_clean (Reg _ _ _ _) _ = refl
+  goes_clean (Load _ _ _ _ _) _ = refl
+  goes_clean (Store _ _ _ _) _ = refl
+  goes_clean (Addiw _ _ _) _ = refl
+  goes_clean (RegWord _ _ _ _) _ = refl
+  goes_clean (ShiftWord _ _ _ _) _ = refl
+  goes_clean (Multiply _ _ _ _) _ = refl
+  goes_clean (Div _ _ _ _) _ = refl
+  goes_clean (Rem _ _ _ _) _ = refl
+  goes_clean (Mulw _ _ _) _ = refl
+  goes_clean (Divw _ _ _ _) _ = refl
+  goes_clean (Remw _ _ _ _) _ = refl
+
+  can_clean : (i : Instruction) (here : ℕ) → CanExecute i here s → CanExecute i here (clean s)
+  can_clean (Jalr _ a _) _ can = rw (r a) can
+  can_clean (Branch _ a b _) _ can = rw (r a, r b) can
+  can_clean (Jal _ _) _ can = can
+  can_clean (Upper _ _ _) _ _ = tt
+  can_clean (OpImm _ _ _ _) _ _ = tt
+  can_clean (Shift _ _ _ _) _ _ = tt
+  can_clean (Reg _ _ _ _) _ _ = tt
+  can_clean (Load _ _ _ _ _) _ _ = tt
+  can_clean (Store _ _ _ _) _ _ = tt
+  can_clean (Addiw _ _ _) _ _ = tt
+  can_clean (RegWord _ _ _ _) _ _ = tt
+  can_clean (ShiftWord _ _ _ _) _ _ = tt
+  can_clean (Multiply _ _ _ _) _ _ = tt
+  can_clean (Div _ _ _ _) _ _ = tt
+  can_clean (Rem _ _ _ _) _ _ = tt
+  can_clean (Mulw _ _ _) _ _ = tt
+  can_clean (Divw _ _ _ _) _ _ = tt
+  can_clean (Remw _ _ _ _) _ _ = tt
+
+  same_access : (i : Instruction) → access_of i (clean s) ≡ access_of i s
+  same_access (Load _ _ _ a _) = rw (r a) refl
+  same_access (Store _ _ a _) = rw (r a) refl
+  same_access (Upper _ _ _) = refl
+  same_access (Jal _ _) = refl
+  same_access (Jalr _ _ _) = refl
+  same_access (Branch _ _ _ _) = refl
+  same_access (OpImm _ _ _ _) = refl
+  same_access (Shift _ _ _ _) = refl
+  same_access (Reg _ _ _ _) = refl
+  same_access (Addiw _ _ _) = refl
+  same_access (RegWord _ _ _ _) = refl
+  same_access (ShiftWord _ _ _ _) = refl
+  same_access (Multiply _ _ _ _) = refl
+  same_access (Div _ _ _ _) = refl
+  same_access (Rem _ _ _ _) = refl
+  same_access (Mulw _ _ _) = refl
+  same_access (Divw _ _ _ _) = refl
+  same_access (Remw _ _ _ _) = refl
+
+-- ## Memory
+
+passes : (allows : ℕ → Bool) (start size : ℕ)
+    → ((address : ℕ) → start ≤ address → address < start + size → allows address ≡ true)
+    → all_pass allows start size ≡ true
+passes _ _ zero _ = refl
+passes allows start (suc size) each = rw (each start omega omega) (
+    passes allows (start + 1) size
+      λ address from below. each address (omega only from) (omega only below))
+
+allowed : (image : Image) (rights : Rights) (made : Option Access)
+    → Allows rights made
+    → Harts.Allows (rights_of image rights) made
+allowed _ _ none _ = tt
+allowed _ (plain readable _) (some (reads part)) all = passes readable part.start part.size all.each
+allowed _ (plain _ writable) (some (writes part)) all =
+    passes writable part.start part.size all.each
+allowed _ (plain _ _) (some (updates _)) never = absurd never
+allowed _ (atomic _) (some _) never = absurd never
+
+joined_is : {p q r t : Option ℕ} {a b c d : ℕ}
+    → p ≡ some a
+    → q ≡ some b
+    → r ≡ some c
+    → t ≡ some d
+    → joined p q r t ≡ some (a + 256 * b + 65536 * c + 16777216 * d)
+joined_is is_a is_b is_c is_d = rw (is_a, is_b, is_c, is_d) refl
+
+mod _ (image : Image) (here : ℕ) (i : Instruction) (has : HasBytes image here (encode i)) where
+  finds :
+      (k byte : ℕ) → k < 4 → get_or (encode i) k 0 ≡ byte → code_byte image (here + k) ≡ some byte
+  unfolding little_endian
+  finds k byte less is = rw (has.byte k less, has.is_code k less) (ap some is)
+
+  is_word : IsSupported i → word i < 4294967296
+  unfolding SailRV64.Encode.encode
+  is_word can =
+      let is_in : in_range-model (to_model i) ≡ true = grind_qf only can in
+      join_fits (fields (to_model i)) (fits (to_model i) is_in)
+
+  fetches : IsSupported i → word_at image here ≡ some (word i)
+  unfolding little_endian
+  fetches can =
+      let at_start : here ≡ here + 0 = omega in
+      let whole : word i % 256
+            + 256 * (word i / 256 % 256)
+            + 65536 * (word i / 256 / 256 % 256)
+            + 16777216 * (word i / 256 / 256 / 256 % 256)
+          ≡ word i =
+        omega only (is_word can) in
+      joined_is (ap (code_byte image) at_start ∙ finds 0 _ omega refl) (finds 1 _ omega refl)
+        (finds 2 _ omega refl) (finds 3 _ omega refl)
+      ∙ ap some whole
+
+abbrev later : Instruction → (here : ℕ) → Core → Hart
+later i here s = record {
+  core = clean (execute i here s);
+  pc = destination i here s;
+  next_pc = destination i here s;
+}
+
+goes :
+    (zca : Bool) (image : Image) (rights : Rights) (i : Instruction) (here : ℕ)
+    (registers : Registers) (s : Core)
+    → HasBytes image here (encode i)
+    → IsSupported i
+    → Shows (sail_chip zca) registers here s
+    → CanExecute i here s
+    → Allows rights (access_of i s)
+    → turn zca image rights (record { registers = registers; bytes = s.bytes })
+      ≡ some (later i here s)
+goes zca image rights i here registers s has can shows may allows =
+    ap (λ h. run (rights_of image rights) (Model.step zca) h) starts
+    ∙ steps (rights_of image rights) zca i here here (clean s) (fetches image here i has can) can
+        (can_clean s i here may)
+        (subst (Harts.Allows (rights_of image rights)) (sym (same_access s i))
+          (allowed image rights (access_of i s) allows))
+    ∙ ap some λ j. record {
+      core = executes_clean s i here j;
+      pc = goes_clean s i here j;
+      next_pc = goes_clean s i here j;
+    }
+  where
+    same : (n : ℕ)
+        → (clean (record { register = registers.words; bytes = s.bytes })).register n
+          ≡ (clean s).register n
+    same zero = refl
+    same (suc n) = shows.register n
+
+    starts :
+        hart_of (record { registers = registers; bytes = s.bytes })
+        ≡ record { core = clean s; pc = here; next_pc = here }
+    starts = λ j. record {
+      core = record { register = λ n. same n j; bytes = s.bytes };
+      pc = shows.is_at j;
+      next_pc = shows.is_at j;
+    }
+
+some-same : {A : Type 0} {x y : A} → some x ≡ some y → x ≡ y
+some-same is = cc only is
+
+pub sail_follows : (zca : Bool) → Follows (sail_chip zca)
+sail_follows zca = record {
+  are_words = λ registers. registers.are_words;
+  executes = λ image rights i here registers s has can shows _ may allows.
+      let goes_on = goes zca image rights i here registers s has can shows may allows in
+      ((_, goes_on),
+        λ after (then, is, pc, words, bytes).
+          let same : then ≡ later i here s = some-same (sym is ∙ goes_on) in
+          (record {
+            is_at = pc ∙ ap (λ (h : Hart). h.pc) same;
+            register = λ n. words n ∙ ap (λ (h : Hart). h.core.register (suc n)) same;
+          },
+            bytes ∙ ap (λ (h : Hart). h.core.bytes) same));
+}

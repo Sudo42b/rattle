@@ -1,0 +1,188 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A covered function's code, from its first instruction to its return.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.riscv_assembler.specs.Instructions use A0, Addi, Instruction, Jalr, OpImm, Ra, Sp, Zero
+from Rattle.riscv_assembler.specs.Machine use Core, destination, execute, read, set
+from Rattle.riscv_refinement.specs.Code use Scalar, code_body, frame_size, leave, store_parameters
+from Rattle.riscv_refinement.specs.Convention use word_register
+from Rattle.riscv_refinement.specs.Lemmas.Arguments use found_at, stores_arguments
+from Rattle.riscv_refinement.specs.Lemmas.Bodies use AreKnown, Returns, runs_body
+from Rattle.riscv_refinement.specs.Lemmas.Runs use
+    HasRoom, InFrame, Runs, does, ends, goes_on, is_scratch
+from Rattle.riscv_refinement.specs.Lemmas.Values use IsA
+from Rattle.riscv_refinement.specs.Lemmas.Words use word_of
+from Rattle.riscv_refinement.specs.Processor use HasCode
+from RattleDenotation.Context use Context
+from RattleDenotation.Denotation use Flow, normally, returning, run_body
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Processor use Image
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Syntax use Function, local_types
+from RattleLanguage.Target use bits64
+from RattleLanguage.Value use Value
+from RattleTrees.Node use fault
+from RattleTrees.Tree use node, pure
+from SailRV64.Bits use add_bits, sign_extend
+from SailRV64.Execute use iop_value
+from native.Bool use eqb
+use native.List
+from native.List use get_elem?, length
+from std.Bool use false, true
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- `sp` isn't an argument.
+keeps_arguments :
+    (r n : ℕ) → r < 8 → (s : Core) → read (word_register r) (set Sp n s) ≡ read (word_register r) s
+keeps_arguments zero _ _ _ = refl
+keeps_arguments (suc zero) _ _ _ = refl
+keeps_arguments (suc (suc zero)) _ _ _ = refl
+keeps_arguments (suc (suc (suc zero))) _ _ _ = refl
+keeps_arguments (suc (suc (suc (suc zero)))) _ _ _ = refl
+keeps_arguments (suc (suc (suc (suc (suc zero))))) _ _ _ = refl
+keeps_arguments (suc (suc (suc (suc (suc (suc zero)))))) _ _ _ = refl
+keeps_arguments (suc (suc (suc (suc (suc (suc (suc zero))))))) _ _ _ = refl
+keeps_arguments (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) _ less _ =
+    absurd (omega only less)
+
+mod _ (context : Context) (has_words : context.declarations.target.pointer_size ≡ bits64)
+    (f : Function) (arguments : List Value) (start : Core) (low top : ℕ) where
+  abbrev count : ℕ
+  count = length (local_types f)
+
+  -- The function has returned.
+  pub record IsDone (there : ℕ) (s : Core) : Type 0 where
+    pub value : Value
+    pub kind : Scalar
+    pub is_tree :
+        run_body context (local_types f) f.body (get_elem? arguments) ≡ pure (returning value)
+    pub is : IsA kind value
+    pub is_back : there ≡ read Ra start
+    pub has_sp : read Sp s ≡ top
+    pub has_result : read A0 s ≡ word_of value
+    pub keeps_registers :
+        (n : ℕ) → is_scratch (suc n) ≡ false → s.register (suc n) ≡ start.register (suc n)
+    pub keeps_bytes :
+        (a : ℕ) → in_range (range low (top - low)) a ≡ false → s.bytes a ≡ start.bytes a
+
+  mod _ {image : Image} (is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47)
+      (room : HasRoom count low top) (has_sp : read Sp start ≡ top)
+      (can_return : read Ra start % 4 ≡ 0) (is_word : read Ra start < 2 ^ 64)
+      (are_bytes : (a : ℕ) → start.bytes a < 256) (are_few : length arguments ≤ 8)
+      (same_count : length f.parameters ≡ length arguments) (known : AreKnown (get_elem? arguments))
+      (in_registers : (local : ℕ) (value : Value)
+        → get_elem? arguments local ≡ some value
+        → read (word_register local) start ≡ word_of value) where
+    abbrev Goes : ℕ → Core → Type 0
+    Goes = Runs image (range low (top - low)) IsDone
+
+    leaves :
+        (value : Value) (kind : Scalar) (last : Locals) (others : List Instruction) {there : ℕ}
+        {s : Core} {word : ℕ → _}
+        → run_body context (local_types f) f.body (get_elem? arguments) ≡ pure (returning value)
+        → IsA kind value
+        → HasCode image there (leave (frame_size count) ++ others)
+        → InFrame start low top word s
+        → read A0 s ≡ word_of value
+        → Goes there s
+    unfolding iop_value add_bits sign_extend
+    leaves value kind last others {there} {s} is_tree is has frame in_a0 =
+        goes_on image (range low (top - low)) is_low (OpImm Addi Sp Sp (frame_size count))
+          (Jalr Zero Ra 0 ∷ others) has tt refl tt
+          λ more. subst (Goes (there + 4)) (sym raised) (
+            does (Jalr Zero Ra 0) more.0.0 more.0.1 (ap (λ n. n % 4) back ∙ can_return) tt (
+              ends (record {
+                value = value;
+                kind = kind;
+                is_tree = is_tree;
+                is = is;
+                is_back = back;
+                has_sp = refl;
+                has_result = in_a0;
+                keeps_registers = λ n kept.
+                    let differs : eqb (suc n) 2 ≡ false = grind_qf only kept in
+                    rw differs (frame.keeps_registers n kept);
+                keeps_bytes = frame.keeps_bytes;
+              })))
+      where
+        raised : execute (OpImm Addi Sp Sp (frame_size count)) there s ≡ set Sp top s
+        raised =
+            ap (λ w. set Sp (add_bits 64 w (sign_extend 12 64 (frame_size count))) s) frame.has_sp
+            ∙ ap (λ w. set Sp w s) (grind only (room.is_size, room.is_few, room.is_low))
+
+        same_ra : read Ra s ≡ read Ra start
+        same_ra = frame.keeps_registers 0 refl
+
+        back : destination (Jalr Zero Ra 0) (there + 4) (set Sp top s) ≡ read Ra start
+        back =
+            ap (λ w. add_bits 64 w (sign_extend 12 64 0) / 2 * 2) same_ra
+            ∙ omega only (can_return, is_word)
+
+    enters_frame : {here : ℕ} (rest : List Instruction)
+        → HasCode image here (OpImm Addi Sp Sp (2 ^ 12 - frame_size count) ∷ rest)
+        → ((s : Core)
+            → HasCode image (here + 4) rest
+            → InFrame start low top (λ _. none) s
+            → ((r : ℕ) → r < 8 → read (word_register r) s ≡ read (word_register r) start)
+            → Goes (here + 4) s)
+        → Goes here start
+    unfolding iop_value add_bits sign_extend
+    enters_frame rest has next =
+        goes_on image (range low (top - low)) is_low (OpImm Addi Sp Sp (2 ^ 12 - frame_size count))
+          rest has tt refl tt
+          λ more. subst (Goes _) (sym lowered) (
+            next (set Sp low start) more
+              (record {
+                has_sp = refl;
+                homes = λ _ n never. absurd (none-ne-some n never);
+                keeps_bytes = λ _ _. refl;
+                keeps_registers = λ n kept.
+                    let differs : eqb (suc n) 2 ≡ false = grind_qf only kept in rw differs refl;
+                are_bytes = are_bytes;
+              })
+              λ r small. keeps_arguments r low small start)
+      where
+        lowered : execute (OpImm Addi Sp Sp (2 ^ 12 - frame_size count)) 0 start ≡ set Sp low start
+        lowered =
+            ap (λ w. set Sp (add_bits 64 w (sign_extend 12 64 (2 ^ 12 - frame_size count))) start)
+              has_sp
+            ∙ ap (λ w. set Sp w start) (grind only (room.is_size, room.is_few, room.is_low))
+
+    have_homes : length arguments ≤ count
+    have_homes = omega only (native.List.length-append f.parameters f.variables, same_count)
+
+    pub runs_function : (body : List Instruction) {here : ℕ}
+        → code_body count (frame_size count) f.body ≡ some body
+        → HasCode image here (
+            OpImm Addi Sp Sp (2 ^ 12 - frame_size count) ∷ store_parameters 0 (length f.parameters)
+            ++ body)
+        → (run_body context (local_types f) f.body (get_elem? arguments) ≡ node fault)
+          ⊎ (((last : Locals) × (run_body context (local_types f) f.body (get_elem? arguments)
+                  ≡ pure (normally last)))
+              ⊎ Goes here start)
+    runs_function body {here} is_body has =
+        elim (runs_body context has_words {is_low = is_low} {Goal = IsDone} (local_types f) room
+          (frame_size count) f.body (get_elem? arguments) body known is_body) [
+            | inl faults ↦ inl faults
+            | inr (inl falls) ↦ inr (inl falls)
+            | inr (inr r) ↦ inr (inr (
+                  enters_frame (store_parameters 0 (length f.parameters) ++ body) has
+                    λ s more frame same.
+                      stores_arguments {is_low = is_low} room arguments are_few have_homes
+                        in_registers known (length f.parameters) 0 body (λ _. none)
+                        (omega only same_count) (λ _ never. absurd (omega only never)) same more
+                        frame
+                        λ there last at_body stored.
+                          r.runs [] there last
+                            (subst (λ them. HasCode image there them) (sym (append-nil body))
+                              at_body)
+                            stored
+                            λ after end locals others at_leave kept in_a0.
+                              leaves r.value r.kind locals others r.is_tree r.is at_leave kept
+                                in_a0))
+          ]

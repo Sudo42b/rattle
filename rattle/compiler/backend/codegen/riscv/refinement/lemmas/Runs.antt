@@ -1,0 +1,479 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Straight-line code on `Machine`, by itself: MIR isn't here, only the words that its locals have.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.riscv_assembler.specs.Encoding use IsSupported, encode, number
+from Rattle.riscv_assembler.specs.Instructions use
+    Addi, Bits64, Instruction, Load, OpImm, Register, Shift, Slli, Sp, Store, Zero
+from Rattle.riscv_assembler.specs.Machine use
+    CanExecute, Core, access_of, destination, effective, execute, load, read, read_number, set,
+    stored, write_number
+from Rattle.riscv_refinement.specs.Code use frame_size, load_constant, load_home, store_home
+from Rattle.riscv_refinement.specs.Processor use HasBytes, HasCode
+from RattleFunction.Processor use Access, Image, reads, writes
+from RattleLanguage.Bytes use Range, in_range, is_inside, range
+from SailRV64.Bits use add_bits, shift_left, sign_extend
+from SailRV64.Execute use iop_value, sop_value
+from native.Bool use eqb, ltb
+from native.List use length
+use native.Nat
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Words in memory
+
+pub load_same : (count address : ℕ) (old new : ℕ → ℕ)
+    → ((i : ℕ) → i < count → new (address + i) ≡ old (address + i))
+    → load count address new ≡ load count address old
+unfolding load
+load_same zero _ _ _ _ = refl
+load_same (suc count) address old new same =
+    let here : new address ≡ old address =
+      subst (λ a. new a ≡ old a) {x = address + 0} {y = address} omega (same 0 omega) in
+    let rest = load_same count (address + 1) old new λ i less.
+      subst (λ a. new a ≡ old a) {x = address + suc i} {y = address + 1 + i} omega
+        (same (suc i) omega) in
+    omega (here, rest)
+
+pub stored_elsewhere : (count address word : ℕ) (bytes : ℕ → ℕ) (a : ℕ)
+    → in_range (range address count) a ≡ false
+    → stored count address word bytes a ≡ bytes a
+unfolding stored
+stored_elsewhere zero _ _ _ _ _ = refl
+stored_elsewhere (suc count) address word bytes a apart =
+    let differs : eqb a address ≡ false = grind_qf only apart in
+    rw differs (stored_elsewhere count (address + 1) (word / 256) bytes a (grind_qf only apart))
+
+pub stored_are_bytes : (count address word : ℕ) (bytes : ℕ → ℕ)
+    → ((a : ℕ) → bytes a < 256)
+    → (a : ℕ) → stored count address word bytes a < 256
+unfolding stored
+stored_are_bytes zero _ _ _ are a = are a
+stored_are_bytes (suc count) address word bytes are a =
+    let rest = stored_are_bytes count (address + 1) (word / 256) bytes are a in grind_qf only rest
+
+pub powers : (count : ℕ) → 0 < 256 ^ count
+powers zero = omega
+powers (suc count) = omega (native.Nat.pow-succ' 256 count, powers count)
+
+pub low_digit : (word size : ℕ) {whole : ℕ}
+    → 0 < size
+    → whole ≡ 256 * size
+    → word % whole ≡ word % 256 % 256 + 256 * (word / 256 % size)
+low_digit word size {whole} positive is_whole =
+    let high = word / 256 / size in
+    let low = word / 256 % size in
+    let less : low < size = native.Nat.mod-lt (word / 256) positive in
+    let split : high * size + low ≡ word / 256 = native.Nat.div-add-mod' (word / 256) size in
+    let same : word ≡ word % 256 + 256 * low + high * whole = rw is_whole (omega split) in
+    ap (λ n. n % whole) same
+    ∙ native.Nat.add-mul-mod_self_right (word % 256 + 256 * low) high whole
+    ∙ native.Nat.mod-eq_of_lt (rw is_whole (omega less))
+    ∙ omega
+
+pub load_stored : (count address word : ℕ) (bytes : ℕ → ℕ)
+    → load count address (stored count address word bytes) ≡ word % 256 ^ count
+unfolding load stored
+load_stored zero _ word _ = omega
+load_stored (suc count) address word bytes =
+    let here : eqb address address ≡ true = grind_qf in
+    let rest =
+      load_same count (address + 1) (stored count (address + 1) (word / 256) bytes)
+        (stored (suc count) address word bytes)
+        λ i less.
+          let differs : eqb (address + 1 + i) address ≡ false = grind_qf in rw differs refl in
+    rw (here, rest, load_stored count (address + 1) (word / 256) bytes)
+      (sym (low_digit word (256 ^ count) (powers count) (native.Nat.pow-succ' 256 count)))
+
+-- ## Runs
+
+pub record IsMine (mine part : Range) : Type 0 where
+  pub is_in : is_inside part mine ≡ true
+  pub is_aligned : part.start % part.size ≡ 0
+
+abbrev pub StaysIn : (mine : Range) → Option Access → Type 0
+StaysIn _ none = Unit
+StaysIn mine (some (reads part)) = IsMine mine part
+StaysIn mine (some (writes part)) = IsMine mine part
+StaysIn _ _ = ⊥
+
+mod _ (image : Image) (mine : Range) where
+  -- From here the code gets to the goal, and it accesses no memory but `mine`.
+  pub data Runs (Goal : ℕ → Core → Type 0) : ℕ → Core → Type 0 where
+    ends : {here : ℕ} {s : Core} → Goal here s → Runs Goal here s
+    does : {here : ℕ} {s : Core} (i : Instruction)
+        → HasBytes image here (encode i)
+        → IsSupported i
+        → CanExecute i here s
+        → StaysIn mine (access_of i s)
+        → Runs Goal (destination i here s) (execute i here s)
+        → Runs Goal here s
+
+pub code_splits : (image : Image) (here : ℕ) (first rest : List Instruction)
+    → HasCode image here (first ++ rest)
+    → (there : ℕ) × HasCode image there rest
+code_splits image here [] rest has = (here, has)
+code_splits image here (_ ∷ first) rest has = code_splits image (here + 4) first rest has.1
+
+is_long : {i : Instruction} → 0 < length (encode i)
+unfolding Rattle.object.specs.Code.little_endian
+is_long {i} = omega
+
+mod _ (image : Image) (mine : Range)
+    (is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47)
+    {Goal : ℕ → Core → Type 0} where
+  -- Any instruction that goes on to the next one
+  pub goes_on : {here : ℕ} {s : Core} (i : Instruction) (rest : List Instruction)
+      → HasCode image here (i ∷ rest)
+      → CanExecute i here s
+      → destination i here s ≡ add_bits 64 here 4
+      → StaysIn mine (access_of i s)
+      → (HasCode image (here + 4) rest → Runs image mine Goal (here + 4) (execute i here s))
+      → Runs image mine Goal here s
+  unfolding add_bits
+  goes_on {here} {s} i rest has can on stays next =
+      let first = has.0.0.byte 0 is_long in
+      let less = is_low (here + 0) _ first in
+      does i has.0.0 has.0.1 can stays (
+        subst (λ pc. Runs image mine Goal pc (execute i here s)) (sym (on ∙ omega less))
+          (next has.1))
+
+-- ## Homes
+
+-- `sp` and the registers that statements compute in
+abbrev pub is_scratch : (number : ℕ) → Bool
+is_scratch n = eqb n 2 || eqb n 5 || eqb n 6 || eqb n 10
+
+-- The state inside a function that started at `start`, with a frame from `low` up to `top`
+pub record InFrame (start : Core) (low top : ℕ) (word : (local : ℕ) → Option ℕ) (s : Core)
+    : Type 0 where
+  pub has_sp : read Sp s ≡ low
+  pub homes : (local n : ℕ) → word local ≡ some n → load 8 (low + 8 * local) s.bytes ≡ n
+  pub keeps_bytes : (a : ℕ) → in_range (range low (top - low)) a ≡ false → s.bytes a ≡ start.bytes a
+  pub keeps_registers :
+      (n : ℕ) → is_scratch (suc n) ≡ false → s.register (suc n) ≡ start.register (suc n)
+  pub are_bytes : (a : ℕ) → s.bytes a < 256
+
+abbrev pub IsScratch : Register → Type 0
+IsScratch r = is_scratch (number r) && not (eqb (number r) 2) ≡ true
+
+mod _ {start : Core} {low top : ℕ} {word : ℕ → Option ℕ} {s : Core} where
+  sets_number : (m n : ℕ)
+      → is_scratch m && not (eqb m 2) ≡ true
+      → InFrame start low top word s
+      → InFrame start low top word (write_number m n s)
+        × (read_number m (write_number m n s) ≡ n)
+        × ((other : ℕ)
+            → eqb other m ≡ false
+            → read_number other (write_number m n s) ≡ read_number other s)
+  sets_number zero n never _ = absurd (cc only never)
+  sets_number (suc m) n scratch frame =
+      let itself : eqb (suc m) (suc m) ≡ true = grind_qf in
+      let not_sp : eqb 2 (suc m) ≡ false = grind_qf only scratch in
+      (record {
+        has_sp = rw not_sp frame.has_sp;
+        homes = frame.homes;
+        keeps_bytes = frame.keeps_bytes;
+        keeps_registers = λ k kept.
+            let differs : eqb (suc k) (suc m) ≡ false = grind_qf only (kept, scratch) in
+            rw differs (frame.keeps_registers k kept);
+        are_bytes = frame.are_bytes;
+      },
+        rw itself refl, elim [ zero ↦ λ _. refl | suc k ↦ λ differs. rw differs refl ])
+
+  pub sets : (r : Register) (n : ℕ)
+      → IsScratch r
+      → InFrame start low top word s
+      → InFrame start low top word (set r n s)
+        × (read r (set r n s) ≡ n)
+        × ((other : Register)
+            → eqb (number other) (number r) ≡ false
+            → read other (set r n s) ≡ read other s)
+  sets r n scratch frame =
+      let it = sets_number (number r) n scratch frame in (it.0, it.1, λ other. it.2 (number other))
+
+pub same_register : (m : ℕ) (s : Core) (bytes : ℕ → ℕ)
+    → read_number m (record s { bytes = bytes }) ≡ read_number m s
+same_register zero _ _ = refl
+same_register (suc _) _ _ = refl
+
+abbrev pub with_word : (ℕ → Option ℕ) → (local n : ℕ) → ℕ → Option ℕ
+with_word word local n other = cond (eqb other local) (some n) (word other)
+
+-- A frame for this many locals, below `top`
+pub record HasRoom (count low top : ℕ) : Type 0 where
+  pub is_few : count ≤ 253
+  pub is_size : low + frame_size count ≡ top
+  pub is_aligned : low % 16 ≡ 0
+  pub is_low : top < 2 ^ 47
+
+pub home_address : (count low top local : ℕ) (s : Core)
+    → HasRoom count low top
+    → local < count
+    → read Sp s ≡ low
+    → effective Sp (8 * local) s ≡ low + 8 * local
+unfolding add_bits sign_extend
+home_address count low top local s room less has_sp =
+    rw has_sp (grind only (room.is_few, room.is_size, room.is_low, less))
+
+pub home_is_mine : (count low top local : ℕ)
+    → HasRoom count low top
+    → local < count
+    → IsMine (range low (top - low)) (range (low + 8 * local) 8)
+home_is_mine count low top local room less = record {
+  is_in = grind_qf only (room.is_size, less);
+  is_aligned = omega only room.is_aligned;
+}
+
+mod _ {image : Image} {is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47}
+    {Goal : ℕ → Core → Type 0} {start : Core} {count low top : ℕ}
+    (room : HasRoom count low top) where
+  abbrev mine : Range
+  mine = range low (top - low)
+
+  pub loads_home :
+      {word : ℕ → Option ℕ} {here : ℕ} {s : Core} {rest : List Instruction} (d : Register)
+      (local n : ℕ)
+      → IsScratch d
+      → local < count
+      → word local ≡ some n
+      → n < 2 ^ 64
+      → HasCode image here (load_home d local ∷ rest)
+      → InFrame start low top word s
+      → ((after : Core)
+          → HasCode image (here + 4) rest
+          → InFrame start low top word after
+          → read d after ≡ n
+          → ((other : Register)
+              → eqb (number other) (number d) ≡ false
+              → read other after ≡ read other s)
+          → Runs image mine Goal (here + 4) after)
+      → Runs image mine Goal here s
+  unfolding sign_extend
+  loads_home {s} {rest} d local n scratch less is_word small has frame next =
+      let at = home_address count low top local s room less frame.has_sp in
+      let loaded : execute (load_home d local) 0 s ≡ set d n s =
+        ap (λ a. set d (sign_extend 64 64 (load 8 a s.bytes)) s) at
+        ∙ ap (λ w. set d (sign_extend 64 64 w) s) (frame.homes local n is_word)
+        ∙ ap (λ w. set d w s) (grind only small) in
+      goes_on image mine is_low (load_home d local) rest has tt refl
+        (subst (λ a. IsMine mine (range a 8)) (sym at) (home_is_mine count low top local room less))
+        λ more.
+          let it = sets d n scratch frame in
+          subst (Runs image mine Goal _) (sym loaded) (next (set d n s) more it.0 it.1 it.2)
+
+  pub stores_home :
+      {word : ℕ → Option ℕ} {here : ℕ} {s : Core} {rest : List Instruction} (from : Register)
+      (local : ℕ)
+      → local < count
+      → read from s < 2 ^ 64
+      → HasCode image here (store_home from local ∷ rest)
+      → InFrame start low top word s
+      → ((after : Core)
+          → HasCode image (here + 4) rest
+          → InFrame start low top (with_word word local (read from s)) after
+          → ((other : Register) → read other after ≡ read other s)
+          → Runs image mine Goal (here + 4) after)
+      → Runs image mine Goal here s
+  stores_home {word} {s} {rest} from local less small has frame next =
+      let at = home_address count low top local s room less frame.has_sp in
+      let after = record s { bytes = stored 8 (low + 8 * local) (read from s) s.bytes } in
+      let same : execute (store_home from local) 0 s ≡ after =
+        ap (λ a. record s { bytes = stored 8 a (read from s % 2 ^ 64) s.bytes }) at
+        ∙ ap (λ w. record s { bytes = stored 8 (low + 8 * local) w s.bytes })
+            (native.Nat.mod-eq_of_lt small) in
+      goes_on image mine is_low (store_home from local) rest has tt refl
+        (subst (λ a. IsMine mine (range a 8)) (sym at) (home_is_mine count low top local room less))
+        λ more. subst (Runs image mine Goal _) (sym same) (
+          next after more
+            (record {
+              has_sp = frame.has_sp;
+              homes = λ other n is_word. either other n (eqb other local) refl is_word;
+              keeps_bytes = λ a outside.
+                  stored_elsewhere 8 (low + 8 * local) (read from s) s.bytes a
+                    (grind_qf only (outside, room.is_size, less))
+                  ∙ frame.keeps_bytes a outside;
+              keeps_registers = frame.keeps_registers;
+              are_bytes =
+                  stored_are_bytes 8 (low + 8 * local) (read from s) s.bytes frame.are_bytes;
+            })
+            λ other. same_register (number other) s _)
+    where
+      either : (other n : ℕ) (test : Bool)
+          → eqb other local ≡ test
+          → cond test (some (read from s)) (word other) ≡ some n
+          → load 8 (low + 8 * other) (stored 8 (low + 8 * local) (read from s) s.bytes) ≡ n
+      either other n true same found =
+          let is_same : other ≡ local = grind_qf only same in
+          ap (λ it. load 8 (low + 8 * it) (stored 8 (low + 8 * local) (read from s) s.bytes))
+            is_same
+          ∙ load_stored 8 (low + 8 * local) (read from s) s.bytes
+          ∙ native.Nat.mod-eq_of_lt small
+          ∙ some-injective (read from s) n found
+      either other n false differs found =
+          load_same 8 (low + 8 * other) s.bytes (stored 8 (low + 8 * local) (read from s) s.bytes)
+            (λ i inside.
+              stored_elsewhere 8 (low + 8 * local) (read from s) s.bytes (low + 8 * other + i)
+                (grind_qf only (differs, inside)))
+          ∙ frame.homes other n found
+
+  -- An instruction whose only effect is a scratch register's new word
+  pub computes :
+      {word : ℕ → Option ℕ} {here : ℕ} {s : Core} {rest : List Instruction} (i : Instruction)
+      (d : Register) (n : ℕ)
+      → IsScratch d
+      → HasCode image here (i ∷ rest)
+      → CanExecute i here s
+      → destination i here s ≡ add_bits 64 here 4
+      → StaysIn mine (access_of i s)
+      → execute i here s ≡ set d n s
+      → InFrame start low top word s
+      → ((after : Core)
+          → HasCode image (here + 4) rest
+          → InFrame start low top word after
+          → read d after ≡ n
+          → ((other : Register)
+              → eqb (number other) (number d) ≡ false
+              → read other after ≡ read other s)
+          → Runs image mine Goal (here + 4) after)
+      → Runs image mine Goal here s
+  computes {s} {rest} i d n scratch has can on stays is frame next =
+      goes_on image mine is_low i rest has can on stays λ more.
+        let it = sets d n scratch frame in
+        subst (Runs image mine Goal _) (sym is) (next (set d n s) more it.0 it.1 it.2)
+
+  -- `d` has the bits of `n` from `k + 11` up, and gets the 11 below.
+  takes_bits :
+      {word : ℕ → Option ℕ} {here : ℕ} {s : Core} {rest : List Instruction} (d : Register)
+      (above now : ℕ)
+      → IsScratch d
+      → now < 2 ^ 64
+      → above ≡ now / 2 ^ 11
+      → HasCode image here (Shift Slli d d 11 ∷ OpImm Addi d d (now % 2 ^ 11) ∷ rest)
+      → InFrame start low top word s
+      → read d s ≡ above
+      → ((there : ℕ) (after : Core)
+          → HasCode image there rest
+          → InFrame start low top word after
+          → read d after ≡ now
+          → ((other : Register)
+              → eqb (number other) (number d) ≡ false
+              → read other after ≡ read other s)
+          → Runs image mine Goal there after)
+      → Runs image mine Goal here s
+  unfolding sop_value iop_value shift_left add_bits sign_extend
+  takes_bits {s} {rest} d above now scratch small is_above has frame holds next =
+      computes {rest = OpImm Addi d d (now % 2 ^ 11) ∷ rest} (Shift Slli d d 11) d
+        (now / 2 ^ 11 * 2 ^ 11) scratch has tt refl tt
+        (ap (λ w. set d (w * 2 ^ 11 % 2 ^ 64) s) (holds ∙ is_above)
+          ∙ ap (λ w. set d w s) (omega only small))
+        frame
+        λ middle more first shifted others.
+          computes (OpImm Addi d d (now % 2 ^ 11)) d now scratch more tt refl tt
+            (ap (λ w. set d (add_bits 64 w (sign_extend 12 64 (now % 2 ^ 11))) middle) shifted
+              ∙ ap (λ w. set d w middle) (grind only small))
+            first
+            λ after rest second is_now more_others.
+              next _ after rest second is_now
+                λ other differs. more_others other differs ∙ others other differs
+
+  pub loads_constant :
+      {word : ℕ → Option ℕ} {here : ℕ} {s : Core} (rest : List Instruction) (d : Register) (n : ℕ)
+      → IsScratch d
+      → n < 2 ^ 64
+      → HasCode image here (load_constant d n ++ rest)
+      → InFrame start low top word s
+      → ((there : ℕ) (after : Core)
+          → HasCode image there rest
+          → InFrame start low top word after
+          → read d after ≡ n
+          → ((other : Register)
+              → eqb (number other) (number d) ≡ false
+              → read other after ≡ read other s)
+          → Runs image mine Goal there after)
+      → Runs image mine Goal here s
+  unfolding iop_value add_bits sign_extend
+  loads_constant {word} {here} {s} rest d n scratch small has frame next =
+      either (ltb n (2 ^ 11)) refl has
+    where
+      first : (k : ℕ) → k < 2 ^ 11 → execute (OpImm Addi d Zero k) 0 s ≡ set d k s
+      first k less = ap (λ w. set d w s) (grind only less)
+
+      either : (test : Bool)
+          → ltb n (2 ^ 11) ≡ test
+          → HasCode image here (
+              cond test
+                [ OpImm Addi d Zero n ]
+                [ OpImm Addi d Zero (n / 2 ^ 55), Shift Slli d d 11,
+                  OpImm Addi d d (n / 2 ^ 44 % 2 ^ 11), Shift Slli d d 11,
+                  OpImm Addi d d (n / 2 ^ 33 % 2 ^ 11), Shift Slli d d 11,
+                  OpImm Addi d d (n / 2 ^ 22 % 2 ^ 11), Shift Slli d d 11,
+                  OpImm Addi d d (n / 2 ^ 11 % 2 ^ 11), Shift Slli d d 11,
+                  OpImm Addi d d (n % 2 ^ 11) ]
+              ++ rest)
+          → Runs image mine Goal here s
+      either true is_small code =
+          computes (OpImm Addi d Zero n) d n scratch code tt refl tt
+            (first n (grind_qf only is_small)) frame
+            λ after more kept is_n others. next _ after more kept is_n others
+      either false _ code =
+          computes
+            {rest = Shift Slli d d 11
+              ∷ OpImm Addi d d (n / 2 ^ 44 % 2 ^ 11)
+              ∷ Shift Slli d d 11
+              ∷ OpImm Addi d d (n / 2 ^ 33 % 2 ^ 11)
+              ∷ Shift Slli d d 11
+              ∷ OpImm Addi d d (n / 2 ^ 22 % 2 ^ 11)
+              ∷ Shift Slli d d 11
+              ∷ OpImm Addi d d (n / 2 ^ 11 % 2 ^ 11)
+              ∷ Shift Slli d d 11
+              ∷ OpImm Addi d d (n % 2 ^ 11)
+              ∷ rest}
+            (OpImm Addi d Zero (n / 2 ^ 55)) d (n / 2 ^ 55) scratch code tt refl tt
+            (first (n / 2 ^ 55) (omega only small)) frame
+            λ s₀ c₀ f₀ r₀ o₀.
+              takes_bits
+                {rest = Shift Slli d d 11
+                  ∷ OpImm Addi d d (n / 2 ^ 33 % 2 ^ 11)
+                  ∷ Shift Slli d d 11
+                  ∷ OpImm Addi d d (n / 2 ^ 22 % 2 ^ 11)
+                  ∷ Shift Slli d d 11
+                  ∷ OpImm Addi d d (n / 2 ^ 11 % 2 ^ 11)
+                  ∷ Shift Slli d d 11
+                  ∷ OpImm Addi d d (n % 2 ^ 11)
+                  ∷ rest}
+                d (n / 2 ^ 55) (n / 2 ^ 44) scratch omega omega c₀ f₀ r₀
+                λ _ s₁ c₁ f₁ r₁ o₁.
+                  takes_bits
+                    {rest = Shift Slli d d 11
+                      ∷ OpImm Addi d d (n / 2 ^ 22 % 2 ^ 11)
+                      ∷ Shift Slli d d 11
+                      ∷ OpImm Addi d d (n / 2 ^ 11 % 2 ^ 11)
+                      ∷ Shift Slli d d 11
+                      ∷ OpImm Addi d d (n % 2 ^ 11)
+                      ∷ rest}
+                    d (n / 2 ^ 44) (n / 2 ^ 33) scratch omega omega c₁ f₁ r₁
+                    λ _ s₂ c₂ f₂ r₂ o₂.
+                      takes_bits
+                        {rest = Shift Slli d d 11
+                          ∷ OpImm Addi d d (n / 2 ^ 11 % 2 ^ 11)
+                          ∷ Shift Slli d d 11
+                          ∷ OpImm Addi d d (n % 2 ^ 11)
+                          ∷ rest}
+                        d (n / 2 ^ 33) (n / 2 ^ 22) scratch omega omega c₂ f₂ r₂
+                        λ _ s₃ c₃ f₃ r₃ o₃.
+                          takes_bits {rest = Shift Slli d d 11 ∷ OpImm Addi d d (n % 2 ^ 11) ∷ rest}
+                            d (n / 2 ^ 22) (n / 2 ^ 11) scratch omega omega c₃ f₃ r₃
+                            λ _ s₄ c₄ f₄ r₄ o₄.
+                              takes_bits {rest = rest} d (n / 2 ^ 11) n scratch small refl c₄ f₄ r₄
+                                λ there s₅ c₅ f₅ r₅ o₅. next there s₅ c₅ f₅ r₅ λ other differs.
+                                  o₅ other differs
+                                  ∙ o₄ other differs
+                                  ∙ o₃ other differs
+                                  ∙ o₂ other differs
+                                  ∙ o₁ other differs
+                                  ∙ o₀ other differs

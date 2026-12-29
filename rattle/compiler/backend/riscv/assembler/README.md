@@ -1,7 +1,7 @@
 # RISC-V assembler
 
 Turns RV64IM instructions into bytes, and says what each does. It is the start of a RISC-V version of the
-[baseline generator](../../codegen/baseline), which doesn't exist yet.
+[baseline generator](../../codegen/baseline), which is [in progress](../../codegen/riscv).
 
 | Module | Content |
 |---|---|

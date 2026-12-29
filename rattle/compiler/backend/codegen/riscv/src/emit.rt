@@ -1,0 +1,58 @@
+//! Instructions that load and store words.
+
+ghost { from Rattle.riscv_assembler.specs.Encoding use IsSupported };
+ghost { from Rattle.riscv_backend.specs.Emits use Emits };
+ghost { use Rattle.riscv_assembler.specs.Instructions as Asm };
+ghost { use Rattle.riscv_refinement.specs.Code };
+ghost { from std.Option use some };
+
+use riscv_assembler::Instruction::{Load, OpImm, Shift, Store};
+use riscv_assembler::{ImmOp, Instruction, Register, ShiftOp, Width, encode};
+
+pub(crate) fn emit(out: &mut Vec<u8>, instruction: Instruction)
+    requires { IsSupported instruction }
+    ensures { Emits out.old (some [ instruction ]) out.new }
+{
+    encode(out, instruction);
+}
+
+pub(crate) fn load_constant(out: &mut Vec<u8>, d: Register, word: u64)
+    ensures { Emits out.old (some (Code.load_constant d word)) out.new }
+{
+    if word < 1 << 11 {
+        emit(out, OpImm(ImmOp::Addi, d, Register::Zero, word as u32));
+        return;
+    }
+    emit(
+        out,
+        OpImm(ImmOp::Addi, d, Register::Zero, (word >> 55) as u32),
+    );
+    append_bits(out, d, ((word >> 44) % (1 << 11)) as u32);
+    append_bits(out, d, ((word >> 33) % (1 << 11)) as u32);
+    append_bits(out, d, ((word >> 22) % (1 << 11)) as u32);
+    append_bits(out, d, ((word >> 11) % (1 << 11)) as u32);
+    append_bits(out, d, (word % (1 << 11)) as u32);
+}
+
+/// Shifts the register by 11 bits, and puts these below them.
+fn append_bits(out: &mut Vec<u8>, d: Register, bits: u32)
+    requires { bits < 2 ^ 11 }
+    ensures { Emits out.old (some [ Asm.Shift Asm.Slli d d 11, Asm.OpImm Asm.Addi d d bits ]) out.new }
+{
+    emit(out, Shift(ShiftOp::Slli, d, d, 11));
+    emit(out, OpImm(ImmOp::Addi, d, d, bits));
+}
+
+pub(crate) fn load_home(out: &mut Vec<u8>, d: Register, local: u32)
+    requires { local < 256 }
+    ensures { Emits out.old (some [ Code.load_home d local ]) out.new }
+{
+    emit(out, Load(d, false, Width::Bits64, Register::Sp, 8 * local));
+}
+
+pub(crate) fn store_home(out: &mut Vec<u8>, from: Register, local: u32)
+    requires { local < 256 }
+    ensures { Emits out.old (some [ Code.store_home from local ]) out.new }
+{
+    emit(out, Store(Width::Bits64, from, Register::Sp, 8 * local));
+}

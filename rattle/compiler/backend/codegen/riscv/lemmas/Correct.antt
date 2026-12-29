@@ -1,0 +1,112 @@
+-- The bytes that the generator emits do what their function's MIR does, wherever an image has them.
+
+from Prim use omega
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.base.specs.Text use Bytes
+from Rattle.object.specs.Code use little_endian
+from Rattle.riscv_assembler.specs.Encoding use encode
+from Rattle.riscv_assembler.specs.Instructions use Instruction
+from Rattle.riscv_backend.specs.Compiled use IsCompiled, plan_of
+from Rattle.riscv_backend.specs.Emits use AreSupported, bytes_of
+from Rattle.riscv_refinement.specs.Lemmas.Theorem use code_implements
+from Rattle.riscv_refinement.specs.Processor use
+    Chip, Follows, HasBytes, HasCode, Interface, processor_of
+from RattleFunction.Function use ImplementsOwn
+from RattleFunction.Processor use Image, Setting, function
+from RattleLanguage.Bytes use in_range
+from RattleLanguage.Syntax use Function, FunctionId
+from RattleLanguage.Target use bits64, little_endian as is_low_first
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Callee
+from RattleTables.Requests use Needs
+from RattleTables.Table use function_item
+from native.List use get_or, length, length-append
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+encode_length : (i : Instruction) → length (encode i) ≡ 4
+unfolding little_endian
+encode_length _ = refl
+
+at_first : (xs ys : Bytes) (i : ℕ) → i < length xs → get_or (xs ++ ys) i 0 ≡ get_or xs i 0
+at_first [] _ _ less = absurd (omega only less)
+at_first (_ ∷ _) _ zero _ = refl
+at_first (_ ∷ rest) ys (suc i) less = at_first rest ys i (omega only less)
+
+at_later : (xs ys : Bytes) (i : ℕ) → get_or (xs ++ ys) (length xs + i) 0 ≡ get_or ys i 0
+at_later [] ys i = ap (λ n. get_or ys n 0) omega
+at_later (x ∷ rest) ys i =
+    let is_next : suc (length rest) + i ≡ suc (length rest + i) = omega in
+    ap (λ n. get_or (x ∷ rest ++ ys) n 0) is_next ∙ at_later rest ys i
+
+mod _ (image : Image) where
+  pub has_code : (address : ℕ) (code : List Instruction)
+      → HasBytes image address (bytes_of code)
+      → AreSupported code
+      → HasCode image address code
+  has_code _ [] _ _ = tt
+  has_code address (i ∷ rest) has (can, others) =
+      ((first, can), has_code (address + 4) rest later others)
+    where
+      whole : length (bytes_of (i ∷ rest)) ≡ 4 + length (bytes_of rest)
+      whole =
+          length-append (encode i) (bytes_of rest)
+          ∙ ap (λ n. n + length (bytes_of rest)) (encode_length i)
+
+      first : HasBytes image address (encode i)
+      first = record {
+        byte = λ j less.
+            has.byte j (omega only (less, encode_length i, whole))
+            ∙ ap some (at_first (encode i) (bytes_of rest) j less);
+        is_code = λ j less. has.is_code j (omega only (less, encode_length i, whole));
+      }
+
+      shifted : (j : ℕ) → address + 4 + j ≡ address + (4 + j)
+      shifted _ = omega
+
+      later : HasBytes image (address + 4) (bytes_of rest)
+      later = record {
+        byte = λ j less.
+            ap image.bytes (shifted j)
+            ∙ has.byte (4 + j) (omega only (less, whole))
+            ∙ ap some (
+                ap (λ n. get_or (bytes_of (i ∷ rest)) (n + j) 0) (sym (encode_length i))
+                ∙ at_later (encode i) (bytes_of rest) j);
+        is_code = λ j less.
+            subst (λ a. in_range image.code a ≡ true) (sym (shifted j))
+              (has.is_code (4 + j) (omega only (less, whole)));
+      }
+
+mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting)
+    (has_words : setting.program.declarations.target.pointer_size ≡ bits64)
+    (is_little : setting.program.declarations.target.endianness ≡ is_low_first) (id : FunctionId)
+    (f : Function) (bytes : Bytes) (has_mir : setting.program.functions id ≡ some f)
+    (compiled : IsCompiled f bytes)
+    (is_placed : (callee : Callee) (result : Concrete) (way address : ℕ)
+      → callee.id ≡ id
+      → way < 2
+      → setting.image.entry (function callee result way) ≡ some address
+      → HasBytes setting.image address bytes) where
+  no_needs : Needs
+  no_needs = record {
+    generics = record { parameter_count = 0; terms = [] };
+    within = none;
+    asked = [];
+    required = [];
+    first_checked = 0;
+    slot_count = 0;
+  }
+
+  pub bytes_implement : ImplementsOwn (processor_of chip it) setting id
+  bytes_implement =
+      let made = compiled no_needs false (record { item = function_item id; scopes = λ _. none }) in
+      code_implements follows it setting has_words is_little id
+        (plan_of f no_needs false (record { item = function_item id; scopes = λ _. none }))
+        made.code has_mir made.is_code
+        λ callee result way address same less is.
+          has_code setting.image address made.code
+            (subst (HasBytes setting.image address) made.is_new
+              (is_placed callee result way address same less is))
+            made.are_supported

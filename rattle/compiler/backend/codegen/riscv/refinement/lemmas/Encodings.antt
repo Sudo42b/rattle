@@ -1,0 +1,167 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The word that stands for a value, and the bytes that the convention says it has.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.riscv_refinement.specs.Code use Scalar
+from Rattle.riscv_refinement.specs.Convention use Holds, type_of, widened, word_bytes
+from Rattle.riscv_refinement.specs.Lemmas.Runs use low_digit, powers
+from Rattle.riscv_refinement.specs.Lemmas.Values use IsA, is_bool, is_int
+from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, wide, wide_from_low, word_low, word_of
+from RattleFunction.Agreement use Encodes
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Bytes, digits, number_bytes
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Scalars use Layout, bool_layout, int_layout
+from RattleLanguage.Proofs.Value use eqb_IntTy_refl, to_bits-lt
+from RattleLanguage.Syntax use IntTy, i128, u128
+from RattleLanguage.Target use Endianness, little_endian
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use
+    Byte, Provenance, Value, bool, byte, eqb_IntTy, fits, int, no_provenance, to_bits, width
+from RattleMemory.Memory use Memory
+use native.Nat
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+word_bytes_suc : (n i : ℕ) → word_bytes n (suc i) ≡ word_bytes (n / 256) i
+word_bytes_suc n i =
+    ap (λ d. n / d % 256) (native.Nat.pow-succ' 256 i)
+    ∙ ap (λ q. q % 256) (sym (native.Nat.div-div-eq-div-mul n 256 (256 ^ i)))
+
+digits_are : (n : ℕ) (it : Provenance) (i : ℕ) → digits n it i ≡ byte (word_bytes n i) it
+digits_are n it zero = ap (λ d. byte d it) omega
+digits_are n it (suc i) = digits_are (n / 256) it i ∙ ap (λ d. byte d it) (sym (word_bytes_suc n i))
+
+low_part : (count n : ℕ) → n % 256 ^ suc count ≡ n % 256 + 256 * (n / 256 % 256 ^ count)
+low_part count n = low_digit n (256 ^ count) (powers count) (native.Nat.pow-succ' 256 count) ∙ omega
+
+pub low_from_bytes : (count a b : ℕ)
+    → ((i : ℕ) → i < count → word_bytes a i ≡ word_bytes b i)
+    → a % 256 ^ count ≡ b % 256 ^ count
+low_from_bytes zero _ _ _ = omega
+low_from_bytes (suc count) a b same =
+    let first = same 0 omega in
+    let rest =
+      low_from_bytes count (a / 256) (b / 256)
+        λ i less. sym (word_bytes_suc a i) ∙ same (suc i) (omega only less) ∙ word_bytes_suc b i in
+    low_part count a ∙ omega (first, rest) ∙ sym (low_part count b)
+
+pub bytes_from_low : (count a b : ℕ)
+    → a % 256 ^ count ≡ b % 256 ^ count
+    → (i : ℕ) → i < count
+    → word_bytes a i ≡ word_bytes b i
+bytes_from_low zero _ _ _ _ less = absurd (omega only less)
+bytes_from_low (suc count) a b same zero _ =
+    let split = sym (low_part count a) ∙ same ∙ low_part count b in omega only split
+bytes_from_low (suc count) a b same (suc i) less =
+    let split = sym (low_part count a) ∙ same ∙ low_part count b in
+    word_bytes_suc a i
+    ∙ bytes_from_low count (a / 256) (b / 256) (omega only split) i (omega only less)
+    ∙ sym (word_bytes_suc b i)
+
+pub whole_bytes : (ty : IntTy) → 256 ^ (width ty / 8) ≡ 2 ^ width ty
+whole_bytes u128 = refl
+whole_bytes _ = refl
+
+mod _ (declarations : Declarations) (is_little : declarations.target.endianness ≡ little_endian)
+    (Describes : Provenance → Type 0) (memory : Memory) where
+  abbrev made : (size n : ℕ) → Bytes
+  made size n = number_bytes declarations.target.endianness size n no_provenance
+
+  made_is : (size n i : ℕ) → made size n i ≡ byte (word_bytes n i) no_provenance
+  made_is size n i =
+      ap (λ order. number_bytes order size n no_provenance i) is_little
+      ∙ digits_are n no_provenance i
+
+  -- The word of a value has its bytes.
+  pub holds_word : (kind : Scalar) (value : Value)
+      → IsA kind value
+      → Holds declarations (Encodes Describes memory) value (word_bytes (word_of value))
+  holds_word _ _ (is_bool b) = record {
+    layout = bool_layout declarations.target;
+    nans = 0;
+    bytes = made 1 (cond b 1 0);
+    has_layout = refl;
+    encodes = refl;
+    each = λ i _.
+        subst (λ it. Encodes Describes memory it (word_bytes (cond b 1 0) i))
+          (sym (made_is 1 (cond b 1 0) i)) (refl, tt);
+  }
+  holds_word _ _ (is_int {ty} n short is_in) = record {
+    layout = int_layout declarations.target ty;
+    nans = 0;
+    bytes = made (width ty / 8) (to_bits ty n);
+    has_layout = refl;
+    encodes =
+        ap (λ t. cond (t && fits ty n) (some (made (width ty / 8) (to_bits ty n))) none)
+          (eqb_IntTy_refl ty)
+        ∙ ap (λ t. cond t (some (made (width ty / 8) (to_bits ty n))) none) is_in;
+    each = λ i less.
+        subst (λ it. Encodes Describes memory it (word_bytes (word_of (int ty n)) i))
+          (sym (made_is (width ty / 8) (to_bits ty n) i))
+          (bytes_from_low (width ty / 8) (word_of (int ty n)) (to_bits ty n) (low ty n short) i
+              less,
+            tt);
+  }
+    where
+      low : (ty : IntTy) (n : ℤ)
+          → is_short ty ≡ true
+          → wide ty (to_bits ty n) % 256 ^ (width ty / 8) ≡ to_bits ty n % 256 ^ (width ty / 8)
+      low ty n short =
+          ap (λ m. wide ty (to_bits ty n) % m) (whole_bytes ty)
+          ∙ word_low ty short n n n
+          ∙ sym (
+              ap (λ m. to_bits ty n % m) (whole_bytes ty)
+              ∙ native.Nat.mod-eq_of_lt (to_bits-lt ty n))
+
+  held_number : (layout : Layout) (n : ℕ) (value : Value) (word : ℕ)
+      → layout_of declarations (type_of value) ≡ some layout
+      → ((nans : ℕ) → layout.encode nans value ≡ some (made layout.size n))
+      → Holds declarations (Encodes Describes memory) value (word_bytes word)
+      → word % 256 ^ layout.size ≡ n % 256 ^ layout.size
+  held_number layout n value word is_layout encodes holds =
+      let same : layout ≡ holds.layout =
+        some-injective layout holds.layout (sym is_layout ∙ holds.has_layout) in
+      let bytes : made layout.size n ≡ holds.bytes =
+        some-injective (made layout.size n) holds.bytes (
+          sym (encodes holds.nans)
+          ∙ ap (λ (it : Layout). it.encode holds.nans value) same
+          ∙ holds.encodes) in
+      low_from_bytes layout.size word n λ i less.
+        (subst (λ it. Encodes Describes memory it (word_bytes word i))
+          (ap (λ (all : Bytes). all i) (sym bytes) ∙ made_is layout.size n i)
+          (holds.each i (subst (λ (it : Layout). i < it.size) same less))).0
+
+  -- And a widened word with those bytes is that word.
+  pub held_word : (kind : Scalar) (value : Value) (word : ℕ)
+      → IsA kind value
+      → word < 2 ^ 64
+      → word ≡ widened (type_of value) word
+      → Holds declarations (Encodes Describes memory) value (word_bytes word)
+      → word ≡ word_of value
+  held_word _ _ word (is_bool b) small is_wide holds =
+      let low =
+        held_number (bool_layout declarations.target) (cond b 1 0) (bool b) word refl (λ _. refl)
+          holds in
+      is_wide ∙ low ∙ bit_is_low b
+    where
+      bit_is_low : (b : Bool) → cond b 1 0 % 256 ^ 1 ≡ cond b 1 0
+      bit_is_low true = refl
+      bit_is_low false = refl
+  held_word _ _ word (is_int {ty} n short is_in) small is_wide holds =
+      let low =
+        held_number (int_layout declarations.target ty) (to_bits ty n) (int ty n) word refl
+          (λ _.
+            ap (λ t. cond (t && fits ty n) (some (made (width ty / 8) (to_bits ty n))) none)
+              (eqb_IntTy_refl ty)
+            ∙ ap (λ t. cond t (some (made (width ty / 8) (to_bits ty n))) none) is_in)
+          holds in
+      is_wide
+      ∙ wide_from_low ty word n short small (
+          ap (λ m. word % m) (sym (whole_bytes ty))
+          ∙ low
+          ∙ ap (λ m. to_bits ty n % m) (whole_bytes ty)
+          ∙ native.Nat.mod-eq_of_lt (to_bits-lt ty n))

@@ -1,0 +1,127 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An RV64 processor, as far as compiled code depends on it, and how it runs `Machine`'s instructions.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.riscv_assembler.specs.Encoding use IsSupported, encode
+from Rattle.riscv_assembler.specs.Instructions use Instruction
+from Rattle.riscv_assembler.specs.Machine use CanExecute, Core, access_of, destination, execute
+from Rattle.riscv_refinement.specs.Convention use
+    HasReturned, IsStart, Signature, arguments_end, result_place, signature_of
+from RattleDenotation.Program use Program
+from RattleFunction.Cache use Cache
+from RattleFunction.Processor use
+    Access, Cpu, Image, Processor, Rights, Routine, Setting, function, plain, reads, updates, writes
+from RattleLanguage.Bytes use Range, end_of, in_range
+from RattleLanguage.Syntax use FunctionId, Ty
+from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Value use Callee
+from RattleTables.View use View
+from native.List use get_or, length
+from std.Bool use Bool, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ## Code in memory
+
+pub record HasBytes (image : Image) (address : ℕ) (bytes : List ℕ) : Type 0 where
+  pub byte : (i : ℕ) → i < length bytes → image.bytes (address + i) ≡ some (get_or bytes i 0)
+  pub is_code : (i : ℕ) → i < length bytes → in_range image.code (address + i) ≡ true
+
+-- These instructions are at `address`, one after another.
+abbrev pub HasCode : Image → (address : ℕ) → List Instruction → Type 0
+HasCode _ _ [] = Unit
+HasCode image address (i ∷ rest) =
+    (HasBytes image address (encode i) × IsSupported i) × HasCode image (address + 4) rest
+
+-- ## The processor
+
+-- The bytes pass the test and don't wrap around. Our code makes no misaligned access.
+pub record AllPass (allows : (address : ℕ) → Bool) (part : Range) : Type 0 where
+  pub each : (address : ℕ) → part.start ≤ address → address < end_of part → allows address ≡ true
+  pub is_low : end_of part < 2 ^ 47
+  pub is_aligned : part.start % part.size ≡ 0
+
+-- Our code makes no atomic access.
+abbrev pub Allows : Rights → Option Access → Type 0
+Allows (plain _ _) none = Unit
+Allows (plain readable _) (some (reads part)) = AllPass readable part
+Allows (plain _ writable) (some (writes part)) = AllPass writable part
+Allows _ _ = ⊥
+
+-- A processor without its ABI.
+pub record Chip : Type 1 where
+  pub Registers : Type 0
+  pub program_counter : Registers → ℕ
+  pub register : Registers → (number : ℕ) → ℕ  -- what it says of register 0 means nothing
+  pub MayRun : Image → Rights → Cpu Registers → Type 0
+  pub Step : Image → Rights → (before after : Cpu Registers) → Type 0
+
+mod _ (chip : Chip) where
+  abbrev pub core_of : Cpu chip.Registers → Core
+  core_of cpu = record { register = chip.register cpu.registers; bytes = cpu.bytes }
+
+  pub record Shows (registers : chip.Registers) (pc : ℕ) (s : Core) : Type 0 where
+    pub is_at : chip.program_counter registers ≡ pc
+    pub register : (n : ℕ) → chip.register registers (suc n) ≡ s.register (suc n)
+
+  pub record Follows : Type 0 where
+    pub are_words : (registers : chip.Registers) (n : ℕ) → chip.register registers n < 2 ^ 64
+    pub executes :
+        (image : Image) (rights : Rights) (i : Instruction) (here : ℕ) (registers : chip.Registers)
+        (s : Core)
+        → HasBytes image here (encode i)
+        → IsSupported i
+        → Shows registers here s
+        → ((address : ℕ) → s.bytes address < 256)
+        → CanExecute i here s
+        → Allows rights (access_of i s)
+        → let cpu : Cpu chip.Registers = record { registers = registers; bytes = s.bytes } in
+          chip.MayRun image rights cpu
+          × ((after : Cpu chip.Registers)
+              → chip.Step image rights cpu after
+              → Shows after.registers (destination i here s) (execute i here s)
+                × (after.bytes ≡ (execute i here s).bytes))
+
+-- ## The convention, as a `Processor`
+
+-- What a function's proof needs to know of the code around it.
+pub record Interface : Type 1 where
+  pub Tables : Type 0
+  pub cache : Program → Image → Cache Tables
+  pub view : Tables → Callee → View  -- where a call of it finds its descriptor
+  pub declared : FunctionId → Signature  -- of the generic functions
+
+abbrev pub callee_of : Routine → Callee
+callee_of (Routine.function callee _ _) = callee
+callee_of _ = record { id = 0; generic_args = [] }
+
+abbrev pub result_of : Routine → Concrete
+result_of (function _ result _) = result
+result_of _ = scalar Ty.unit
+
+abbrev pub processor_of : Chip → Interface → Processor
+processor_of chip it = record {
+  Registers = chip.Registers;
+  program_counter = chip.program_counter;
+  MayRun = chip.MayRun;
+  Step = chip.Step;
+  Tables = it.Tables;
+  cache = it.cache;
+  Passes = λ setting tables Stands is_private routine arguments start.
+      IsStart setting (signature_of setting.program.declarations it.declared routine arguments)
+        (core_of chip start) Stands is_private (it.view tables (callee_of routine))
+        (callee_of routine) arguments (result_of routine);
+  Returns = λ setting Stands routine arguments start result cpu.
+      HasReturned setting (signature_of setting.program.declarations it.declared routine arguments)
+        (core_of chip start) Stands result (chip.program_counter cpu.registers) (core_of chip cpu);
+  frame_top = λ setting routine arguments start.
+      arguments_end setting
+        (signature_of setting.program.declarations it.declared routine arguments)
+        (core_of chip start);
+  is_lent = λ setting routine arguments start. in_range (
+      result_place setting (signature_of setting.program.declarations it.declared routine arguments)
+        (core_of chip start) (result_of routine));
+}

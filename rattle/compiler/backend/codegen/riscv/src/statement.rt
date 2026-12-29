@@ -1,0 +1,207 @@
+//! The code of a body.
+
+ghost { from Rattle.mir.specs.Bodies use body_of };
+ghost { from Rattle.mir.specs.Meaning use binary_op_of, int_ty_of, operand_of, rvalue_of, ty_of };
+ghost { from Rattle.riscv_assembler.specs.Encoding use IsSupported };
+ghost { from Rattle.riscv_backend.specs.Emits use Emits, IsScalar, OnSome };
+ghost { use Rattle.riscv_refinement.specs.Code };
+ghost { from Rattle.riscv_refinement.specs.Convention use widened };
+ghost { from RattleLanguage.Syntax use int };
+ghost { from RattleLanguage.Types use scalar };
+ghost { from std.Option use some };
+
+use crate::emit::{emit, load_constant, load_home, store_home};
+use mir::{BinaryOp, Body, IntTy, Mode, Operand, Rvalue, Statement, Ty};
+use riscv_assembler::Instruction::{Addiw, Jalr, Multiply, OpImm, Reg, Shift};
+use riscv_assembler::Register::{A0, Ra, Sp, T0, T1, Zero};
+use riscv_assembler::{ImmOp, Instruction, MulOp, Op, Register, ShiftOp};
+
+#[derive(Clone, Copy)]
+pub(crate) enum Scalar {
+    Bool,
+    Int(IntTy),
+}
+
+/// The type, if a word holds it and it has code.
+pub(crate) fn scalar_of(ty: Ty) -> Option<Scalar>
+    ensures { IsScalar (ty_of ty) result }
+{
+    match ty {
+        Ty::Bool => Some(Scalar::Bool),
+        Ty::Usize => Some(Scalar::Int(IntTy::U64)),
+        Ty::Isize => Some(Scalar::Int(IntTy::I64)),
+        Ty::Int(IntTy::U128 | IntTy::I128) => None,
+        Ty::Int(own) => Some(Scalar::Int(own)),
+        _ => None,
+    }
+}
+
+/// Extends the sign of the low bits, whose top one has the value `half`.
+fn extend(low: u64, half: u64) -> u64
+    requires { (low < 2 * half) × (half ≤ 2 ^ 31) }
+    ensures { result ≡ cond (ltb low half) low (2 ^ 64 - 2 * half + low) }
+{
+    if low < half {
+        low
+    } else {
+        u64::MAX - (2 * half - 1) + low
+    }
+}
+
+fn widen(own: IntTy, bits: u64) -> u64
+    ensures { result ≡ widened (scalar (int (int_ty_of own))) bits }
+{
+    match own {
+        IntTy::U8 => bits % (1 << 8),
+        IntTy::U16 => bits % (1 << 16),
+        IntTy::I8 => extend(bits % (1 << 8), 1 << 7),
+        IntTy::I16 => extend(bits % (1 << 16), 1 << 15),
+        IntTy::U32 | IntTy::I32 => extend(bits % (1 << 32), 1 << 31),
+        _ => bits,
+    }
+}
+
+fn load_operand(out: &mut Vec<u8>, count: u32, d: Register, operand: Operand) -> Option<()>
+    requires { count ≤ 253 }
+    ensures { OnSome result (Emits out.old (Code.load_operand count d (operand_of operand)) out.new) }
+{
+    match operand {
+        Operand::Copy(local) => {
+            if local >= count {
+                return None;
+            }
+            load_home(out, d, local);
+        }
+        Operand::Constant(ty, bits) => match scalar_of(ty)? {
+            Scalar::Bool => load_constant(out, d, bits % (1 << 8)),
+            Scalar::Int(own) => load_constant(out, d, widen(own, bits)),
+        },
+        Operand::WideConstant(..) => return None,
+    }
+    Some(())
+}
+
+fn narrow(out: &mut Vec<u8>, own: IntTy)
+    ensures { Emits out.old (some (Code.narrow (int_ty_of own))) out.new }
+{
+    match own {
+        IntTy::U8 => emit(out, OpImm(ImmOp::Andi, T0, T0, 255)),
+        IntTy::U16 => {
+            emit(out, Shift(ShiftOp::Slli, T0, T0, 48));
+            emit(out, Shift(ShiftOp::Srli, T0, T0, 48));
+        }
+        IntTy::I8 => {
+            emit(out, Shift(ShiftOp::Slli, T0, T0, 56));
+            emit(out, Shift(ShiftOp::Srai, T0, T0, 56));
+        }
+        IntTy::I16 => {
+            emit(out, Shift(ShiftOp::Slli, T0, T0, 48));
+            emit(out, Shift(ShiftOp::Srai, T0, T0, 48));
+        }
+        IntTy::U32 | IntTy::I32 => emit(out, Addiw(T0, T0, 0)),
+        _ => {}
+    }
+}
+
+/// Compares in the order of the type, since a word is widened with its sign.
+fn less(out: &mut Vec<u8>, own: IntTy, a: Register, b: Register)
+    ensures { Emits out.old (some [ Code.less (int_ty_of own) a b ]) out.new }
+{
+    let op = if own.is_signed() { Op::Slt } else { Op::Sltu };
+    emit(out, Reg(op, T0, a, b));
+}
+
+fn arithmetic(out: &mut Vec<u8>, own: IntTy, instruction: Instruction)
+    requires { IsSupported instruction }
+    ensures { Emits out.old (some (instruction ∷ Code.narrow (int_ty_of own))) out.new }
+{
+    emit(out, instruction);
+    narrow(out, own);
+}
+
+fn operate(out: &mut Vec<u8>, op: BinaryOp, own: IntTy) -> Option<()>
+    ensures {
+        OnSome result (Emits out.old (Code.operate (binary_op_of op) (int_ty_of own)) out.new)
+    }
+{
+    match op {
+        BinaryOp::Add(Mode::Strict | Mode::Wrapping) => {
+            arithmetic(out, own, Reg(Op::Add, T0, T0, T1));
+        }
+        BinaryOp::Sub(Mode::Strict | Mode::Wrapping) => {
+            arithmetic(out, own, Reg(Op::Sub, T0, T0, T1));
+        }
+        BinaryOp::Mul(Mode::Strict | Mode::Wrapping) => {
+            arithmetic(out, own, Multiply(MulOp::Mul, T0, T0, T1));
+        }
+        BinaryOp::BitAnd => arithmetic(out, own, Reg(Op::And, T0, T0, T1)),
+        BinaryOp::BitOr => arithmetic(out, own, Reg(Op::Or, T0, T0, T1)),
+        BinaryOp::BitXor => arithmetic(out, own, Reg(Op::Xor, T0, T0, T1)),
+        BinaryOp::Eq => {
+            emit(out, Reg(Op::Sub, T0, T0, T1));
+            emit(out, OpImm(ImmOp::Sltiu, T0, T0, 1));
+        }
+        BinaryOp::Ne => {
+            emit(out, Reg(Op::Sub, T0, T0, T1));
+            emit(out, Reg(Op::Sltu, T0, Zero, T0));
+        }
+        BinaryOp::Lt => less(out, own, T0, T1),
+        BinaryOp::Gt => less(out, own, T1, T0),
+        BinaryOp::Le => {
+            less(out, own, T1, T0);
+            emit(out, OpImm(ImmOp::Xori, T0, T0, 1));
+        }
+        BinaryOp::Ge => {
+            less(out, own, T0, T1);
+            emit(out, OpImm(ImmOp::Xori, T0, T0, 1));
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// Leaves the value in `t0`.
+fn compute(out: &mut Vec<u8>, count: u32, value: Rvalue<'_>) -> Option<()>
+    requires { count ≤ 253 }
+    ensures { OnSome result (Emits out.old (Code.code_rvalue count (rvalue_of value)) out.new) }
+{
+    match value {
+        Rvalue::Operand(source) => load_operand(out, count, T0, source),
+        Rvalue::Binary(op, ty, left, right) => {
+            let Scalar::Int(own) = scalar_of(ty)? else {
+                return None;
+            };
+            load_operand(out, count, T0, left)?;
+            load_operand(out, count, T1, right)?;
+            operate(out, op, own)
+        }
+        _ => None,
+    }
+}
+
+/// Emits the code of a body whose function has `count` locals, in a frame of `size` bytes.
+pub(crate) fn compile_body(out: &mut Vec<u8>, count: u32, size: u32, body: Body<'_>) -> Option<()>
+    requires { (count ≤ 253) × (size < 2 ^ 11) }
+    ensures { OnSome result (Emits out.old (Code.code_body count size (body_of body)) out.new) }
+{
+    for statement in body {
+        match statement {
+            Statement::Assign(target, value) => {
+                if target >= count {
+                    return None;
+                }
+                compute(out, count, value)?;
+                store_home(out, T0, target);
+            }
+            Statement::Return(source) => {
+                load_operand(out, count, A0, source)?;
+                emit(out, OpImm(ImmOp::Addi, Sp, Sp, size));
+                emit(out, Jalr(Zero, Ra, 0));
+                return Some(());
+            }
+            Statement::Unreachable => return Some(()),
+            _ => return None,
+        }
+    }
+    Some(())
+}

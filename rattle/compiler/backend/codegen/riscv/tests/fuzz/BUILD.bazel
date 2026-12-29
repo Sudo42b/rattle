@@ -1,0 +1,16 @@
+load("//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "riscv_fuzz",
+    const_eval = True,
+    logic = "//compiler:riscv_logic",
+    proved = False,
+    deps = [
+        "//compiler/backend/codegen/riscv:riscv_backend",
+        "//compiler/base",
+        "//compiler/interpreter",
+        "//compiler/limits",
+        "//compiler/mir",
+        "//library/std",
+    ],
+)

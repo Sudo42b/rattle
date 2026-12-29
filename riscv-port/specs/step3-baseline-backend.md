@@ -1,6 +1,6 @@
 # 3단계: baseline 생성기를 RISC-V로 포팅
 
-상태: **진행 중** (3.1~3.4 완료). 선행 조건인 2단계는 2026-12-27에 끝났다. 브랜치: `rv64-embedded`.
+상태: **진행 중** (3.1~3.4와 조각 1a 완료, 다음은 1b). 선행 조건인 2단계는 2026-12-27에 끝났다. 브랜치: `rv64-embedded`.
 
 ## 목표
 
@@ -39,9 +39,26 @@ MIR을 rv64 기계어로 내리는 baseline 생성기를 만들고, x86 baseline
 | 3.2 (완료) | 위 미확인 항목 확인 후 이 spec 갱신 | 파일 목록이 "x86 의존 / 무관"으로 나뉜 표 |
 | 3.3 (완료, `logs/step3b-riscv-assembler.md`) | `backend/riscv/`에 `inst`, `encode`, `machine`, `theory/performs`에 해당하는 rv64 버전 작성 (2.4 `Subset` 범위) | 각 `Inst`의 `exec`와 모델의 일치 정리가 `antt check` 통과 |
 | 3.4 (완료, `logs/step3b-riscv-convention.md`) | rv64 `Convention` 작성. RISC-V psABI(LP64)를 근거로 삼고, 근거 문서와 절 제목을 파일에 적는다 | 문서 근거가 붙은 ABI 정의 |
-| 3.5 | rv64의 라벨과 재배치, 그리고 baseline 생성기의 rv64 판: MIR 각 부분 → rv64 코드 (`Internal`에 해당) | 생성기 빌드 성공 |
-| 3.6 | 3.5가 MIR을 refine한다는 증명 (`IsCompiled`의 rv64 판) | `antt check` 통과 |
-| 3.7 | 생성 코드를 1단계 Lean 에뮬레이터와 실제 rv64 하드웨어(또는 QEMU)에서 실행해 MIR 인터프리터와 비교 | 테스트 결과 기록 |
+| 3.5 | baseline 생성기의 rv64 판: MIR 각 부분 → rv64 코드 (`Internal`에 해당). 아래 조각 순서로 | 조각마다 생성기 빌드 성공 |
+| 3.6 | 3.5가 MIR을 refine한다는 증명 (`IsCompiled`의 rv64 판) | 조각마다 `antt check` 통과 |
+| 3.7 | 생성 코드를 1단계 Lean 에뮬레이터와 실제 rv64 하드웨어(또는 QEMU)에서 실행해 MIR 인터프리터와 비교 | 조각마다 테스트 결과 기록 |
+
+### 3.5~3.7의 조각 순서 (2026-12-29 사용자 결정)
+
+한 조각마다 생성, 증명, 실행 비교를 끝까지 마친 뒤 다음 조각으로 간다. 조각 밖의 MIR은 생성기가 거절한다.
+
+| 조각 | 범위 |
+|---|---|
+| 1 | 제네릭이 없는 정수 함수. 1a(완료, `logs/step3b-riscv-integers.md`)는 대입과 `return`만 있는 직선 코드, 1b는 분기와 반복, 1c는 나머지 정수 연산과 변환 |
+| 2 | 구조체와 포인터 접근 |
+| 3 이후 | 호출(라벨과 재배치 포함), 제네릭 표 등. 순서는 미정 |
+
+- 조각 1에서도 `Scalar`의 부동소수점 갈래(`a_float`)와 `Plan`의 제네릭 표 필드(`instantiates`, `needs`, `is_plain`, `nest`)는 x86의 `Internal/Frame.antt`와 같은 모양으로 둔다. 그 코드는 `Never`로 거절한다.
+- 구조체와 포인터를 바로 다음에 두는 이유: 설계가 바뀔 가능성이 크다. x86의 `CopyFrom`은 `widest`로 접근 폭을 고르는데, `widest`는 남은 바이트 수만 보고 정렬을 보지 않는다 (`Internal/Codegen.antt`). rv64의 `Allows`(`riscv/refinement/specs/Processor.antt`)는 정렬된 접근만 허용한다. 그래서 복사 폭을 타입의 정렬에도 맞춰야 한다. 정렬을 컴파일할 때 모르는 경우를 어떻게 할지는 미확인.
+
+### 코드의 정의 방식
+
+x86은 코드를 관계(`Fragment`)로 정의한다. rv64의 baseline 명령은 모두 4바이트라서, 코드를 "`Plan` → 명령 목록"이라는 함수(`code_of`)로 정의한다. 생성기에 대한 정리는 "출력한 바이트가 그 목록의 인코딩과 같다"이다. `Never`는 목록이 없다는 뜻(`none`)이고, x86의 `Never`(어떤 코드도 만족하지 않는 조각)와 같은 역할이다.
 
 ## 범위 결정 (2026-12-28)
 

@@ -1,0 +1,773 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A covered body has one of three outcomes, with no effect on the way: it faults, it falls off its
+-- end, or it returns a value. For a value, its code puts the word in `a0`.
+
+use Prim.Native.Nat as N
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.riscv_assembler.specs.Encoding use number
+from Rattle.riscv_assembler.specs.Instructions use A0, Instruction, Register, T0, T1
+from Rattle.riscv_assembler.specs.Machine use Core, read
+from Rattle.riscv_refinement.specs.Code use
+    Scalar, a_bool, a_float, an_int, code_body, code_rvalue, has_code, leave, load_constant,
+    load_home, load_operand, operate, scalar_of, store_home
+from Rattle.riscv_refinement.specs.Convention use widened
+from Rattle.riscv_refinement.specs.Lemmas.Operators use operates
+from Rattle.riscv_refinement.specs.Lemmas.Runs use
+    HasRoom, InFrame, IsScratch, Runs, loads_constant, loads_home, stores_home, with_word
+from Rattle.riscv_refinement.specs.Lemmas.Values use
+    IsA, carried, constant_word, is_bool, is_int, type_of_scalar, typed, word_fits
+from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, word_of
+from Rattle.riscv_refinement.specs.Processor use HasCode
+from RattleDenotation.Context use Action, Context, concrete, gives, has_type
+from RattleDenotation.Denotation use
+    Flow, and_then, finish_with, normally, or_fault, reserving, returning, run_action, run_body,
+    run_rvalue, write
+from RattleDenotation.Expressions use
+    Locals, evaluate, gives_in, read as value_of, read_as, scalar_value, update
+from RattleDenotation.Operations use Call, Op, for_tables
+from RattleDenotation.Tables use late_method
+from RattleFunction.Processor use Image
+from RattleIntegers.Integer use eqb_ℤ, leb_ℤ, ltb_ℤ, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from RattleLanguage.Bytes use range
+from RattleLanguage.Operators use binary_mode, binary_value, int_binary, is_shift
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy, eqb_IntTy_refl, fits-from_bits, to_bits-lt
+from RattleLanguage.Syntax use
+    BinaryOp, Body, IntTy, Local, Operand, Rvalue, Ty, add, assign, binary, bit_and, bit_or,
+    bit_xor, constant, copy, eq, ge, gt, le, lt, mul, ne, operand, return, skip, strict, sub,
+    unreachable, wrapping, ◌⨾◌
+from RattleLanguage.Target use Target, bits64
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Value, bool, eqb_IntTy, fits, from_bits, int, to_bits, width
+from RattleTrees.Node use fault, ◌⊕◌
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind
+from RattleTrees.Tree use Tree, node, pure, ◌>>=◌
+use native.Bits
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+use native.Nat
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub words : Locals → (local : ℕ) → Option ℕ
+words locals local = elim (locals local) [ some value ↦ some (word_of value) | none ↦ none ]
+
+-- Each local's value is one that a word holds.
+abbrev pub AreKnown : Locals → Type 0
+AreKnown locals =
+    (local : Local) (value : Value) → locals local ≡ some value → (kind : Scalar) × IsA kind value
+
+pub known_after : (locals : Locals) (target : Local) (kind : Scalar) (value : Value)
+    → AreKnown locals
+    → IsA kind value
+    → AreKnown (update locals target value)
+known_after locals target kind value known is local other found = either (eqb local target) found
+  where
+    either : (test : Bool)
+        → cond test (some value) (locals local) ≡ some other
+        → (kind : Scalar) × IsA kind other
+    either true same = (kind, subst (IsA kind) (some-injective value other same) is)
+    either false before = known local other before
+
+pub words_after : (locals : Locals) (target : Local) (value : Value) (local : ℕ)
+    → words (update locals target value) local
+      ≡ with_word (words locals) target (word_of value) local
+words_after locals target value local = either (eqb local target)
+  where
+    either : (test : Bool)
+        → (elim (cond test (some value) (locals local)) as (λ _. Option ℕ) [
+          | some it ↦ some (word_of it)
+          | none ↦ none
+        ])
+          ≡ cond test (some (word_of value)) (words locals local)
+    either true = refl
+    either false = refl
+
+stays_low : (k : ℕ) (f : ℕ → ℕ → ℕ)
+    → ((k p q : ℕ) → f p q % 2 ^ k ≡ f (p % 2 ^ k) (q % 2 ^ k))
+    → (p q : ℕ) → p < 2 ^ k
+    → q < 2 ^ k
+    → f p q < 2 ^ k
+stays_low k f keeps p q p_low q_low =
+    subst (λ n. n < 2 ^ k)
+      (keeps k p q ∙ ap₂ f (native.Nat.mod-eq_of_lt p_low) (native.Nat.mod-eq_of_lt q_low))
+      (native.Nat.mod-lt (f p q) (native.Bits.two-pow-pos k))
+
+made_of : (own : IntTy) (bits : ℕ) (value : Value)
+    → is_short own ≡ true
+    → bits < 2 ^ width own
+    → some (int own (from_bits own bits)) ≡ some value
+    → (kind : Scalar) × IsA kind value
+made_of own bits value short less found = (an_int own,
+    subst (IsA (an_int own)) (some-injective (int own (from_bits own bits)) value found)
+      (is_int (from_bits own bits) short (fits-from_bits own bits less)))
+
+mod _ (context : Context) (has_words : context.declarations.target.pointer_size ≡ bits64)
+    {image : Image} {is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47}
+    {Goal : ℕ → Core → Type 0} {start : Core} {low top : ℕ} (types : List Ty)
+    (room : HasRoom (length types) low top) where
+  abbrev count : ℕ
+  count = length types
+
+  abbrev pub Goes : ℕ → Core → Type 0
+  Goes = Runs image (range low (top - low)) Goal
+
+  -- The code puts the value's word in the register, and changes no other but `t0`.
+  abbrev pub Loads : Register → Locals → List Instruction → Value → Type 0
+  Loads d locals code value =
+      (rest : List Instruction) (here : ℕ) (s : Core)
+      → HasCode image here (code ++ rest)
+      → InFrame start low top (words locals) s
+      → ((there : ℕ) (after : Core)
+          → HasCode image there rest
+          → InFrame start low top (words locals) after
+          → read d after ≡ word_of value
+          → ((other : Register)
+              → eqb (number other) (number d) ≡ false
+              → read other after ≡ read other s)
+          → Goes there after)
+      → Goes here s
+
+  -- What an operand is, if it isn't undefined behavior
+  pub record IsLoaded (d : Register) (locals : Locals) (code : List Instruction)
+      (found : Option Value) : Type 0 where
+    pub value : Value
+    pub kind : Scalar
+    pub is_found : found ≡ some value
+    pub is : IsA kind value
+    pub loads : Loads d locals code value
+
+  pub loads_operand : (d : Register) (source : Operand) (locals : Locals) (code : List Instruction)
+      → IsScratch d
+      → AreKnown locals
+      → load_operand count d source ≡ some code
+      → (value_of context locals source ≡ none)
+        ⊎ IsLoaded d locals code (value_of context locals source)
+  loads_operand d (copy local) locals code scratch known is_code = by_value (locals local) refl
+    where
+      by_value : (found : Option Value)
+          → locals local ≡ found
+          → (locals local ≡ none) ⊎ IsLoaded d locals code (locals local)
+      by_value none is = inl is
+      by_value (some value) is =
+          let it = only_if_found (ltb local count) [ load_home d local ] is_code in
+          let has_kind = known local value is in
+          inr (record {
+            value = value;
+            kind = has_kind.0;
+            is_found = is;
+            is = has_kind.1;
+            loads = λ rest here s has frame next.
+                loads_home {is_low = is_low} room d local (word_of value) scratch
+                  (grind_qf only it.0)
+                  (ap
+                    (λ (found : Option Value). elim found as (λ _. Option ℕ) [
+                      | some it ↦ some (word_of it)
+                      | none ↦ none
+                    ])
+                    is)
+                  (word_fits has_kind.0 value has_kind.1)
+                  (subst (λ them. HasCode image here (them ++ rest)) (sym it.1) has) frame
+                  (next (here + 4));
+          })
+  loads_operand d (constant ty bits) locals code scratch known is_code =
+      by_kind (scalar_of ty) refl is_code
+    where
+      Result : Type 0
+      Result =
+          (scalar_value context ty bits ≡ none)
+          ⊎ IsLoaded d locals code (scalar_value context ty bits)
+
+      by_value : (kind : Scalar) (found : Option Value)
+          → scalar_of ty ≡ some kind
+          → has_code (some kind) ≡ true
+          → some (load_constant d (widened (type_of_scalar kind) bits)) ≡ some code
+          → scalar_value context ty bits ≡ found
+          → Result
+      by_value _ none _ _ _ is = inl is
+      by_value kind (some value) is_kind has_it same is =
+          let (is_type, can) = carried context has_words ty kind is_kind has_it in
+          let (is_a, is_word) = constant_word context has_words kind ty bits value is_type can is in
+          let word = widened (type_of_scalar kind) bits in
+          inr (record {
+            value = value;
+            kind = kind;
+            is_found = is;
+            is = is_a;
+            loads = λ rest here s has frame next.
+                loads_constant {is_low = is_low} room rest d word scratch
+                  (subst (λ n. n < 2 ^ 64) (sym is_word) (word_fits kind value is_a))
+                  (subst (λ them. HasCode image here (them ++ rest))
+                    (sym (some-injective (load_constant d word) code same)) has)
+                  frame
+                  λ there after more kept is_loaded.
+                    next there after more kept (is_loaded ∙ is_word);
+          })
+
+      by_kind : (found : Option Scalar)
+          → scalar_of ty ≡ found
+          → (elim found as (λ _. Option (List Instruction)) [
+            | some a_bool ↦ some (load_constant d (widened (type_of_scalar a_bool) bits))
+            | some (an_int own) ↦
+                some (load_constant d (widened (type_of_scalar (an_int own)) bits))
+            | _ ↦ none
+          ])
+            ≡ some code
+          → Result
+      by_kind (some a_bool) is same =
+          by_value a_bool (scalar_value context ty bits) is refl same refl
+      by_kind (some (an_int own)) is same =
+          by_value (an_int own) (scalar_value context ty bits) is refl same refl
+      by_kind (some (a_float _)) _ never = absurd (none-ne-some code never)
+      by_kind none _ never = absurd (none-ne-some code never)
+
+  -- What an expression is, if it isn't undefined behavior
+  pub record IsComputed (locals : Locals) (code : List Instruction) (found : Option Action)
+      : Type 0 where
+    pub value : Value
+    pub kind : Scalar
+    pub is_found : found ≡ gives value
+    pub is : IsA kind value
+    pub computes : (rest : List Instruction) (here : ℕ) (s : Core)
+        → HasCode image here (code ++ rest)
+        → InFrame start low top (words locals) s
+        → ((there : ℕ) (after : Core)
+            → HasCode image there rest
+            → InFrame start low top (words locals) after
+            → read T0 after ≡ word_of value
+            → Goes there after)
+        → Goes here s
+
+  not_shift : (op : BinaryOp) (own : IntTy) (code : List Instruction)
+      → operate op own ≡ some code
+      → (is_shift op ≡ false) × ((value : Value) → gives_in (binary_mode op) value ≡ gives value)
+  not_shift (add strict) _ _ _ = (refl, λ _. refl)
+  not_shift (add wrapping) _ _ _ = (refl, λ _. refl)
+  not_shift (sub strict) _ _ _ = (refl, λ _. refl)
+  not_shift (sub wrapping) _ _ _ = (refl, λ _. refl)
+  not_shift (mul strict) _ _ _ = (refl, λ _. refl)
+  not_shift (mul wrapping) _ _ _ = (refl, λ _. refl)
+  not_shift bit_and _ _ _ = (refl, λ _. refl)
+  not_shift bit_or _ _ _ = (refl, λ _. refl)
+  not_shift bit_xor _ _ _ = (refl, λ _. refl)
+  not_shift eq _ _ _ = (refl, λ _. refl)
+  not_shift ne _ _ _ = (refl, λ _. refl)
+  not_shift lt _ _ _ = (refl, λ _. refl)
+  not_shift gt _ _ _ = (refl, λ _. refl)
+  not_shift le _ _ _ = (refl, λ _. refl)
+  not_shift ge _ _ _ = (refl, λ _. refl)
+  not_shift _ _ code never = absurd (none-ne-some code never)
+
+  result_is : (op : BinaryOp) (own : IntTy) (a b : ℤ) (code : List Instruction) (value : Value)
+      → is_short own ≡ true
+      → operate op own ≡ some code
+      → int_binary op own a b ≡ some value
+      → (kind : Scalar) × IsA kind value
+  result_is (add strict) own a b _ value short _ found =
+      let it = only_if_found (fits own (a +ℤ b)) (int own (a +ℤ b)) found in
+      (an_int own, subst (IsA (an_int own)) it.1 (is_int (a +ℤ b) short (grind_qf only it.0)))
+  result_is (add wrapping) own a b _ value short _ found =
+      made_of own (to_bits own (a +ℤ b)) value short (to_bits-lt own (a +ℤ b)) found
+  result_is (sub strict) own a b _ value short _ found =
+      let it = only_if_found (fits own (a -ℤ b)) (int own (a -ℤ b)) found in
+      (an_int own, subst (IsA (an_int own)) it.1 (is_int (a -ℤ b) short (grind_qf only it.0)))
+  result_is (sub wrapping) own a b _ value short _ found =
+      made_of own (to_bits own (a -ℤ b)) value short (to_bits-lt own (a -ℤ b)) found
+  result_is (mul strict) own a b _ value short _ found =
+      let it = only_if_found (fits own (a *ℤ b)) (int own (a *ℤ b)) found in
+      (an_int own, subst (IsA (an_int own)) it.1 (is_int (a *ℤ b) short (grind_qf only it.0)))
+  result_is (mul wrapping) own a b _ value short _ found =
+      made_of own (to_bits own (a *ℤ b)) value short (to_bits-lt own (a *ℤ b)) found
+  result_is bit_and own a b _ value short _ found =
+      made_of own (N.bit_and (to_bits own a) (to_bits own b)) value short
+        (stays_low (width own) N.bit_and native.Bits.bit_and-mod-two-pow (to_bits own a)
+          (to_bits own b) (to_bits-lt own a) (to_bits-lt own b))
+        found
+  result_is bit_or own a b _ value short _ found =
+      made_of own (N.bit_or (to_bits own a) (to_bits own b)) value short
+        (stays_low (width own) N.bit_or native.Bits.bit_or-mod-two-pow (to_bits own a)
+          (to_bits own b) (to_bits-lt own a) (to_bits-lt own b))
+        found
+  result_is bit_xor own a b _ value short _ found =
+      made_of own (N.bit_xor (to_bits own a) (to_bits own b)) value short
+        (stays_low (width own) N.bit_xor native.Bits.bit_xor-mod-two-pow (to_bits own a)
+          (to_bits own b) (to_bits-lt own a) (to_bits-lt own b))
+        found
+  result_is eq own a b _ value _ _ found = (a_bool,
+      subst (IsA a_bool) (some-injective (bool (eqb_ℤ a b)) value found) (is_bool (eqb_ℤ a b)))
+  result_is ne own a b _ value _ _ found = (a_bool,
+      subst (IsA a_bool) (some-injective (bool (not (eqb_ℤ a b))) value found)
+        (is_bool (not (eqb_ℤ a b))))
+  result_is lt own a b _ value _ _ found = (a_bool,
+      subst (IsA a_bool) (some-injective (bool (ltb_ℤ a b)) value found) (is_bool (ltb_ℤ a b)))
+  result_is gt own a b _ value _ _ found = (a_bool,
+      subst (IsA a_bool) (some-injective (bool (ltb_ℤ b a)) value found) (is_bool (ltb_ℤ b a)))
+  result_is le own a b _ value _ _ found = (a_bool,
+      subst (IsA a_bool) (some-injective (bool (leb_ℤ a b)) value found) (is_bool (leb_ℤ a b)))
+  result_is ge own a b _ value _ _ found = (a_bool,
+      subst (IsA a_bool) (some-injective (bool (leb_ℤ b a)) value found) (is_bool (leb_ℤ b a)))
+  result_is _ _ _ _ code _ _ never _ = absurd (none-ne-some code never)
+
+  -- What the operator is, once its operands are in `t0` and `t1`
+  abbrev Combines :
+      (locals : Locals) (op : BinaryOp) (left right : Value) (code : List Instruction) → Type 0
+  Combines locals op left right code =
+      (value : Value) × (kind : Scalar) × (binary_value op left right ≡ some value)
+      × IsA kind value
+      × ((rest : List Instruction) (here : ℕ) (s : Core)
+          → HasCode image here (code ++ rest)
+          → InFrame start low top (words locals) s
+          → read T0 s ≡ word_of left
+          → read T1 s ≡ word_of right
+          → ((there : ℕ) (after : Core)
+              → HasCode image there rest
+              → InFrame start low top (words locals) after
+              → read T0 after ≡ word_of value
+              → Goes there after)
+          → Goes here s)
+
+  same_type : (locals : Locals) (op : BinaryOp) (own : IntTy) (a b : ℤ) (code : List Instruction)
+      → is_short own ≡ true
+      → fits own a ≡ true
+      → fits own b ≡ true
+      → operate op own ≡ some code
+      → (binary_value op (int own a) (int own b) ≡ none)
+        ⊎ Combines locals op (int own a) (int own b) code
+  same_type locals op own a b code short fits_a fits_b is_code =
+      by_value (int_binary op own a b) refl
+    where
+      is_binary : binary_value op (int own a) (int own b) ≡ int_binary op own a b
+      is_binary =
+          ap (λ t. cond (t || eqb_IntTy own own) (int_binary op own a b) none)
+            (not_shift op own code is_code).0
+          ∙ ap (λ t. cond t (int_binary op own a b) none) (eqb_IntTy_refl own)
+
+      by_value : (found : Option Value)
+          → int_binary op own a b ≡ found
+          → (binary_value op (int own a) (int own b) ≡ none)
+            ⊎ Combines locals op (int own a) (int own b) code
+      by_value none is = inl (is_binary ∙ is)
+      by_value (some value) is =
+          let (kind, is_a) = result_is op own a b code value short is_code is in
+          inr (value, kind, is_binary ∙ is, is_a,
+            λ rest here s has frame in_t0 in_t1 next.
+              operates {is_low = is_low} room own short a b fits_a fits_b op value code rest is_code
+                is has frame (in_t0, in_t1) next)
+
+  combines :
+      (locals : Locals) (op : BinaryOp) (own : IntTy) (kind : Scalar) (left right : Value)
+      (code : List Instruction)
+      → IsA (an_int own) left
+      → IsA kind right
+      → operate op own ≡ some code
+      → (binary_value op left right ≡ none) ⊎ Combines locals op left right code
+  combines locals op own _ _ _ code (is_int a _ _) (is_bool b) is_code = inl refl
+  combines locals op own _ _ _ code (is_int a short fits_a) (is_int {ty} b short_b fits_b) is_code =
+      by_type (eqb_IntTy own ty) refl
+    where
+      Result : IntTy → Type 0
+      Result it =
+          (binary_value op (int own a) (int it b) ≡ none)
+          ⊎ Combines locals op (int own a) (int it b) code
+
+      by_type : (test : Bool) → eqb_IntTy own ty ≡ test → Result ty
+      by_type true same =
+          let is_same : own ≡ ty = eq_of_eqb_IntTy own ty same in
+          subst Result is_same (
+            same_type locals op own a b code short fits_a
+              (subst (λ it. fits it b ≡ true) (sym is_same) fits_b) is_code)
+      by_type false differs = inl (
+          ap (λ t. cond (t || eqb_IntTy own ty) (int_binary op own a b) none)
+            (not_shift op own code is_code).0
+          ∙ ap (λ t. cond t (int_binary op own a b) none) differs)
+
+  pub computes_rvalue : (rvalue : Rvalue) (locals : Locals) (code : List Instruction)
+      → AreKnown locals
+      → code_rvalue count rvalue ≡ some code
+      → (evaluate context locals rvalue ≡ none)
+        ⊎ IsComputed locals code (evaluate context locals rvalue)
+  computes_rvalue (operand source) locals code known is_code =
+      elim (loads_operand T0 source locals code refl known is_code) [
+        | inl undefined ↦ inl (ap (λ (it : Option Value). bind it gives) undefined)
+        | inr it ↦ inr (record {
+          value = it.value;
+          kind = it.kind;
+          is_found = ap (λ (found : Option Value). bind found gives) it.is_found;
+          is = it.is;
+          computes = λ rest here s has frame next.
+              it.loads rest here s has frame
+                λ there after more kept is_word _. next there after more kept is_word;
+        })
+      ]
+  computes_rvalue (binary op ty left right) locals code known is_code =
+      by_kind (scalar_of ty) refl is_code
+    where
+      Result : Type 0
+      Result =
+          (evaluate context locals (binary op ty left right) ≡ none)
+          ⊎ IsComputed locals code (evaluate context locals (binary op ty left right))
+
+      -- What is left to evaluate after the first operand
+      after_left : Value → Option Action
+      after_left a =
+          bind (value_of context locals right)
+            λ b. bind (binary_value op a b) (gives_in (binary_mode op))
+
+      by_values : (own : IntTy) (first second others : List Instruction)
+          → concrete context ty ≡ some (scalar (Ty.int own))
+          → is_short own ≡ true
+          → operate op own ≡ some others
+          → some (first ++ second ++ others) ≡ some code
+          → IsLoaded T0 locals first (value_of context locals left)
+          → (value_of context locals right ≡ none)
+            ⊎ IsLoaded T1 locals second (value_of context locals right)
+          → Result
+      by_values own first second others is_type short is_op same l right_is =
+          by_type (has_type context l.value ty) refl
+        where
+          checked : Value → Option Value
+          checked v = only_if (has_type context v ty) v
+
+          with_left :
+              evaluate context locals (binary op ty left right)
+              ≡ bind (only_if (has_type context l.value ty) l.value) after_left
+          with_left = ap (λ found. bind (bind found checked) after_left) l.is_found
+
+          by_right :
+              bind (only_if (has_type context l.value ty) l.value) after_left ≡ after_left l.value
+              → IsA (an_int own) l.value
+              → (value_of context locals right ≡ none)
+                ⊎ IsLoaded T1 locals second (value_of context locals right)
+              → Result
+          by_right goes_on _ (inl undefined) = inl (
+              with_left
+              ∙ goes_on
+              ∙ ap
+                  (λ found.
+                    bind found λ b. bind (binary_value op l.value b) (gives_in (binary_mode op)))
+                  undefined)
+          by_right goes_on is_a (inr r) =
+              by_result (combines locals op own r.kind l.value r.value others is_a r.is is_op)
+            where
+              with_both :
+                  evaluate context locals (binary op ty left right)
+                  ≡ bind (binary_value op l.value r.value) (gives_in (binary_mode op))
+              with_both =
+                  with_left
+                  ∙ goes_on
+                  ∙ ap
+                      (λ found.
+                        bind found
+                          λ b. bind (binary_value op l.value b) (gives_in (binary_mode op)))
+                      r.is_found
+
+              by_result :
+                  (binary_value op l.value r.value ≡ none)
+                    ⊎ Combines locals op l.value r.value others
+                  → Result
+              by_result (inl undefined) =
+                  inl (with_both ∙ ap (λ found. bind found (gives_in (binary_mode op))) undefined)
+              by_result (inr (value, kind, is_value, is, run)) = inr (record {
+                value = value;
+                kind = kind;
+                is_found =
+                    with_both
+                    ∙ ap (λ found. bind found (gives_in (binary_mode op))) is_value
+                    ∙ (not_shift op own others is_op).1 value;
+                is = is;
+                computes = λ rest here s has frame next.
+                    l.loads (second ++ (others ++ rest)) here s
+                      (subst (λ them. HasCode image here them)
+                        (sym (
+                            ap (λ them. them ++ rest)
+                              (some-injective (first ++ second ++ others) code same))
+                          ∙ append_assoc (first ++ second) others rest
+                          ∙ append_assoc first second (others ++ rest))
+                        has)
+                      frame
+                      λ there after more kept in_t0 _.
+                        r.loads (others ++ rest) there after more kept
+                          λ last then still kept_2 in_t1 keeps.
+                            run rest last then still kept_2 (keeps T0 refl ∙ in_t0) in_t1 next;
+              })
+
+          by_type : (test : Bool) → has_type context l.value ty ≡ test → Result
+          by_type false wrong =
+              inl (with_left ∙ ap (λ t. bind (only_if t l.value) after_left) wrong)
+          by_type true right_type =
+              by_right (ap (λ t. bind (only_if t l.value) after_left) right_type)
+                (typed context has_words (an_int own) ty l.value is_type short right_type) right_is
+
+      by_kind : (found : Option Scalar)
+          → scalar_of ty ≡ found
+          → (elim found as (λ _. Option (List Instruction)) [
+            | some (an_int own) ↦ bind (load_operand count T0 left) λ first.
+                bind
+                  (load_operand count T1 right)
+                  λ second. bind (operate op own) λ others. some (first ++ second ++ others)
+            | _ ↦ none
+          ])
+            ≡ some code
+          → Result
+      by_kind (some (an_int own)) is same =
+          let (first, is_first, more) =
+            bind_found (load_operand count T0 left)
+              (λ first.
+                bind (load_operand count T1 right)
+                  λ second. bind (operate op own) λ others. some (first ++ second ++ others))
+              same in
+          let (second, is_second, most) =
+            bind_found (load_operand count T1 right)
+              (λ second. bind (operate op own) λ others. some (first ++ second ++ others)) more in
+          let (others, is_others, last) =
+            bind_found (operate op own) (λ others. some (first ++ second ++ others)) most in
+          let (is_type, short) = carried context has_words ty (an_int own) is refl in
+          elim (loads_operand T0 left locals first refl known is_first) [
+            | inl undefined ↦ inl (
+                ap
+                  (λ (found : Option Value).
+                    bind (bind found λ v. only_if (has_type context v ty) v) after_left)
+                  undefined)
+            | inr l ↦
+                by_values own first second others is_type short is_others last l
+                  (loads_operand T1 right locals second refl known is_second)
+          ]
+      by_kind (some a_bool) _ never = absurd (none-ne-some code never)
+      by_kind (some (a_float _)) _ never = absurd (none-ne-some code never)
+      by_kind none _ never = absurd (none-ne-some code never)
+  computes_rvalue _ _ code _ never = absurd (none-ne-some code never)
+
+  run_covered : (target : Target) (rvalue : Rvalue) (local : Local) (code : List Instruction)
+      → code_rvalue count rvalue ≡ some code
+      → (late_method (assign local rvalue) ≡ none)
+        × ((action : Option Action) → run_rvalue target rvalue action ≡ run_action action)
+  run_covered _ (operand _) _ _ _ = (refl, λ _. refl)
+  run_covered _ (binary _ _ _ _) _ _ _ = (refl, λ _. refl)
+  run_covered _ _ _ code never = absurd (none-ne-some code never)
+
+  -- What a body does if it returns: the code gets to `leave` with the value's word in `a0`.
+  pub record Returns (size : ℕ) (locals : Locals) (code : List Instruction)
+      (tree : Tree (Op ⊕ Call) Flow) : Type 0 where
+    pub value : Value
+    pub kind : Scalar
+    pub is_tree : tree ≡ pure (returning value)
+    pub is : IsA kind value
+    pub runs : (rest : List Instruction) (here : ℕ) (s : Core)
+        → HasCode image here (code ++ rest)
+        → InFrame start low top (words locals) s
+        → ((there : ℕ) (after : Core) (last : Locals) (others : List Instruction)
+            → HasCode image there (leave size ++ others)
+            → InFrame start low top (words last) after
+            → read A0 after ≡ word_of value
+            → Goes there after)
+        → Goes here s
+
+  abbrev pub Outcome : (size : ℕ) → Locals → List Instruction → Tree (Op ⊕ Call) Flow → Type 0
+  Outcome size locals code tree =
+      (tree ≡ node fault)
+      ⊎ (((last : Locals) × (tree ≡ pure (normally last))) ⊎ Returns size locals code tree)
+
+  pub runs_body : (size : ℕ) (body : Body) (locals : Locals) (code : List Instruction)
+      → AreKnown locals
+      → code_body count size body ≡ some code
+      → Outcome size locals code (run_body context types body locals)
+  runs_body size skip locals code known is_code = inr (inl (locals, refl))
+  runs_body size (unreachable ⨾ rest) locals code known is_code =
+      inl (fault-bind (and_then (run_body context types rest)))
+  runs_body size (return source ⨾ rest) locals code known is_code =
+      by_value (loads_operand A0 source locals first refl known found.1)
+    where
+      found :
+          (code_ : List Instruction) × (load_operand count A0 source ≡ some code_)
+          × (some (code_ ++ leave size) ≡ some code)
+      found = bind_found (load_operand count A0 source) (λ it. some (it ++ leave size)) is_code
+
+      first : List Instruction
+      first = found.0
+
+      after : Option Value → Tree (Op ⊕ Call) Flow
+      after it =
+          or_fault (bind it λ value. some (returning value))
+          >>= and_then (run_body context types rest)
+
+      by_value :
+          (value_of context locals source ≡ none)
+            ⊎ IsLoaded A0 locals first (value_of context locals source)
+          → Outcome size locals code (run_body context types (return source ⨾ rest) locals)
+      by_value (inl undefined) =
+          inl (ap after undefined ∙ fault-bind (and_then (run_body context types rest)))
+      by_value (inr it) = inr (inr (record {
+        value = it.value;
+        kind = it.kind;
+        is_tree =
+            ap after it.is_found
+            ∙ pure-bind (returning it.value) (and_then (run_body context types rest));
+        is = it.is;
+        runs = λ others here s has frame next.
+            it.loads (leave size ++ others) here s
+              (subst (λ them. HasCode image here them)
+                (sym (
+                    ap (λ them. them ++ others) (some-injective (first ++ leave size) code found.2))
+                  ∙ append_assoc first (leave size) others)
+                has)
+              frame λ there last more kept in_a0 _. next there last locals others more kept in_a0;
+      }))
+  runs_body size (assign target rvalue ⨾ rest) locals code known is_code =
+      by_value (computes_rvalue rvalue locals first known split.1)
+        λ next is_known. runs_body size rest next others is_known tail.1
+    where
+      in_range :
+          (it : ℕ) × (only_if (ltb target count) target ≡ some it)
+          × ((bind (code_rvalue count rvalue) λ first.
+                bind
+                  (code_body count size rest)
+                  λ others. some (first ++ store_home T0 target ∷ others))
+              ≡ some code)
+      in_range =
+          bind_found (only_if (ltb target count) target)
+            (λ _. bind (code_rvalue count rvalue) λ first.
+              bind (code_body count size rest)
+                λ others. some (first ++ store_home T0 target ∷ others))
+            is_code
+
+      is_less : target < count
+      is_less = grind_qf only (only_if_found (ltb target count) target in_range.1).0
+
+      split :
+          (first : List Instruction) × (code_rvalue count rvalue ≡ some first)
+          × ((bind
+                (code_body count size rest)
+                λ others. some (first ++ store_home T0 target ∷ others))
+              ≡ some code)
+      split =
+          bind_found (code_rvalue count rvalue)
+            (λ first.
+              bind (code_body count size rest)
+                λ others. some (first ++ store_home T0 target ∷ others))
+            in_range.2
+
+      first : List Instruction
+      first = split.0
+
+      tail :
+          (others : List Instruction) × (code_body count size rest ≡ some others)
+          × (some (first ++ store_home T0 target ∷ others) ≡ some code)
+      tail =
+          bind_found (code_body count size rest)
+            (λ others. some (first ++ store_home T0 target ∷ others)) split.2
+
+      others : List Instruction
+      others = tail.0
+
+      onward : Flow → Tree (Op ⊕ Call) Flow
+      onward = and_then (run_body context types rest)
+
+      whole : Tree (Op ⊕ Call) Flow
+      whole = run_body context types (assign target rvalue ⨾ rest) locals
+
+      after : Option Action → Tree (Op ⊕ Call) Flow
+      after action = run_action action >>= finish_with context types locals target >>= onward
+
+      is_plain : whole ≡ after (evaluate context locals rvalue)
+      is_plain =
+          let (no_table, runs) =
+            run_covered context.declarations.target rvalue target first split.1 in
+          ap
+            (λ it.
+              reserving (is_some it) for_tables (
+                run_rvalue context.declarations.target rvalue (evaluate context locals rvalue)
+                >>= finish_with context types locals target)
+              >>= onward)
+            no_table
+          ∙ ap (λ tree. tree >>= finish_with context types locals target >>= onward)
+              (runs (evaluate context locals rvalue))
+
+      Rest : Type 0
+      Rest =
+          (next : Locals)
+          → AreKnown next
+          → Outcome size next tail.0 (run_body context types rest next)
+
+      by_value :
+          (evaluate context locals rvalue ≡ none)
+            ⊎ IsComputed locals first (evaluate context locals rvalue)
+          → Rest
+          → Outcome size locals code whole
+      by_value (inl undefined) _ = inl (
+          is_plain
+          ∙ ap after undefined
+          ∙ ap (λ tree. tree >>= onward) (fault-bind (finish_with context types locals target))
+          ∙ fault-bind onward)
+      by_value (inr it) again = by_write (write context types locals target it.value) refl
+        where
+          written : Option Locals → Tree (Op ⊕ Call) Flow
+          written it = or_fault (bind it λ changed. some (normally changed)) >>= onward
+
+          is_written : whole ≡ written (write context types locals target it.value)
+          is_written =
+              is_plain
+              ∙ ap after it.is_found
+              ∙ ap (λ tree. tree >>= onward)
+                  (pure-bind it.value (finish_with context types locals target))
+
+          by_write : (found : Option Locals)
+              → write context types locals target it.value ≡ found
+              → Outcome size locals code whole
+          by_write none is = inl (is_written ∙ ap written is ∙ fault-bind onward)
+          by_write (some next) is =
+              elim (again changed (known_after locals target it.kind it.value known it.is)) [
+                | inl faults ↦ inl (goes ∙ faults)
+                | inr (inl (last, falls)) ↦ inr (inl (last, goes ∙ falls))
+                | inr (inr more) ↦ inr (inr (record {
+                  value = more.value;
+                  kind = more.kind;
+                  is_tree = goes ∙ more.is_tree;
+                  is = more.is;
+                  runs = λ after_it here s has frame finish.
+                      it.computes (store_home T0 target ∷ others ++ after_it) here s
+                        (subst (λ them. HasCode image here them)
+                          (sym (
+                              ap (λ them. them ++ after_it)
+                                (some-injective (first ++ store_home T0 target ∷ others) code
+                                  tail.2))
+                            ∙ append_assoc first (store_home T0 target ∷ others) after_it)
+                          has)
+                        frame
+                        λ there loaded has_store kept in_t0.
+                          stores_home {is_low = is_low} room T0 target is_less
+                            (subst (λ n. n < 2 ^ 64) (sym in_t0) (word_fits it.kind it.value it.is))
+                            has_store kept
+                            λ stored has_rest still _.
+                              more.runs after_it (there + 4) stored has_rest
+                                (subst (λ them. InFrame start low top them stored)
+                                  (λ i local.
+                                    (ap (λ n. with_word (words locals) target n local) in_t0
+                                        ∙ sym (words_after locals target it.value local))
+                                      i)
+                                  still)
+                                finish;
+                }))
+              ]
+            where
+              changed : Locals
+              changed = update locals target it.value
+
+              same : changed ≡ next
+              same =
+                  let (ty, _, checked) =
+                    bind_found (get_elem? types target)
+                      (λ ty. only_if (has_type context it.value ty) changed) is in
+                  (only_if_found (has_type context it.value ty) changed checked).1
+
+              goes : whole ≡ run_body context types rest changed
+              goes =
+                  is_written
+                  ∙ ap written (is ∙ ap some (sym same))
+                  ∙ pure-bind (normally changed) onward
+  runs_body size _ locals code known never = absurd (none-ne-some code never)

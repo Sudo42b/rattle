@@ -1,0 +1,259 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A covered function's arguments come in `a0` to `a7`, and it stores them in its first homes.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.riscv_assembler.specs.Instructions use Instruction
+from Rattle.riscv_assembler.specs.Machine use Core, read
+from Rattle.riscv_refinement.specs.Code use Scalar, store_parameters
+from Rattle.riscv_refinement.specs.Convention use
+    HasArgument, HasArguments, Holds, Passing, Signature, Taken, after_argument, after_arguments,
+    direct_passing, in_word, slot_word, stack_slot, type_of, widened, word_bytes, word_passing,
+    word_register, word_slot
+from Rattle.riscv_refinement.specs.Lemmas.Bodies use AreKnown, words
+from Rattle.riscv_refinement.specs.Lemmas.Encodings use held_word
+from Rattle.riscv_refinement.specs.Lemmas.Runs use HasRoom, InFrame, Runs, stores_home, with_word
+from Rattle.riscv_refinement.specs.Lemmas.Values use IsA, is_bool, is_int, type_of_scalar, word_fits
+from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, word_of
+from Rattle.riscv_refinement.specs.Processor use HasCode
+from RattleFunction.Agreement use Encodes
+from RattleFunction.Processor use Image, Setting
+from RattleLanguage.Bytes use range
+from RattleLanguage.Syntax use IntTy, i128, u128
+from RattleLanguage.Target use little_endian
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Provenance, Value
+from RattleMemory.Memory use Memory
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Every covered value goes in one word
+
+pub is_type_of :
+    (kind : Scalar) (value : Value) → IsA kind value → type_of value ≡ type_of_scalar kind
+is_type_of _ _ (is_bool _) = refl
+is_type_of _ _ (is_int _ _ _) = refl
+
+pub short_is_direct : (declarations : Declarations) (ty : IntTy)
+    → is_short ty ≡ true
+    → direct_passing declarations (type_of_scalar (Scalar.an_int ty)) ≡ in_word
+short_is_direct _ u128 never = absurd (cc only never)
+short_is_direct _ i128 never = absurd (cc only never)
+short_is_direct _ _ _ = refl
+
+pub short_is_word :
+    (ty : IntTy) → is_short ty ≡ true → word_passing (type_of_scalar (Scalar.an_int ty)) ≡ in_word
+short_is_word u128 never = absurd (cc only never)
+short_is_word i128 never = absurd (cc only never)
+short_is_word _ _ = refl
+
+-- For either of the two conventions
+pub PassesWords : (Concrete → Passing) → Type 0
+PassesWords passing =
+    (kind : Scalar) (value : Value) → IsA kind value → passing (type_of value) ≡ in_word
+
+pub direct_words : (declarations : Declarations) → PassesWords (direct_passing declarations)
+unfolding PassesWords
+direct_words _ _ _ (is_bool _) = refl
+direct_words declarations _ _ (is_int {ty} _ short _) = short_is_direct declarations ty short
+
+pub indirect_words : PassesWords word_passing
+unfolding PassesWords
+indirect_words _ _ (is_bool _) = refl
+indirect_words _ _ (is_int {ty} _ short _) = short_is_word ty short
+
+abbrev pub after : ℕ → Taken
+after count = record { words = count; stack = 0 }
+
+abbrev pub passings : (Concrete → Passing) → List Value → List Passing
+passings passing = map λ value. passing (type_of value)
+
+mod _ (passing : Concrete → Passing) (passes : PassesWords passing) where
+  -- They leave no word on the stack.
+  pub takes_no_stack : (arguments : List Value) (index : ℕ)
+      → AreKnown (get_elem? arguments)
+      → index + length arguments ≤ 8
+      → (after_arguments (passings passing arguments) (after index)).stack ≡ 0
+  unfolding PassesWords
+  takes_no_stack [] _ _ _ = refl
+  takes_no_stack (first ∷ rest) index known few =
+      let (kind, is) = known 0 first refl in
+      let less : ltb index 8 ≡ true = grind_qf only few in
+      rw (passes kind first is, less)
+        (takes_no_stack rest (index + 1) (λ local. known (suc local)) (omega only few))
+
+  mod _ (setting : Setting)
+      (is_little : setting.program.declarations.target.endianness ≡ little_endian)
+      (parameters : List Passing) (result : Passing) (start : Core)
+      (are_words : (r : ℕ) → r < 8 → read (word_register r) start < 2 ^ 64)
+      (Describes : Provenance → Type 0) (memory : Memory) (is_private : ℕ → Bool) where
+    abbrev signature : Signature
+    signature = record { parameters = parameters; result = result }
+
+    abbrev Has : List Value → ℕ → Type 0
+    Has arguments index =
+        HasArguments setting signature start (Encodes Describes memory) is_private
+          (passings passing arguments) arguments (after index)
+
+    peels : (first : Value) (rest : List Value) (index : ℕ) (kind : Scalar)
+        → IsA kind first
+        → index < 8
+        → Has (first ∷ rest) index
+        → (read (word_register index) start ≡ word_of first) × Has rest (index + 1)
+    unfolding PassesWords
+    peels first rest index kind is small has =
+        (held_word setting.program.declarations is_little Describes memory kind first word is
+            (are_words index small) here.0 here.1,
+          others.1)
+      where
+        word : ℕ
+        word = read (word_register index) start
+
+        less : ltb index 8 ≡ true
+        less = grind_qf only small
+
+        Both : Passing → Taken → Type 0
+        Both it taken =
+            HasArgument setting signature start (Encodes Describes memory) is_private it first
+              (after index)
+            × HasArguments setting signature start (Encodes Describes memory) is_private
+                (passings passing rest) rest taken
+
+        others : Both in_word (after (index + 1))
+        others =
+            subst
+              (λ t. Both in_word (cond t (after (index + 1)) (record { words = index; stack = 1 })))
+              less
+              (subst (λ it. Both it (after_argument it (after index))) (passes kind first is) has)
+
+        here :
+            (word ≡ widened (type_of first) word)
+            × Holds setting.program.declarations (Encodes Describes memory) first (word_bytes word)
+        here =
+            subst
+              (λ t.
+                let it =
+                  slot_word setting signature start (cond t (word_slot index) (stack_slot 0)) in
+                (it ≡ widened (type_of first) it)
+                × Holds setting.program.declarations (Encodes Describes memory) first
+                    (word_bytes it))
+              less others.0
+
+    pub in_registers : (arguments : List Value) (index : ℕ)
+        → AreKnown (get_elem? arguments)
+        → index + length arguments ≤ 8
+        → Has arguments index
+        → (local : ℕ) (value : Value) → get_elem? arguments local ≡ some value
+        → read (word_register (index + local)) start ≡ word_of value
+    in_registers [] _ _ _ _ _ value never = absurd (none-ne-some value never)
+    in_registers (first ∷ rest) index known few has zero value found =
+        let is = known 0 first refl in
+        ap (λ i. read (word_register i) start) omega
+        ∙ (peels first rest index is.0 is.1 (omega only few) has).0
+        ∙ ap word_of (some-injective first value found)
+    in_registers (first ∷ rest) index known few has (suc local) value found =
+        let is = known 0 first refl in
+        ap (λ i. read (word_register i) start) omega
+        ∙ in_registers rest (index + 1) (λ i. known (suc i)) (omega only few)
+            (peels first rest index is.0 is.1 (omega only few) has).1 local value found
+
+-- ## The stores
+
+pub found_at : (list : List Value) (index : ℕ)
+    → index < length list
+    → (value : Value) × (get_elem? list index ≡ some value)
+found_at [] _ less = absurd (omega only less)
+found_at (first ∷ _) zero _ = (first, refl)
+found_at (_ ∷ rest) (suc index) less = found_at rest index (omega only less)
+
+pub found_within : (list : List Value) (index : ℕ) (value : Value)
+    → get_elem? list index ≡ some value
+    → index < length list
+found_within [] _ value never = absurd (none-ne-some value never)
+found_within (_ ∷ _) zero _ _ = omega
+found_within (_ ∷ rest) (suc index) value found =
+    let less = found_within rest index value found in omega only less
+
+word_within :
+    (list : List Value) (index n : ℕ) → words (get_elem? list) index ≡ some n → index < length list
+word_within list index n is_word = by_value (get_elem? list index) refl is_word
+  where
+    by_value : (found : Option Value)
+        → get_elem? list index ≡ found
+        → (elim found as (λ _. Option ℕ) [ some value ↦ some (word_of value) | none ↦ none ])
+          ≡ some n
+        → index < length list
+    by_value (some value) is _ = found_within list index value is
+    by_value none _ never = absurd (none-ne-some n never)
+
+mod _ {image : Image} {is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47}
+    {Goal : ℕ → Core → Type 0} {start : Core} {count low top : ℕ} (room : HasRoom count low top)
+    (arguments : List Value) (are_few : length arguments ≤ 8)
+    (have_homes : length arguments ≤ count)
+    (are_words : (local : ℕ) (value : Value)
+      → get_elem? arguments local ≡ some value
+      → read (word_register local) start ≡ word_of value)
+    (known : AreKnown (get_elem? arguments)) where
+  pub stores_arguments :
+      (left index : ℕ) (rest : List Instruction) (word : ℕ → Option ℕ) {here : ℕ} {s : Core}
+      → index + left ≡ length arguments
+      → ((local : ℕ) → local < index → word local ≡ words (get_elem? arguments) local)
+      → ((r : ℕ) → r < 8 → read (word_register r) s ≡ read (word_register r) start)
+      → HasCode image here (store_parameters index left ++ rest)
+      → InFrame start low top word s
+      → ((there : ℕ) (last : Core)
+          → HasCode image there rest
+          → InFrame start low top (words (get_elem? arguments)) last
+          → Runs image (range low (top - low)) Goal there last)
+      → Runs image (range low (top - low)) Goal here s
+  stores_arguments zero index rest word {here} {s} is_end stored _ has frame next =
+      next here s has (record {
+        has_sp = frame.has_sp;
+        homes = λ local n is_word.
+            let less = word_within arguments local n is_word in
+            frame.homes local n (stored local (omega only (less, is_end)) ∙ is_word);
+        keeps_bytes = frame.keeps_bytes;
+        keeps_registers = frame.keeps_registers;
+        are_bytes = frame.are_bytes;
+      })
+  stores_arguments (suc left) index rest word {here} {s} is_end stored same has frame next =
+      stores_home {is_low = is_low} room (word_register index) index
+        (omega only (is_end, have_homes))
+        (subst (λ n. n < 2 ^ 64) (sym in_place) (word_fits is.0 at.0 is.1)) has frame
+        λ last more kept others.
+          stores_arguments left (index + 1) rest
+            (with_word word index (read (word_register index) s)) (omega only is_end)
+            (λ local less. by_local local (eqb local index) refl less)
+            (λ r small. others (word_register r) ∙ same r small) more kept next
+    where
+      at : (value : Value) × (get_elem? arguments index ≡ some value)
+      at = found_at arguments index (omega only is_end)
+
+      is : (kind : Scalar) × IsA kind at.0
+      is = known index at.0 at.1
+
+      in_place : read (word_register index) s ≡ word_of at.0
+      in_place = same index (omega only (is_end, are_few)) ∙ are_words index at.0 at.1
+
+      by_local : (local : ℕ) (test : Bool)
+          → eqb local index ≡ test
+          → local < index + 1
+          → cond test (some (read (word_register index) s)) (word local)
+            ≡ words (get_elem? arguments) local
+      by_local local true equal _ =
+          let is_same : index ≡ local = grind_qf only equal in
+          ap some in_place
+          ∙ sym (
+              ap
+                (λ (found : Option Value). elim found as (λ _. Option ℕ) [
+                  | some value ↦ some (word_of value)
+                  | none ↦ none
+                ])
+                at.1)
+          ∙ ap (words (get_elem? arguments)) is_same
+      by_local local false differs less = stored local (grind_qf only (differs, less))
