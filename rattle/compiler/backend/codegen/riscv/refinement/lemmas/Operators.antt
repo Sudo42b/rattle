@@ -4,40 +4,59 @@
 -- The code of an operator computes the word of its value.
 
 use Prim.Native.Nat as N
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.riscv_assembler.specs.Encoding use number
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
 from Rattle.riscv_assembler.specs.Instructions use
-    Add, Addi, Addiw, And, Andi, Instruction, Mul, Multiply, OpImm, Or, Reg, Register, Shift, Slli,
-    Slt, Sltiu, Sltu, Srai, Srli, Sub, T0, T1, Xor, Xori, Zero
+    Add, Addiw, And, Andi, Instruction, Mul, Multiply, OpImm, Or, Reg, Shift, Sll, Slli, Slt, Sltiu,
+    Sltu, Srai, Srli, Sub, T0, T1, T2, Xor, Xori, Zero
 from Rattle.riscv_assembler.specs.Machine use
     CanExecute, Core, access_of, destination, execute, read, set
-from Rattle.riscv_refinement.specs.Code use Scalar, an_int, less, narrow, operate
+from Rattle.riscv_refinement.specs.Code use
+    choose, divide, flip, leave_rest, less, mask_amount, narrow, operate, shift_down
+from Rattle.riscv_refinement.specs.Lemmas.Results use
+    divide_is_plain, least_result, left_result, most_result, nand_result, narrow_is_plain,
+    order_result, quotient_result, rest_is_plain, rest_result, right_is_plain, right_result
 from Rattle.riscv_refinement.specs.Lemmas.Runs use
     HasRest, HasRoom, InFrame, Runs, StaysIn, computes
-from Rattle.riscv_refinement.specs.Lemmas.Values use IsA, is_bool, is_int, word_fits
+from Rattle.riscv_refinement.specs.Lemmas.Straight use are_plain, finish, runs_straight
 use Rattle.riscv_refinement.specs.Lemmas.Words
 from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, wide, word_of
 from RattleFunction.Processor use Image
-from RattleIntegers.Integer use eqb_ℤ, leb_ℤ, ltb_ℤ, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from RattleIntegers.Integer use
+    eqb_ℤ, floor_div, leb_ℤ, ltb_ℤ, modulo, negsuc, pos, ℤ, ◌%ℤ◌, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌/ℤ◌
 from RattleLanguage.Bytes use range
-from RattleLanguage.Operators use bitwise, int_binary, int_result, wrap
-from RattleLanguage.Options use only_if
-from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Operators use
+    bitwise, int_binary, int_result, is_shift, ordering, quotient, shift, wrap
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLanguage.Proofs.Value use to_bits-from_bits, to_bits-lt
 from RattleLanguage.Syntax use
-    BinaryOp, IntTy, add, bit_and, bit_or, bit_xor, eq, ge, gt, i128, i16, i32, i64, i8, le, lt,
-    mul, ne, strict, sub, u128, u16, u32, u64, u8, wrapping
-from RattleLanguage.Value use Value, bool, eqb_IntTy, fits, int, is_signed, to_bits
+    BinaryOp, IntTy, Mode, add, any_nan, bit_and, bit_nand, bit_or, bit_xor, div, eq, ge, gt, i128,
+    i16, i32, i64, i8, le, lt, max, min, mul, ne, rem, rotate_left, rotate_right, saturating, shl,
+    shr, strict, sub, three_way, u128, u16, u32, u64, u8, wrapping
+from RattleLanguage.Value use Value, bool, fits, int, is_signed, to_bits, width
 from SailRV64.Bits use add_bits, shift_left, shift_right, shift_right_arith, sign_extend, sub_bits
 from SailRV64.Execute use iop_value, mul_value, rop_value, sop_value
 use SailRV64.Syntax
 use native.Bits
-from native.Bool use eqb, ltb
+from native.Bool use ltb
 use native.Nat
 from std.Bool use Bool, cond, false, not, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What a shift gives, whose amount is defined
+pub shifted : (mode : Mode) (ty : IntTy) (n : ℤ) (f : ℕ → ℤ) (value : Value)
+    → is_short ty ≡ true
+    → shift mode ty n f ≡ some value
+    → int ty (f (modulo n (width ty))) ≡ value
+shifted strict ty (pos n) f value _ found =
+    let it = only_if_found (ltb n (width ty)) (int ty (f n)) found in
+    ap (λ k. int ty (f k)) (native.Nat.mod-eq_of_lt (grind_qf only it.0)) ∙ it.1
+shifted wrapping ty n f value _ found =
+    some-injective (int ty (f (modulo n (width ty)))) value found
+shifted strict _ (negsuc _) _ value _ never = absurd (none-ne-some value never)
+shifted saturating _ _ _ value _ never = absurd (none-ne-some value never)
+shifted any_nan _ _ _ value _ never = absurd (none-ne-some value never)
 
 mod _ {image : Image} {over : ℕ}
     {is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47}
@@ -258,6 +277,94 @@ mod _ {image : Image} {over : ℕ}
     told b value rest found =
         subst (λ v. With rest (word_of v)) (sym (some-injective (bool b) value found))
 
+    -- Code that only computes, with what it leaves in `t0`
+    straight : (code rest : List Instruction) (value : Value) {here : ℕ} {s : Core}
+        → are_plain code ≡ true
+        → HasRest image over here (code ++ rest)
+        → InFrame start low top word s
+        → read T0 (finish code s) ≡ word_of value
+        → With rest (word_of value)
+        → Goes here s
+    straight code rest value are has frame is next =
+        runs_straight {is_low = is_low} room code rest are has frame
+          λ there more kept. next there _ more kept is
+
+    defined : (test : Bool) (found : Option Value) (value : Value)
+        → cond test none found ≡ some value
+        → (test ≡ false) × (found ≡ some value)
+    defined true _ value never = absurd (none-ne-some value never)
+    defined false _ _ same = (refl, same)
+
+    rest_defined : (mode : Mode) (value : Value)
+        → int_binary (rem mode) own a b ≡ some value
+        → (eqb_ℤ b (pos 0) ≡ false) × (word_of (int own (a %ℤ b)) ≡ word_of value)
+    rest_defined mode value found =
+        let (made, is_made, same) =
+          bind_found (quotient mode own a b) (λ _. some (int own (a %ℤ b))) found in
+        ((defined (eqb_ℤ b (pos 0)) (int_result mode own (a /ℤ b)) made is_made).0,
+          ap word_of (some-injective (int own (a %ℤ b)) value same))
+
+    -- The amount may have any type.
+    pub shifts_by :
+        (op : BinaryOp) (other : IntTy) (n : ℤ) (value : Value) (code rest : List Instruction)
+        {here : ℕ} {s : Core}
+        → is_shift op ≡ true
+        → is_short other ≡ true
+        → operate op own ≡ some code
+        → int_binary op own a n ≡ some value
+        → HasRest image over here (code ++ rest)
+        → InFrame start low top word s
+        → read T0 s ≡ x
+        → read T1 s ≡ wide other (to_bits other n)
+        → With rest (word_of value)
+        → Goes here s
+    shifts_by op other n value code rest {here} {s} shifts short_other is found has frame in_t0
+          in_t1 next =
+        by_op op shifts is found
+      where
+        to_left : (mode : Mode)
+            → some (mask_amount own ∷ Reg Sll T0 T0 T1 ∷ narrow own) ≡ some code
+            → int_binary (shl mode) own a n ≡ some value
+            → Goes here s
+        to_left mode is found =
+            straight (mask_amount own ∷ Reg Sll T0 T0 T1 ∷ narrow own) rest value
+              (narrow_is_plain own) (coded rest is has) frame
+              (left_result own short a fits_a s in_t0 other short_other n in_t1
+                ∙ wrapped_word (a *ℤ pos (2 ^ modulo n (width own))) _ refl
+                ∙ ap word_of (
+                    shifted mode own n (λ amount. wrap own (a *ℤ pos (2 ^ amount))) value short
+                      found))
+              next
+
+        to_right : (mode : Mode)
+            → some (mask_amount own ∷ shift_down own ∷ narrow own) ≡ some code
+            → int_binary (shr mode) own a n ≡ some value
+            → Goes here s
+        to_right mode is found =
+            straight (mask_amount own ∷ shift_down own ∷ narrow own) rest value (right_is_plain own)
+              (coded rest is has) frame
+              (right_result own short a fits_a s in_t0 other short_other n in_t1
+                ∙ ap word_of
+                    (shifted mode own n (λ amount. floor_div a (2 ^ amount)) value short found))
+              next
+
+        by_op : (op : BinaryOp)
+            → is_shift op ≡ true
+            → operate op own ≡ some code
+            → int_binary op own a n ≡ some value
+            → Goes here s
+        by_op (shl strict) _ is found = to_left strict is found
+        by_op (shl wrapping) _ is found = to_left wrapping is found
+        by_op (shr strict) _ is found = to_right strict is found
+        by_op (shr wrapping) _ is found = to_right wrapping is found
+        by_op (shl saturating) _ never _ = absurd (none-ne-some code never)
+        by_op (shl any_nan) _ never _ = absurd (none-ne-some code never)
+        by_op (shr saturating) _ never _ = absurd (none-ne-some code never)
+        by_op (shr any_nan) _ never _ = absurd (none-ne-some code never)
+        by_op rotate_left _ never _ = absurd (none-ne-some code never)
+        by_op rotate_right _ never _ = absurd (none-ne-some code never)
+        by_op _ never _ _ = absurd (cc only never)
+
     abbrev Code : Instruction → (rest : List Instruction) → ℕ → Type 0
     Code i rest here = HasRest image over here (i ∷ narrow own ++ rest)
 
@@ -320,6 +427,65 @@ mod _ {image : Image} {over : ℕ}
     operates (mul wrapping) value code rest is found has frame loaded next =
         multiplies value rest frame loaded next (coded rest is has)
           (wrapped_word (a *ℤ b) value found)
+    operates (div strict) value code rest {s = s} is found has frame loaded next =
+        let it = defined (eqb_ℤ b (pos 0)) (int_result strict own (a /ℤ b)) value found in
+        straight (divide own ∷ narrow own) rest value (divide_is_plain own) (coded rest is has)
+          frame
+          (quotient_result own short a fits_a s loaded.0 b fits_b loaded.1 it.0
+            ∙ strict_word (a /ℤ b) value it.1)
+          next
+    operates (div wrapping) value code rest {s = s} is found has frame loaded next =
+        let it = defined (eqb_ℤ b (pos 0)) (int_result wrapping own (a /ℤ b)) value found in
+        straight (divide own ∷ narrow own) rest value (divide_is_plain own) (coded rest is has)
+          frame
+          (quotient_result own short a fits_a s loaded.0 b fits_b loaded.1 it.0
+            ∙ wrapped_word (a /ℤ b) value it.1)
+          next
+    operates (rem strict) value code rest {s = s} is found has frame loaded next =
+        let it = rest_defined strict value found in
+        straight (leave_rest own ∷ narrow own) rest value (rest_is_plain own) (coded rest is has)
+          frame (rest_result own short a fits_a s loaded.0 b fits_b loaded.1 it.0 ∙ it.1) next
+    operates (rem wrapping) value code rest {s = s} is found has frame loaded next =
+        let it = rest_defined wrapping value found in
+        straight (leave_rest own ∷ narrow own) rest value (rest_is_plain own) (coded rest is has)
+          frame (rest_result own short a fits_a s loaded.0 b fits_b loaded.1 it.0 ∙ it.1) next
+    operates (min strict) value code rest {s = s} is found has frame loaded next =
+        straight (less own T2 T1 T0 ∷ choose) rest value refl (coded rest is has) frame
+          (least_result own short a fits_a s loaded.0 b fits_b loaded.1
+            ∙ ap word_of (some-injective (int own (cond (ltb_ℤ b a) b a)) value found))
+          next
+    operates (max strict) value code rest {s = s} is found has frame loaded next =
+        straight (less own T2 T0 T1 ∷ choose) rest value refl (coded rest is has) frame
+          (most_result own short a fits_a s loaded.0 b fits_b loaded.1
+            ∙ ap word_of (some-injective (int own (cond (ltb_ℤ a b) b a)) value found))
+          next
+    operates bit_nand value code rest {s = s} is found has frame loaded next =
+        straight (Reg And T0 T0 T1 ∷ flip ∷ narrow own) rest value (narrow_is_plain own)
+          (coded rest is has) frame
+          (nand_result own short a fits_a s loaded.0 b fits_b loaded.1
+            ∙ ap word_of (
+                some-injective
+                  (int own (bitwise (λ p q. 2 ^ width own - 1 - N.bit_and p q) own a b)) value
+                  found))
+          next
+    operates (shl strict) value code rest is found has frame loaded next =
+        shifts_by (shl strict) own b value code rest refl short is found has frame loaded.0 loaded.1
+          next
+    operates (shl wrapping) value code rest is found has frame loaded next =
+        shifts_by (shl wrapping) own b value code rest refl short is found has frame loaded.0
+          loaded.1 next
+    operates (shr strict) value code rest is found has frame loaded next =
+        shifts_by (shr strict) own b value code rest refl short is found has frame loaded.0 loaded.1
+          next
+    operates (shr wrapping) value code rest is found has frame loaded next =
+        shifts_by (shr wrapping) own b value code rest refl short is found has frame loaded.0
+          loaded.1 next
+    operates three_way value code rest {s = s} is found has frame loaded next =
+        straight [ less own T2 T0 T1, less own T0 T1 T0, Reg Sub T0 T0 T2 ] rest value refl
+          (coded rest is has) frame
+          (order_result own short a fits_a s loaded.0 b fits_b loaded.1
+            ∙ ap word_of (some-injective (int i8 (ordering a b)) value found))
+          next
     operates bit_and value code rest is found has frame loaded next =
         arithmetic own (Reg And T0 T0 T1) rest (N.bit_and x y) (word_of value) short
           (coded rest is has) tt refl tt (on_both N.bit_and loaded)
@@ -356,15 +522,15 @@ mod _ {image : Image} {over : ℕ}
                       ∙ ap not (Words.same_words own a b short fits_a fits_b)))
               kept (told (not (eqb_ℤ a b)) value rest found next)
     operates lt value code rest {here} is found has frame loaded next =
-        compares (less own T0 T1) rest (ltb_ℤ a b) (coded rest is has) tt refl tt
+        compares (less own T0 T0 T1) rest (ltb_ℤ a b) (coded rest is has) tt refl tt
           (is_less (is_signed own) refl {here = here} loaded).0 frame
           (told (ltb_ℤ a b) value rest found next)
     operates gt value code rest {here} is found has frame loaded next =
-        compares (less own T1 T0) rest (ltb_ℤ b a) (coded rest is has) tt refl tt
+        compares (less own T0 T1 T0) rest (ltb_ℤ b a) (coded rest is has) tt refl tt
           (is_less (is_signed own) refl {here = here} loaded).1 frame
           (told (ltb_ℤ b a) value rest found next)
     operates le value code rest {here} is found has frame loaded next =
-        compares (less own T1 T0) (OpImm Xori T0 T0 1 ∷ rest) (ltb_ℤ b a) (coded rest is has) tt
+        compares (less own T0 T1 T0) (OpImm Xori T0 T0 1 ∷ rest) (ltb_ℤ b a) (coded rest is has) tt
           refl tt (is_less (is_signed own) refl {here = here} loaded).1 frame
           λ _ after more kept is_made.
             compares (OpImm Xori T0 T0 1) rest (leb_ℤ a b) more tt refl tt
@@ -373,7 +539,7 @@ mod _ {image : Image} {over : ℕ}
                     (Words.flipped (ltb_ℤ b a) ∙ ap (λ it. cond it 1 0) (Words.not_less a b)))
               kept (told (leb_ℤ a b) value rest found next)
     operates ge value code rest {here} is found has frame loaded next =
-        compares (less own T0 T1) (OpImm Xori T0 T0 1 ∷ rest) (ltb_ℤ a b) (coded rest is has) tt
+        compares (less own T0 T0 T1) (OpImm Xori T0 T0 1 ∷ rest) (ltb_ℤ a b) (coded rest is has) tt
           refl tt (is_less (is_signed own) refl {here = here} loaded).0 frame
           λ _ after more kept is_made.
             compares (OpImm Xori T0 T0 1) rest (leb_ℤ b a) more tt refl tt

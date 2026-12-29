@@ -35,11 +35,16 @@ compiler/backend/codegen/riscv/tests/fuzz/compare.sh bazel-bin/compiler/backend/
 ```
 
 What it takes: functions with no generics, up to 8 parameters and up to 253 locals, all of them `bool`s or integers of up to 64 bits,
-whose body has assignments, `cond`, `switch`, `block`, `loop`, `exit`, `return` and `unreachable`. A value is an operand, or `+`, `-`, `*`, `&`, `|`, `^` or a comparison of two integers.
+whose body has assignments, `cond`, `switch`, `block`, `loop`, `exit`, `return` and `unreachable`. A value is one of:
+
+- an operand
+- `+`, `-`, `*`, `/`, `%`, `<<`, `>>` or `abs` of integers, strict or wrapping
+- `&`, `|`, `^`, NAND, NOT or a comparison, of integers or `bool`s, and `min`, `max`, `three_way` or a negation of integers
+- a cast from an integer or a `bool` to an integer, strict or truncating
 
 What is left out:
 
-- Everything else: other operators, casts, memory, calls, 128-bit integers, floats and atomics.
+- Everything else: the saturating operators and cast, rotations, bit counts and other operators on bits, memory, calls, 128-bit integers, floats and atomics.
 - A jump past more than 262,142 instructions, and a loop with more code than that. `compile` refuses both.
 - A proof that `compile` ends, as on x86.
 - A `Target` for RISC-V. The specs of functions still name x86-64's in places.

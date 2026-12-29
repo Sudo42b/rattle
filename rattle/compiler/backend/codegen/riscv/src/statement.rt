@@ -1,19 +1,24 @@
 //! The code of operands and expressions.
 
-ghost { from Rattle.mir.specs.Meaning use binary_op_of, int_ty_of, operand_of, rvalue_of, ty_of };
+ghost {
+    from Rattle.mir.specs.Meaning use
+        binary_op_of, int_ty_of, operand_of, rvalue_of, ty_of, unary_op_of
+};
 ghost { from Rattle.riscv_assembler.specs.Encoding use IsSupported };
-ghost { from Rattle.riscv_backend.specs.Emits use Emits, IsScalar, OnSome };
+ghost { from Rattle.riscv_backend.specs.Emits use Emits, IsScalar, OnSome, kind_of };
 ghost { use Rattle.riscv_refinement.specs.Code };
 ghost { from Rattle.riscv_refinement.specs.Convention use widened };
-ghost { from RattleLanguage.Syntax use int };
+ghost { from RattleLanguage.Syntax use cast, int };
 ghost { from RattleLanguage.Types use scalar };
 ghost { from std.Option use some };
 
 use crate::emit::{emit, load_constant, load_home};
-use mir::{BinaryOp, IntTy, Mode, Operand, Rvalue, Ty};
-use riscv_assembler::Instruction::{Addiw, Multiply, OpImm, Reg, Shift};
-use riscv_assembler::Register::{T0, T1, Zero};
-use riscv_assembler::{ImmOp, Instruction, MulOp, Op, Register, ShiftOp};
+use mir::{BinaryOp, IntTy, Mode, Operand, Rvalue, Ty, UnaryOp};
+use riscv_assembler::Instruction::{
+    Addiw, Div, Divw, Multiply, OpImm, Reg, RegWord, Rem, Remw, Shift,
+};
+use riscv_assembler::Register::{T0, T1, T2, Zero};
+use riscv_assembler::{ImmOp, Instruction, MulOp, Op, Register, ShiftOp, WordOp};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Scalar {
@@ -108,11 +113,11 @@ fn narrow(out: &mut Vec<u8>, own: IntTy)
 }
 
 /// Compares in the order of the type, since a word is widened with its sign.
-fn less(out: &mut Vec<u8>, own: IntTy, a: Register, b: Register)
-    ensures { Emits out.old (some [ Code.less (int_ty_of own) a b ]) out.new }
+fn less(out: &mut Vec<u8>, own: IntTy, d: Register, a: Register, b: Register)
+    ensures { Emits out.old (some [ Code.less (int_ty_of own) d a b ]) out.new }
 {
     let op = if own.is_signed() { Op::Slt } else { Op::Sltu };
-    emit(out, Reg(op, T0, a, b));
+    emit(out, Reg(op, d, a, b));
 }
 
 fn arithmetic(out: &mut Vec<u8>, own: IntTy, instruction: Instruction)
@@ -121,6 +126,58 @@ fn arithmetic(out: &mut Vec<u8>, own: IntTy, instruction: Instruction)
 {
     emit(out, instruction);
     narrow(out, own);
+}
+
+fn divide(out: &mut Vec<u8>, own: IntTy)
+    ensures {
+        Emits out.old (some (Code.divide (int_ty_of own) ∷ Code.narrow (int_ty_of own))) out.new
+    }
+{
+    let instruction = match own {
+        IntTy::U32 => Divw(true, T0, T0, T1),
+        _ => Div(!own.is_signed(), T0, T0, T1),
+    };
+    arithmetic(out, own, instruction);
+}
+
+fn leave_rest(out: &mut Vec<u8>, own: IntTy)
+    ensures {
+        Emits out.old (some (Code.leave_rest (int_ty_of own) ∷ Code.narrow (int_ty_of own))) out.new
+    }
+{
+    let instruction = match own {
+        IntTy::U32 => Remw(true, T0, T0, T1),
+        _ => Rem(!own.is_signed(), T0, T0, T1),
+    };
+    arithmetic(out, own, instruction);
+}
+
+fn shift_down(out: &mut Vec<u8>, own: IntTy)
+    ensures {
+        Emits out.old (some (Code.shift_down (int_ty_of own) ∷ Code.narrow (int_ty_of own))) out.new
+    }
+{
+    let instruction = match own {
+        IntTy::U32 => RegWord(WordOp::Srlw, T0, T0, T1),
+        _ => Reg(if own.is_signed() { Op::Sra } else { Op::Srl }, T0, T0, T1),
+    };
+    arithmetic(out, own, instruction);
+}
+
+fn mask_amount(out: &mut Vec<u8>, own: IntTy)
+    ensures { Emits out.old (some [ Code.mask_amount (int_ty_of own) ]) out.new }
+{
+    emit(out, OpImm(ImmOp::Andi, T1, T1, own.width() - 1));
+}
+
+/// Takes `t1` if `t2` is 1, and `t0` if it is 0.
+fn choose(out: &mut Vec<u8>)
+    ensures { Emits out.old (some Code.choose) out.new }
+{
+    emit(out, Reg(Op::Sub, T2, Zero, T2));
+    emit(out, Reg(Op::Sub, T1, T1, T0));
+    emit(out, Reg(Op::And, T1, T1, T2));
+    emit(out, Reg(Op::Add, T0, T0, T1));
 }
 
 fn operate(out: &mut Vec<u8>, op: BinaryOp, own: IntTy) -> Option<()>
@@ -149,17 +206,118 @@ fn operate(out: &mut Vec<u8>, op: BinaryOp, own: IntTy) -> Option<()>
             emit(out, Reg(Op::Sub, T0, T0, T1));
             emit(out, Reg(Op::Sltu, T0, Zero, T0));
         }
-        BinaryOp::Lt => less(out, own, T0, T1),
-        BinaryOp::Gt => less(out, own, T1, T0),
+        BinaryOp::Lt => less(out, own, T0, T0, T1),
+        BinaryOp::Gt => less(out, own, T0, T1, T0),
         BinaryOp::Le => {
-            less(out, own, T1, T0);
+            less(out, own, T0, T1, T0);
             emit(out, OpImm(ImmOp::Xori, T0, T0, 1));
         }
         BinaryOp::Ge => {
-            less(out, own, T0, T1);
+            less(out, own, T0, T0, T1);
             emit(out, OpImm(ImmOp::Xori, T0, T0, 1));
         }
+        BinaryOp::Div(Mode::Strict | Mode::Wrapping) => divide(out, own),
+        BinaryOp::Rem(Mode::Strict | Mode::Wrapping) => leave_rest(out, own),
+        BinaryOp::Min(Mode::Strict) => {
+            less(out, own, T2, T1, T0);
+            choose(out);
+        }
+        BinaryOp::Max(Mode::Strict) => {
+            less(out, own, T2, T0, T1);
+            choose(out);
+        }
+        BinaryOp::BitNand => {
+            emit(out, Reg(Op::And, T0, T0, T1));
+            arithmetic(out, own, OpImm(ImmOp::Xori, T0, T0, 4095));
+        }
+        BinaryOp::Shl(Mode::Strict | Mode::Wrapping) => {
+            mask_amount(out, own);
+            arithmetic(out, own, Reg(Op::Sll, T0, T0, T1));
+        }
+        BinaryOp::Shr(Mode::Strict | Mode::Wrapping) => {
+            mask_amount(out, own);
+            shift_down(out, own);
+        }
+        BinaryOp::ThreeWay => {
+            less(out, own, T2, T0, T1);
+            less(out, own, T0, T1, T0);
+            emit(out, Reg(Op::Sub, T0, T0, T2));
+        }
         _ => return None,
+    }
+    Some(())
+}
+
+fn operate_on(out: &mut Vec<u8>, op: BinaryOp, kind: Scalar) -> Option<()>
+    ensures {
+        OnSome result
+          (Emits out.old (Code.operate_on (binary_op_of op) (some (kind_of kind))) out.new)
+    }
+{
+    match kind {
+        Scalar::Int(own) => operate(out, op, own),
+        Scalar::Bool => match op {
+            BinaryOp::BitNand => {
+                emit(out, Reg(Op::And, T0, T0, T1));
+                emit(out, OpImm(ImmOp::Xori, T0, T0, 1));
+                Some(())
+            }
+            _ => operate(out, op, IntTy::U8),
+        },
+    }
+}
+
+fn operate_alone(out: &mut Vec<u8>, op: UnaryOp, kind: Scalar) -> Option<()>
+    ensures {
+        OnSome result
+          (Emits out.old (Code.operate_alone (unary_op_of op) (some (kind_of kind))) out.new)
+    }
+{
+    match (op, kind) {
+        (UnaryOp::Neg, Scalar::Int(own)) => arithmetic(out, own, Reg(Op::Sub, T0, Zero, T0)),
+        (UnaryOp::Not, Scalar::Int(own)) => {
+            arithmetic(out, own, OpImm(ImmOp::Xori, T0, T0, 4095));
+        }
+        (UnaryOp::Not, Scalar::Bool) => emit(out, OpImm(ImmOp::Xori, T0, T0, 1)),
+        (UnaryOp::Abs(Mode::Strict | Mode::Wrapping), Scalar::Int(own)) => {
+            emit(out, Shift(ShiftOp::Srai, T1, T0, 63));
+            emit(out, Reg(Op::Xor, T0, T0, T1));
+            arithmetic(out, own, Reg(Op::Sub, T0, T0, T1));
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+/// A wider type needs the number of a `u32`, whose word is sign-extended.
+fn cross(out: &mut Vec<u8>, from: IntTy, to: IntTy)
+    ensures { Emits out.old (some (Code.cross (int_ty_of from) (int_ty_of to))) out.new }
+{
+    match (from, to) {
+        (IntTy::U32, IntTy::U64 | IntTy::I64) => {
+            emit(out, Shift(ShiftOp::Slli, T0, T0, 32));
+            emit(out, Shift(ShiftOp::Srli, T0, T0, 32));
+        }
+        _ => {}
+    }
+}
+
+fn convert(out: &mut Vec<u8>, count: u32, from: Ty, to: Ty, source: Operand) -> Option<()>
+    requires { count ≤ 253 }
+    ensures {
+        OnSome result
+          (Emits out.old (Code.code_rvalue count (cast (ty_of from) (ty_of to) (operand_of source)))
+            out.new)
+    }
+{
+    let from = scalar_of(from)?;
+    let Scalar::Int(to) = scalar_of(to)? else {
+        return None;
+    };
+    load_operand(out, count, T0, source)?;
+    if let Scalar::Int(from) = from {
+        cross(out, from, to);
+        narrow(out, to);
     }
     Some(())
 }
@@ -172,12 +330,18 @@ pub(crate) fn compute(out: &mut Vec<u8>, count: u32, value: Rvalue<'_>) -> Optio
     match value {
         Rvalue::Operand(source) => load_operand(out, count, T0, source),
         Rvalue::Binary(op, ty, left, right) => {
-            let Scalar::Int(own) = scalar_of(ty)? else {
-                return None;
-            };
+            let kind = scalar_of(ty)?;
             load_operand(out, count, T0, left)?;
             load_operand(out, count, T1, right)?;
-            operate(out, op, own)
+            operate_on(out, op, kind)
+        }
+        Rvalue::Unary(op, ty, source) => {
+            let kind = scalar_of(ty)?;
+            load_operand(out, count, T0, source)?;
+            operate_alone(out, op, kind)
+        }
+        Rvalue::Cast(from, to, source) | Rvalue::TruncatingCast(from, to, source) => {
+            convert(out, count, from, to, source)
         }
         _ => None,
     }

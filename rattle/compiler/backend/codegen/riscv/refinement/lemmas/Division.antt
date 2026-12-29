@@ -1,0 +1,299 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Division in the model is MIR's, and so is the remainder.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.riscv_assembler.specs.Machine use on_words
+from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, wide
+from RattleIntegers.Integer use eqb_ℤ, magnitude, modulo, negative, negsuc, pos, ℤ, ◌%ℤ◌, ◌/ℤ◌
+from RattleLanguage.Syntax use IntTy, i128, i16, i32, i64, i8, u128, u16, u32, u64, u8
+from RattleLanguage.Value use fits, is_signed, to_bits, width
+from SailRV64.Bits use quot_round_zero, rem_round_zero, sign_extend, signed
+from SailRV64.Execute use div_value, rem_value
+from native.Bool use eqb
+use native.Int as Z
+from native.Int use neg_succ, of_nat
+use native.Nat
+from std.Bool use Bool, cond, false, not, true
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The model's integers are another type.
+abbrev pub model : ℤ → Z.ℤ
+model (pos n) = of_nat n
+model (negsuc n) = neg_succ n
+
+model_negative : (n : ℕ) → model (negative n) ≡ Z.neg (of_nat n)
+model_negative zero = omega Z.linear
+model_negative (suc n) = omega Z.linear
+
+pub signed_is : (ty : IntTy) (a : ℤ)
+    → is_short ty ≡ true
+    → is_signed ty ≡ true
+    → fits ty a ≡ true
+    → signed 64 (wide ty (to_bits ty a)) ≡ model a
+unfolding sign_extend signed
+signed_is i8 (pos n) _ _ x = grind Z.linear
+signed_is i8 (negsuc n) _ _ x = grind Z.linear
+signed_is i16 (pos n) _ _ x = grind Z.linear
+signed_is i16 (negsuc n) _ _ x = grind Z.linear
+signed_is i32 (pos n) _ _ x = grind Z.linear
+signed_is i32 (negsuc n) _ _ x = grind Z.linear
+signed_is i64 (pos n) _ _ x = grind Z.linear
+signed_is i64 (negsuc n) _ _ x = grind Z.linear
+signed_is _ _ short is_signed _ = absurd (cc only (short, is_signed))
+
+-- A number that is almost a word, as a word
+pub word_bits :
+    (a : ℤ) → magnitude a ≤ 2 ^ 63 → SailRV64.Bits.to_bits 64 (model a) ≡ modulo a (2 ^ 64)
+unfolding SailRV64.Bits.to_bits Z.computes
+word_bits (pos n) small = refl
+word_bits (negsuc n) small = grind_qf only small
+
+sign_zero : Z.sign (of_nat 0) ≡ of_nat 0
+sign_zero = Z.sign-zero
+
+sign_more : (n : ℕ) → Z.sign (of_nat (suc n)) ≡ Z.𝟙
+sign_more n = Z.sign_of_pos (omega Z.linear)
+
+sign_less : (n : ℕ) → Z.sign (neg_succ n) ≡ Z.neg Z.𝟙
+sign_less n = Z.sign_of_neg (omega Z.linear)
+
+size : (a : ℤ) → Z.nat_abs (model a) ≡ magnitude a
+size (pos n) = omega Z.linear
+size (negsuc n) = omega Z.linear
+
+quotient_is : (a b : ℤ) → quot_round_zero (model a) (model b) ≡ model (a /ℤ b)
+unfolding quot_round_zero
+quotient_is a b =
+    ap (λ n. Z.sign (model a) Z.* Z.sign (model b) Z.* of_nat n) (ap₂ ◌/◌ (size a) (size b))
+    ∙ go a b
+  where
+    go : (a b : ℤ)
+        → Z.sign (model a) Z.* Z.sign (model b) Z.* of_nat (magnitude a / magnitude b)
+          ≡ model (a /ℤ b)
+    go (pos zero) (pos n) = rw sign_zero (omega Z.linear)
+    go (pos zero) (negsuc n) = rw (sign_zero, model_negative (0 / suc n)) (omega Z.linear)
+    go (pos (suc m)) (pos zero) = rw (sign_more m, sign_zero) (omega Z.linear)
+    go (pos (suc m)) (pos (suc n)) = rw (sign_more m, sign_more n) (omega Z.linear)
+    go (pos (suc m)) (negsuc n) =
+        rw (sign_more m, sign_less n, model_negative (suc m / suc n)) (omega Z.linear)
+    go (negsuc m) (pos zero) =
+        rw (sign_less m, sign_zero, model_negative (suc m / 0), Z.mul-zero (Z.neg Z.𝟙))
+          (omega Z.linear)
+    go (negsuc m) (pos (suc n)) =
+        rw (sign_less m, sign_more n, model_negative (suc m / suc n), Z.mul-one (Z.neg Z.𝟙))
+          (omega Z.linear)
+    go (negsuc m) (negsuc n) =
+        rw (sign_less m, sign_less n, Z.neg-mul Z.𝟙 (Z.neg Z.𝟙), Z.one-mul (Z.neg Z.𝟙),
+            Z.neg-neg Z.𝟙)
+          (omega Z.linear)
+
+rest_is : (a b : ℤ) → rem_round_zero (model a) (model b) ≡ model (a %ℤ b)
+unfolding rem_round_zero
+rest_is a b = ap (λ n. Z.sign (model a) Z.* of_nat n) (ap₂ ◌%◌ (size a) (size b)) ∙ go a
+  where
+    go : (a : ℤ) → Z.sign (model a) Z.* of_nat (magnitude a % magnitude b) ≡ model (a %ℤ b)
+    go (pos zero) = rw sign_zero (omega Z.linear)
+    go (pos (suc m)) = rw (sign_more m) (omega Z.linear)
+    go (negsuc m) = rw (sign_less m, model_negative (suc m % magnitude b)) (omega Z.linear)
+
+magnitude_negative : (n : ℕ) → magnitude (negative n) ≡ n
+magnitude_negative zero = refl
+magnitude_negative (suc n) = refl
+
+pub bounded : (ty : IntTy) (a : ℤ)
+    → is_short ty ≡ true
+    → is_signed ty ≡ true
+    → fits ty a ≡ true
+    → magnitude a ≤ 2 ^ 63
+bounded i8 (pos n) _ _ x = grind_qf only x
+bounded i8 (negsuc n) _ _ x = grind_qf only x
+bounded i16 (pos n) _ _ x = grind_qf only x
+bounded i16 (negsuc n) _ _ x = grind_qf only x
+bounded i32 (pos n) _ _ x = grind_qf only x
+bounded i32 (negsuc n) _ _ x = grind_qf only x
+bounded i64 (pos n) _ _ x = grind_qf only x
+bounded i64 (negsuc n) _ _ x = grind_qf only x
+bounded _ _ short signed _ = absurd (cc only (short, signed))
+
+most_is :
+    (q : ℤ) → magnitude q ≤ 2 ^ 63 → Z.leb (of_nat (2 ^ 63)) (model q) ≡ true → q ≡ pos (2 ^ 63)
+most_is (pos n) small most = ap pos (omega (Z.linear, small, most))
+most_is (negsuc n) small most = absurd (omega (Z.linear, most))
+
+smaller : (a b : ℤ) → magnitude (a /ℤ b) ≤ magnitude a
+smaller (pos m) (pos n) = native.Nat.div-le_self m n
+smaller (pos m) (negsuc n) = rw (magnitude_negative (m / suc n)) (native.Nat.div-le_self m (suc n))
+smaller (negsuc m) (pos n) = rw (magnitude_negative (suc m / n)) (native.Nat.div-le_self (suc m) n)
+smaller (negsuc m) (negsuc n) = native.Nat.div-le_self (suc m) (suc n)
+
+smaller_rest : (a b : ℤ) → magnitude (a %ℤ b) ≤ magnitude a
+smaller_rest (pos m) b = native.Nat.mod-le m (magnitude b)
+smaller_rest (negsuc m) b =
+    rw (magnitude_negative (suc m % magnitude b)) (native.Nat.mod-le (suc m) (magnitude b))
+
+is_other : (b : ℤ) → eqb_ℤ b (pos 0) ≡ false → Z.eqb (model b) (of_nat 0) ≡ false
+is_other (pos n) differs = grind Z.linear
+is_other (negsuc n) differs = grind Z.linear
+
+-- The model takes care of the quotient 2 ^ 63 by itself, and gives the same bits.
+stops : (q : ℤ)
+    → magnitude q ≤ 2 ^ 63
+    → SailRV64.Bits.to_bits 64
+        (cond (Z.leb (of_nat (2 ^ 63)) (model q)) (Z.neg (of_nat (2 ^ 63))) (model q))
+      ≡ modulo q (2 ^ 64)
+stops q small = go (Z.leb (of_nat (2 ^ 63)) (model q)) refl
+  where
+    go : (b : Bool)
+        → Z.leb (of_nat (2 ^ 63)) (model q) ≡ b
+        → SailRV64.Bits.to_bits 64 (cond b (Z.neg (of_nat (2 ^ 63))) (model q)) ≡ modulo q (2 ^ 64)
+    go true most =
+        let is : q ≡ pos (2 ^ 63) = most_is q small most in
+        ap (SailRV64.Bits.to_bits 64) (omega Z.linear)
+        ∙ word_bits (negsuc (2 ^ 63 - 1)) omega
+        ∙ sym (ap (λ it. modulo it (2 ^ 64)) is)
+    go false _ = word_bits q small
+
+mod _ (ty : IntTy) (a b : ℤ) (short : is_short ty ≡ true) (fits_a : fits ty a ≡ true)
+    (fits_b : fits ty b ≡ true) (nonzero : eqb_ℤ b (pos 0) ≡ false) where
+  abbrev x : ℕ
+  x = wide ty (to_bits ty a)
+
+  abbrev y : ℕ
+  y = wide ty (to_bits ty b)
+
+  mod _ (signs : is_signed ty ≡ true) where
+    small : magnitude a ≤ 2 ^ 63
+    small = bounded ty a short signs fits_a
+
+    pub divides_signed : div_value 64 false x y ≡ modulo (a /ℤ b) (2 ^ 64)
+    unfolding div_value
+    divides_signed =
+        rw (signed_is ty a short signs fits_a, signed_is ty b short signs fits_b,
+            is_other b nonzero, quotient_is a b)
+          (stops (a /ℤ b) (omega (smaller a b, small)))
+
+    pub leaves_signed : rem_value 64 false x y ≡ modulo (a %ℤ b) (2 ^ 64)
+    unfolding rem_value
+    leaves_signed =
+        rw (signed_is ty a short signs fits_a, signed_is ty b short signs fits_b,
+            is_other b nonzero, rest_is a b)
+          (word_bits (a %ℤ b) (omega (smaller_rest a b, small)))
+
+-- A word whose low bits are those of the number, so `narrow` gives the number's word.
+abbrev pub IsLow : IntTy → (word : ℕ) → ℤ → Type 0
+IsLow ty word a = (word < 2 ^ 64) × (word % 2 ^ width ty ≡ to_bits ty a)
+
+pub low_of_modulo : (ty : IntTy) (a : ℤ) → is_short ty ≡ true → IsLow ty (modulo a (2 ^ 64)) a
+low_of_modulo u128 _ never = absurd (cc only never)
+low_of_modulo i128 _ never = absurd (cc only never)
+low_of_modulo _ (pos n) _ = (omega, omega)
+low_of_modulo _ (negsuc n) _ = (omega, omega)
+
+-- What an instruction computes from two widened operands, where that of `u32` works on the low half
+abbrev pub on_type : (ℕ → Bool → ℕ → ℕ → ℕ) → IntTy → ℕ → ℕ → ℕ
+on_type f u32 = on_words (f 32 true)
+on_type f ty = f 64 (not (is_signed ty))
+
+natural : (n width : ℕ) → SailRV64.Bits.to_bits width (of_nat n) ≡ n % 2 ^ width
+unfolding SailRV64.Bits.to_bits Z.computes
+natural n width = refl
+
+-- An operator of the model that is one of MIR's
+pub record Follows (f : ℕ → Bool → ℕ → ℕ → ℕ) (g : ℤ → ℤ → ℤ) (h : ℕ → ℕ → ℕ) : Type 0 where
+  pub signs : (ty : IntTy) (a b : ℤ)
+      → is_short ty ≡ true
+      → fits ty a ≡ true
+      → fits ty b ≡ true
+      → eqb_ℤ b (pos 0) ≡ false
+      → is_signed ty ≡ true
+      → f 64 false (wide ty (to_bits ty a)) (wide ty (to_bits ty b)) ≡ modulo (g a b) (2 ^ 64)
+  pub naturals : (width m n : ℕ) → eqb n 0 ≡ false → f width true m n ≡ h m n % 2 ^ width
+  pub is_natural : (m n : ℕ) → g (pos m) (pos n) ≡ pos (h m n)
+
+mod _ {f : ℕ → Bool → ℕ → ℕ → ℕ} {g : ℤ → ℤ → ℤ} {h : ℕ → ℕ → ℕ} (follows : Follows f g h) where
+  signed_low : (ty : IntTy) (a b : ℤ)
+      → is_short ty ≡ true
+      → fits ty a ≡ true
+      → fits ty b ≡ true
+      → eqb_ℤ b (pos 0) ≡ false
+      → is_signed ty ≡ true
+      → IsLow ty (f 64 false (wide ty (to_bits ty a)) (wide ty (to_bits ty b))) (g a b)
+  signed_low ty a b short x y other signs =
+      subst (λ w. IsLow ty w (g a b)) (sym (follows.signs ty a b short x y other signs))
+        (low_of_modulo ty (g a b) short)
+
+  natural_low : (ty : IntTy) (m n x y : ℕ)
+      → is_short ty ≡ true
+      → eqb n 0 ≡ false
+      → x ≡ m
+      → y ≡ n
+      → IsLow ty (f 64 true x y) (g (pos m) (pos n))
+  natural_low ty m n x y short other is_m is_n =
+      subst (λ w. IsLow ty w (g (pos m) (pos n)))
+        (sym (
+          ap₂ (f 64 true) is_m is_n
+          ∙ follows.naturals 64 m n other
+          ∙ ap (λ q. modulo q (2 ^ 64)) (sym (follows.is_natural m n))))
+        (low_of_modulo ty (g (pos m) (pos n)) short)
+
+  half_low : (m n x y : ℕ)
+      → eqb n 0 ≡ false
+      → x % 2 ^ 32 ≡ m
+      → y % 2 ^ 32 ≡ n
+      → IsLow u32 (on_words (f 32 true) x y) (g (pos m) (pos n))
+  unfolding sign_extend
+  half_low m n x y other is_m is_n =
+      rw (is_m, is_n, follows.naturals 32 m n other, follows.is_natural m n)
+        (grind only, grind only)
+
+  pub is_low : (ty : IntTy) (a b : ℤ)
+      → is_short ty ≡ true
+      → fits ty a ≡ true
+      → fits ty b ≡ true
+      → eqb_ℤ b (pos 0) ≡ false
+      → IsLow ty (on_type f ty (wide ty (to_bits ty a)) (wide ty (to_bits ty b))) (g a b)
+  unfolding sign_extend
+  is_low i8 a b short x y other = signed_low i8 a b short x y other refl
+  is_low i16 a b short x y other = signed_low i16 a b short x y other refl
+  is_low i32 a b short x y other = signed_low i32 a b short x y other refl
+  is_low i64 a b short x y other = signed_low i64 a b short x y other refl
+  is_low u8 (pos m) (pos n) short x y other =
+      natural_low u8 m n _ _ short (grind_qf only other) (grind only x) (grind only y)
+  is_low u16 (pos m) (pos n) short x y other =
+      natural_low u16 m n _ _ short (grind_qf only other) (grind only x) (grind only y)
+  is_low u64 (pos m) (pos n) short x y other =
+      natural_low u64 m n _ _ short (grind_qf only other) (grind only x) (grind only y)
+  is_low u32 (pos m) (pos n) short x y other =
+      half_low m n _ _ (grind_qf only other) (grind only x) (grind only y)
+  is_low u8 (negsuc _) _ _ never _ _ = absurd (grind_qf only never)
+  is_low u16 (negsuc _) _ _ never _ _ = absurd (grind_qf only never)
+  is_low u32 (negsuc _) _ _ never _ _ = absurd (grind_qf only never)
+  is_low u64 (negsuc _) _ _ never _ _ = absurd (grind_qf only never)
+  is_low u8 _ (negsuc _) _ _ never _ = absurd (grind_qf only never)
+  is_low u16 _ (negsuc _) _ _ never _ = absurd (grind_qf only never)
+  is_low u32 _ (negsuc _) _ _ never _ = absurd (grind_qf only never)
+  is_low u64 _ (negsuc _) _ _ never _ = absurd (grind_qf only never)
+  is_low u128 _ _ never _ _ _ = absurd (cc only never)
+  is_low i128 _ _ never _ _ _ = absurd (cc only never)
+
+pub divides : Follows div_value ◌/ℤ◌ ◌/◌
+unfolding div_value
+divides = record {
+  signs = λ ty a b short x y other signs. divides_signed ty a b short x y other signs;
+  naturals = λ width m n nonzero.
+      rw (is_other (pos n) (grind_qf only nonzero), quotient_is (pos m) (pos n))
+        (natural (m / n) width);
+  is_natural = λ _ _. refl;
+}
+
+pub leaves : Follows rem_value ◌%ℤ◌ ◌%◌
+unfolding rem_value
+leaves = record {
+  signs = λ ty a b short x y other signs. leaves_signed ty a b short x y other signs;
+  naturals = λ width m n nonzero.
+      rw (is_other (pos n) (grind_qf only nonzero), rest_is (pos m) (pos n))
+        (natural (m % n) width);
+  is_natural = λ _ _. refl;
+}

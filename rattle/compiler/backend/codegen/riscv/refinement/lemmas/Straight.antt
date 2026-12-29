@@ -1,0 +1,144 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Arithmetic with no jumps or memory runs from start to end, so what is left to prove of it is what
+-- word it computes.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.riscv_assembler.specs.Encoding use number
+from Rattle.riscv_assembler.specs.Instructions use
+    Addiw, Div, Divw, Instruction, OpImm, Reg, RegWord, Register, Rem, Remw, Shift
+from Rattle.riscv_assembler.specs.Machine use CanExecute, Core, access_of, destination, execute
+from Rattle.riscv_refinement.specs.Lemmas.Runs use
+    HasRest, HasRoom, InFrame, Runs, StaysIn, goes_on, is_scratch, sets
+from RattleFunction.Processor use Image
+from RattleLanguage.Bytes use Range, range
+from SailRV64.Bits use add_bits
+from native.Bool use eqb
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, some
+from std.Path use refl, subst, sym, ◌≡◌
+
+abbrev is_free : Register → Bool
+is_free d = is_scratch (number d) && not (eqb (number d) 2)
+
+-- Whether it only computes, in a scratch register
+abbrev pub is_plain : Instruction → Bool
+is_plain (OpImm _ d _ _) = is_free d
+is_plain (Shift _ d _ _) = is_free d
+is_plain (Reg _ d _ _) = is_free d
+is_plain (RegWord _ d _ _) = is_free d
+is_plain (Div _ d _ _) = is_free d
+is_plain (Rem _ d _ _) = is_free d
+is_plain (Divw _ d _ _) = is_free d
+is_plain (Remw _ d _ _) = is_free d
+is_plain (Addiw d _ _) = is_free d
+is_plain _ = false
+
+abbrev pub are_plain : List Instruction → Bool
+are_plain [] = true
+are_plain (i ∷ rest) = is_plain i && are_plain rest
+
+-- The state after all of them. None depends on where it is.
+abbrev pub finish : List Instruction → Core → Core
+finish [] s = s
+finish (i ∷ rest) s = finish rest (execute i 0 s)
+
+mod _ {start : Core} {low top : ℕ} {word : ℕ → Option ℕ} where
+  record IsPlain (mine : Range) (i : Instruction) (here : ℕ) (s : Core) : Type 0 where
+    can : CanExecute i here s
+    goes_on : destination i here s ≡ add_bits 64 here 4
+    stays : StaysIn mine (access_of i s)
+    is_same : execute i here s ≡ execute i 0 s
+    frame : InFrame start low top word (execute i here s)
+
+  plain : (mine : Range) (i : Instruction) (here : ℕ) (s : Core)
+      → is_plain i ≡ true
+      → InFrame start low top word s
+      → IsPlain mine i here s
+  plain mine (OpImm _ d _ _) here s is frame = record {
+    can = tt;
+    goes_on = refl;
+    stays = tt;
+    is_same = refl;
+    frame = (sets d _ is frame).0;
+  }
+  plain mine (Shift _ d _ _) here s is frame = record {
+    can = tt;
+    goes_on = refl;
+    stays = tt;
+    is_same = refl;
+    frame = (sets d _ is frame).0;
+  }
+  plain mine (Reg _ d _ _) here s is frame = record {
+    can = tt;
+    goes_on = refl;
+    stays = tt;
+    is_same = refl;
+    frame = (sets d _ is frame).0;
+  }
+  plain mine (RegWord _ d _ _) here s is frame = record {
+    can = tt;
+    goes_on = refl;
+    stays = tt;
+    is_same = refl;
+    frame = (sets d _ is frame).0;
+  }
+  plain mine (Div _ d _ _) here s is frame = record {
+    can = tt;
+    goes_on = refl;
+    stays = tt;
+    is_same = refl;
+    frame = (sets d _ is frame).0;
+  }
+  plain mine (Rem _ d _ _) here s is frame = record {
+    can = tt;
+    goes_on = refl;
+    stays = tt;
+    is_same = refl;
+    frame = (sets d _ is frame).0;
+  }
+  plain mine (Divw _ d _ _) here s is frame = record {
+    can = tt;
+    goes_on = refl;
+    stays = tt;
+    is_same = refl;
+    frame = (sets d _ is frame).0;
+  }
+  plain mine (Remw _ d _ _) here s is frame = record {
+    can = tt;
+    goes_on = refl;
+    stays = tt;
+    is_same = refl;
+    frame = (sets d _ is frame).0;
+  }
+  plain mine (Addiw d _ _) here s is frame = record {
+    can = tt;
+    goes_on = refl;
+    stays = tt;
+    is_same = refl;
+    frame = (sets d _ is frame).0;
+  }
+  plain _ _ _ _ never _ = absurd (cc only never)
+
+mod _ {image : Image} {over : ℕ}
+    {is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47}
+    {Goal : ℕ → Core → Type 0} {start : Core} {count low top : ℕ} (room : HasRoom count low top)
+    {word : ℕ → Option ℕ} where
+  pub runs_straight : (code rest : List Instruction) {here : ℕ} {s : Core}
+      → are_plain code ≡ true
+      → HasRest image over here (code ++ rest)
+      → InFrame start low top word s
+      → ((there : ℕ)
+          → HasRest image over there rest
+          → InFrame start low top word (finish code s)
+          → Runs image (range low (top - low)) Goal there (finish code s))
+      → Runs image (range low (top - low)) Goal here s
+  runs_straight [] rest _ has frame next = next _ has frame
+  runs_straight (i ∷ code) rest {here} {s} are has frame next =
+      let it = plain (range low (top - low)) i here s (grind_qf only are) frame in
+      goes_on image (range low (top - low)) is_low i (code ++ rest) has it.can it.goes_on it.stays
+        λ more. subst (Runs image (range low (top - low)) Goal (here + 4)) (sym it.is_same) (
+          runs_straight code rest (grind_qf only are) more
+            (subst (InFrame start low top word) it.is_same it.frame) next)

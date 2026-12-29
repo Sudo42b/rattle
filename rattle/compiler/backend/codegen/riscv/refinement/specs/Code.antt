@@ -5,13 +5,12 @@
 --
 -- Every local has a home of 8 bytes in the frame, at `8 * local` from `sp`. It holds the local's value
 -- as the convention passes it: widened to the whole word. Each statement loads what it reads into `t0`
--- and `t1`, and stores its result from `t0`.
+-- and `t1`, and stores its result from `t0`. An operator may use `t2` too.
 --
 -- A jump forward goes to a place that is known by the number of instructions after it. So each
 -- part's code depends on how many follow it in the function: a jump from there to where `target` are
--- left passes `below - target`. A
--- loop ends with a jump back over its body, whose code is known by then. No label is ever filled in
--- later.
+-- left passes `below - target`. A loop ends with a jump back over its body, whose code is known by
+-- then. No label is ever filled in later.
 --
 -- It covers functions with no generics, whose locals are integers of up to 64 bits or `bool`s, and
 -- whose body only assigns, branches, loops and returns. `Scalar` and `Plan` have the shape that they
@@ -21,18 +20,19 @@
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Rattle.riscv_assembler.specs.Instructions use
-    A0, Add, Addi, Addiw, And, Andi, Bits64, Bne, Branch, Instruction, Jal, Jalr, Load, Mul,
-    Multiply, OpImm, Or, Ra, Reg, Register, Shift, Slli, Slt, Sltiu, Sltu, Sp, Srai, Srli, Store,
-    Sub, T0, T1, Xor, Xori, Zero
+    A0, Add, Addi, Addiw, And, Andi, Bits64, Bne, Branch, Div, Divw, Instruction, Jal, Jalr, Load,
+    Mul, Multiply, OpImm, Or, Ra, Reg, RegWord, Register, Rem, Remw, Shift, Sll, Slli, Slt, Sltiu,
+    Sltu, Sp, Sra, Srai, Srl, Srli, Srlw, Store, Sub, T0, T1, T2, Xor, Xori, Zero
 from Rattle.riscv_refinement.specs.Convention use widened, word_register
 from RattleDenotation.Tables use builds_tables
 from RattleIeee.Float use Format
 from RattleLanguage.Options use all, bind, only_if
 from RattleLanguage.Syntax use
-    Arms, BinaryOp, Body, Function, Generics, IntTy, Local, Operand, Rvalue, Statement, Ty, add,
-    arm, assign, binary, bit_and, bit_or, bit_xor, block, constant, copy, eq, exit, float, ge, gt,
-    i128, i16, i32, i64, i8, int, isize, le, local_types, loop, lt, maybe_nan, mul, ne, operand,
-    otherwise, return, skip, strict, sub, switch, u128, u16, u32, u64, u8, unreachable, usize,
+    Arms, BinaryOp, Body, Function, Generics, IntTy, Local, Operand, Rvalue, Statement, Ty, UnaryOp,
+    abs, add, arm, assign, binary, bit_and, bit_nand, bit_or, bit_xor, block, cast, constant, copy,
+    div, eq, exit, float, ge, gt, i128, i16, i32, i64, i8, int, isize, le, local_types, loop, lt,
+    max, maybe_nan, min, mul, ne, neg, operand, otherwise, rem, return, shl, shr, skip, strict, sub,
+    switch, three_way, truncating_cast, u128, u16, u32, u64, u8, unary, unreachable, usize,
     wrapping, ◌⨾◌
 from RattleLanguage.Types use scalar
 from RattleLanguage.Value use is_signed, width
@@ -120,8 +120,33 @@ narrow _ = []
 -- proved.
 --
 -- A `u32` is sign-extended, which keeps the order of unsigned words.
-abbrev pub less : IntTy → (a b : Register) → Instruction
-less ty a b = Reg (cond (is_signed ty) Slt Sltu) T0 a b
+abbrev pub less : IntTy → (d a b : Register) → Instruction
+less ty d a b = Reg (cond (is_signed ty) Slt Sltu) d a b
+
+-- The other operators need the number of a `u32`, so they work on its low half.
+abbrev pub divide : IntTy → Instruction
+divide u32 = Divw true T0 T0 T1
+divide ty = Div (not (is_signed ty)) T0 T0 T1
+
+abbrev pub leave_rest : IntTy → Instruction
+leave_rest u32 = Remw true T0 T0 T1
+leave_rest ty = Rem (not (is_signed ty)) T0 T0 T1
+
+abbrev pub shift_down : IntTy → Instruction
+shift_down u32 = RegWord Srlw T0 T0 T1
+shift_down ty = Reg (cond (is_signed ty) Sra Srl) T0 T0 T1
+
+-- Every width is a power of two.
+abbrev pub mask_amount : IntTy → Instruction
+mask_amount ty = OpImm Andi T1 T1 (width ty - 1)
+
+-- The second operand if `t2` is 1, and the first if it is 0
+abbrev pub choose : List Instruction
+choose = [ Reg Sub T2 Zero T2, Reg Sub T1 T1 T0, Reg And T1 T1 T2, Reg Add T0 T0 T1 ]
+
+-- An exclusive or with -1
+abbrev pub flip : Instruction
+flip = OpImm Xori T0 T0 4095
 
 abbrev pub operate : BinaryOp → IntTy → Code
 operate (add strict) ty = some (Reg Add T0 T0 T1 ∷ narrow ty)
@@ -130,16 +155,56 @@ operate (sub strict) ty = some (Reg Sub T0 T0 T1 ∷ narrow ty)
 operate (sub wrapping) ty = some (Reg Sub T0 T0 T1 ∷ narrow ty)
 operate (mul strict) ty = some (Multiply Mul T0 T0 T1 ∷ narrow ty)
 operate (mul wrapping) ty = some (Multiply Mul T0 T0 T1 ∷ narrow ty)
+operate (div strict) ty = some (divide ty ∷ narrow ty)
+operate (div wrapping) ty = some (divide ty ∷ narrow ty)
+operate (rem strict) ty = some (leave_rest ty ∷ narrow ty)
+operate (rem wrapping) ty = some (leave_rest ty ∷ narrow ty)
+operate (min strict) ty = some (less ty T2 T1 T0 ∷ choose)
+operate (max strict) ty = some (less ty T2 T0 T1 ∷ choose)
 operate bit_and ty = some (Reg And T0 T0 T1 ∷ narrow ty)
 operate bit_or ty = some (Reg Or T0 T0 T1 ∷ narrow ty)
 operate bit_xor ty = some (Reg Xor T0 T0 T1 ∷ narrow ty)
+operate bit_nand ty = some (Reg And T0 T0 T1 ∷ flip ∷ narrow ty)
+operate (shl strict) ty = some (mask_amount ty ∷ Reg Sll T0 T0 T1 ∷ narrow ty)
+operate (shl wrapping) ty = some (mask_amount ty ∷ Reg Sll T0 T0 T1 ∷ narrow ty)
+operate (shr strict) ty = some (mask_amount ty ∷ shift_down ty ∷ narrow ty)
+operate (shr wrapping) ty = some (mask_amount ty ∷ shift_down ty ∷ narrow ty)
 operate eq _ = some [ Reg Sub T0 T0 T1, OpImm Sltiu T0 T0 1 ]
 operate ne _ = some [ Reg Sub T0 T0 T1, Reg Sltu T0 Zero T0 ]
-operate lt ty = some [ less ty T0 T1 ]
-operate gt ty = some [ less ty T1 T0 ]
-operate le ty = some [ less ty T1 T0, OpImm Xori T0 T0 1 ]
-operate ge ty = some [ less ty T0 T1, OpImm Xori T0 T0 1 ]
+operate lt ty = some [ less ty T0 T0 T1 ]
+operate gt ty = some [ less ty T0 T1 T0 ]
+operate le ty = some [ less ty T0 T1 T0, OpImm Xori T0 T0 1 ]
+operate ge ty = some [ less ty T0 T0 T1, OpImm Xori T0 T0 1 ]
+operate three_way ty = some [ less ty T2 T0 T1, less ty T0 T1 T0, Reg Sub T0 T0 T2 ]
 operate _ _ = Never
+
+-- A `bool` has the word of the `u8` 0 or 1, and all but one operator give the same for both.
+abbrev pub operate_on : BinaryOp → Option Scalar → Code
+operate_on op (some (an_int ty)) = operate op ty
+operate_on bit_nand (some a_bool) = some [ Reg And T0 T0 T1, OpImm Xori T0 T0 1 ]
+operate_on op (some a_bool) = operate op u8
+operate_on _ _ = Never
+
+abbrev pub operate_alone : UnaryOp → Option Scalar → Code
+operate_alone neg (some (an_int ty)) = some (Reg Sub T0 Zero T0 ∷ narrow ty)
+operate_alone UnaryOp.not (some (an_int ty)) = some (flip ∷ narrow ty)
+operate_alone UnaryOp.not (some a_bool) = some [ OpImm Xori T0 T0 1 ]
+operate_alone (abs strict) (some (an_int ty)) =
+    some (Shift Srai T1 T0 63 ∷ Reg Xor T0 T0 T1 ∷ Reg Sub T0 T0 T1 ∷ narrow ty)
+operate_alone (abs wrapping) (some (an_int ty)) =
+    some (Shift Srai T1 T0 63 ∷ Reg Xor T0 T0 T1 ∷ Reg Sub T0 T0 T1 ∷ narrow ty)
+operate_alone _ _ = Never
+
+-- A wider type needs the number of a `u32`, whose word is sign-extended.
+abbrev pub cross : (from to : IntTy) → List Instruction
+cross u32 u64 = [ Shift Slli T0 T0 32, Shift Srli T0 T0 32 ]
+cross u32 i64 = [ Shift Slli T0 T0 32, Shift Srli T0 T0 32 ]
+cross _ _ = []
+
+abbrev pub convert : (from to : Option Scalar) → Code
+convert (some a_bool) (some (an_int _)) = some []
+convert (some (an_int from)) (some (an_int to)) = some (cross from to ++ narrow to)
+convert _ _ = Never
 
 abbrev pub leave : (size : ℕ) → List Instruction
 leave size = [ OpImm Addi Sp Sp size, Jalr Zero Ra 0 ]
@@ -155,12 +220,18 @@ mod _ (count : ℕ) where  -- of the locals
 
   abbrev pub code_rvalue : Rvalue → Code
   code_rvalue (operand source) = load_operand T0 source
-  code_rvalue (binary op ty left right) = elim (scalar_of ty) [
-    | some (an_int own) ↦ bind (load_operand T0 left) λ first.
-        bind (load_operand T1 right)
-          λ second. bind (operate op own) λ rest. some (first ++ second ++ rest)
-    | _ ↦ Never
-  ]
+  code_rvalue (unary op ty source) =
+      bind (load_operand T0 source)
+        λ first. bind (operate_alone op (scalar_of ty)) λ rest. some (first ++ rest)
+  code_rvalue (binary op ty left right) = bind (load_operand T0 left) λ first.
+      bind (load_operand T1 right)
+        λ second. bind (operate_on op (scalar_of ty)) λ rest. some (first ++ second ++ rest)
+  code_rvalue (cast from to source) =
+      bind (load_operand T0 source)
+        λ first. bind (convert (scalar_of from) (scalar_of to)) λ rest. some (first ++ rest)
+  code_rvalue (truncating_cast from to source) =
+      bind (load_operand T0 source)
+        λ first. bind (convert (scalar_of from) (scalar_of to)) λ rest. some (first ++ rest)
   code_rvalue _ = Never
 
 -- ## Statements

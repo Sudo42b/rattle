@@ -3,22 +3,20 @@
 
 -- Integers as widened words, and what the instructions compute from them.
 
-from Prim.Native.Nat use
-    bit_and, bit_or, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
 from Rattle.riscv_refinement.specs.Convention use widened
-from RattleIntegers.Integer use
-    eqb_ℤ, leb_ℤ, ltb_ℤ, modulo, negative_part, negsuc, pos, positive_part, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
-from RattleIntegers.Proofs.Modulo use modulo-add, modulo-lt, modulo-mul, modulo-sub
+from RattleIntegers.Integer use eqb_ℤ, leb_ℤ, ltb_ℤ, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from RattleIntegers.Proofs.Modulo use modulo-add, modulo-mul, modulo-sub
 from RattleLanguage.Proofs.Value use to_bits-from_bits, to_bits-lt
 from RattleLanguage.Syntax use IntTy, Ty, i128, i16, i32, i64, i8, u128, u16, u32, u64, u8
 from RattleLanguage.Types use scalar
 from RattleLanguage.Value use Value, bool, fits, from_bits, int, is_signed, to_bits, width
 from SailRV64.Bits use
     add_bits, shift_left, shift_right, shift_right_arith, sign_extend, signed, signed_less, sub_bits
-from SailRV64.Execute use iop_value, mul_value, rop_value, sop_value
+from SailRV64.Execute use iop_value, mul_value
 use SailRV64.Syntax
 from native.Bits use bit_and-two-pow-sub-one
-from native.Bool use eqb, leb, ltb
+from native.Bool use eqb, ltb
 use native.Int as Z
 from native.Int use neg_succ, of_nat
 use native.Nat
@@ -96,7 +94,7 @@ signed_less_is a b small_a small_b =
     go false true h k = grind Z.linear
     go false false h k = grind Z.linear
 
-over : (m p : ℕ) → 0 < p → neg_succ m Z./ of_nat p ≡ neg_succ (m / p)
+pub over : (m p : ℕ) → 0 < p → neg_succ m Z./ of_nat p ≡ neg_succ (m / p)
 over m zero positive = absurd omega
 over m (suc p) _ = Z.neg_succ-div-of_nat m p
 
@@ -108,7 +106,7 @@ low_of_negative : (n : ℕ) → n < 2 ^ 64 → Z.up (neg_succ n Z.% of_nat (2 ^ 
 unfolding Z.computes
 low_of_negative n small = grind_qf only small
 
-arith : (count a : ℕ)
+pub arith : (count a : ℕ)
     → a < 2 ^ 64
     → 0 < 2 ^ count
     → shift_right_arith 64 a count

@@ -1,23 +1,26 @@
 -- How the promises of what each part emits come together.
 
 from Prim use cc, grind_qf, omega, rw
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use compare, suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.base.specs.Text use Bytes
-from Rattle.riscv_assembler.specs.Encoding use IsSupported, encode
+from Rattle.mir.specs.Meaning use binary_op_of
+from Rattle.mir.types use operator-BinaryOp as Mir-BinaryOp
+from Rattle.riscv_assembler.specs.Encoding use IsSupported, encode, number
 from Rattle.riscv_assembler.specs.Instructions use
     A0, A1, A2, A3, A4, A5, A6, A7, Addi, Instruction, OpImm, Register, T0
 from Rattle.riscv_backend.specs.Compiled use plan_of
 from Rattle.riscv_backend.specs.Emits use AreSupported, Emits, IsScalar, OnSome, bytes_of
 from Rattle.riscv_backend.types use statement-Scalar as Scalar
 from Rattle.riscv_refinement.specs.Code use
-    Code, Nest, an_int, code_body, code_of, code_rvalue, frame_size, has_code, load_operand,
-    operate, scalar_of, store_home, store_parameters
+    Code, Nest, Scalar as Kind, a_bool, code_body, code_of, code_rvalue, convert, frame_size,
+    has_code, load_operand, operate, operate_alone, operate_on, scalar_of, store_home,
+    store_parameters
 from Rattle.riscv_refinement.specs.Convention use word_register
 from RattleLanguage.Options use all
 from RattleLanguage.Syntax use
-    BinaryOp, Function, Generics, IntTy, Operand, Term, Ty, binary, local_types
+    BinaryOp, Function, Generics, Operand, Term, Ty, UnaryOp, binary, cast, local_types, u8, unary
 from RattleTables.Requests use Needs
-from native.Bool use leb
+from native.Bool use is_le, leb
 from native.List use get_elem?, length
 from std.Bool use Bool, false, true
 from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
@@ -95,15 +98,43 @@ on_some none _ _ = tt
 -- ## Expressions
 
 mod _ (count : ℕ) where
-  pub binary_code : (op : BinaryOp) (ty : Ty) (own : IntTy) (left right : Operand) {a b c d : Bytes}
-      → scalar_of ty ≡ some (an_int own)
+  pub binary_code : (op : BinaryOp) (ty : Ty) (kind : Kind) (left right : Operand) {a b c d : Bytes}
+      → scalar_of ty ≡ some kind
       → Emits a (load_operand count T0 left) b
       → Emits b (load_operand count Register.T1 right) c
-      → Emits c (operate op own) d
+      → Emits c (operate_on op (some kind)) d
       → Emits a (code_rvalue count (binary op ty left right)) d
-  binary_code op ty own left right is first second third =
+  binary_code op ty kind left right is first second third =
       rw (is, first.is_code, second.is_code, third.is_code)
         (both (both (known_code first) (known_code second)) (known_code third))
+
+  pub unary_code : (op : UnaryOp) (ty : Ty) (kind : Kind) (source : Operand) {a b c : Bytes}
+      → scalar_of ty ≡ some kind
+      → Emits a (load_operand count T0 source) b
+      → Emits b (operate_alone op (some kind)) c
+      → Emits a (code_rvalue count (unary op ty source)) c
+  unary_code op ty kind source is first second =
+      rw (is, first.is_code, second.is_code) (both (known_code first) (known_code second))
+
+  pub cast_code : (from to : Ty) (source : Operand) {one two : Kind} {a b c : Bytes}
+      → scalar_of from ≡ some one
+      → scalar_of to ≡ some two
+      → Emits a (load_operand count T0 source) b
+      → Emits b (convert (some one) (some two)) c
+      → Emits a (code_rvalue count (cast from to source)) c
+  cast_code from to source is_from is_to first second =
+      rw (is_from, is_to, first.is_code, second.is_code)
+        (both (known_code first) (known_code second))
+
+-- `bit_nand` alone has code of its own for a `bool`.
+pub on_bool : (op : Mir-BinaryOp)
+    → (op ≡ Mir-BinaryOp.BitNand → ⊥)
+    → operate_on (binary_op_of op) (some a_bool) ≡ operate (binary_op_of op) u8
+on_bool Mir-BinaryOp.BitNand other = absurd (other refl)
+on_bool _ _ = refl
+
+pub is_number : (r : Register) → is_le (compare (suc (number r)) 32) ≡ true
+is_number r = grind_qf
 
 -- ## Parameters
 

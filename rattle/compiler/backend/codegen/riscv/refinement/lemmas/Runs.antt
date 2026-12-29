@@ -6,7 +6,7 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.riscv_assembler.specs.Encoding use IsSupported, encode, number
 from Rattle.riscv_assembler.specs.Instructions use
-    Addi, Bits64, Instruction, Load, OpImm, Register, Shift, Slli, Sp, Store, Zero
+    Addi, Instruction, OpImm, Register, Shift, Slli, Sp, Zero
 from Rattle.riscv_assembler.specs.Machine use
     CanExecute, Core, access_of, destination, effective, execute, load, read, read_number, set,
     stored, write_number
@@ -187,7 +187,7 @@ mod _ (image : Image) {over : ℕ} (mine : Range)
 
 -- `sp` and the registers that statements compute in
 abbrev pub is_scratch : (number : ℕ) → Bool
-is_scratch n = eqb n 2 || eqb n 5 || eqb n 6 || eqb n 10
+is_scratch n = eqb n 2 || eqb n 5 || eqb n 6 || eqb n 7 || eqb n 10
 
 -- The state inside a function that started at `start`, with a frame from `low` up to `top`
 pub record InFrame (start : Core) (low top : ℕ) (word : (local : ℕ) → Option ℕ) (s : Core)

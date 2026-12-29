@@ -1,0 +1,190 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The result of an operator has a type that a word holds.
+
+use Prim.Native.Nat as N
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.riscv_assembler.specs.Instructions use Instruction
+from Rattle.riscv_refinement.specs.Code use Scalar, a_bool, an_int, operate
+from Rattle.riscv_refinement.specs.Lemmas.Operators use shifted
+from Rattle.riscv_refinement.specs.Lemmas.Shifts use floor_fits, rest_fits
+from Rattle.riscv_refinement.specs.Lemmas.Values use IsA, is_bool, is_int
+from Rattle.riscv_refinement.specs.Lemmas.Words use is_short
+from RattleDenotation.Context use gives
+from RattleDenotation.Expressions use gives_in
+from RattleIntegers.Integer use
+    eqb_ℤ, floor_div, leb_ℤ, ltb_ℤ, modulo, negsuc, pos, ℤ, ◌%ℤ◌, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌/ℤ◌
+from RattleLanguage.Operators use int_binary, is_shift, ordering, quotient, wrap
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use fits-from_bits, to_bits-lt
+from RattleLanguage.Syntax use
+    BinaryOp, IntTy, Mode, add, any_nan, bit_and, bit_nand, bit_or, bit_xor, div, eq, ge, gt, i8,
+    le, lt, max, min, mul, ne, rem, shl, shr, strict, sub, three_way, wrapping
+from RattleLanguage.Value use Value, bool, fits, from_bits, int, to_bits, width
+use native.Bits
+use native.Nat
+from std.Bool use Bool, cond, false, not, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, subst, ◌∙◌, ◌≡◌
+
+-- A mode that is only for floats leaves an integer's result undefined.
+pub settled : (mode : Mode) (kind : Scalar) (value : Value)
+    → IsA kind value
+    → (gives_in mode value ≡ none) ⊎ (gives_in mode value ≡ gives value)
+settled any_nan _ _ (is_bool _) = inl refl
+settled any_nan _ _ (is_int _ _ _) = inl refl
+settled _ _ _ _ = inr refl
+
+stays_low : (k : ℕ) (f : ℕ → ℕ → ℕ)
+    → ((k p q : ℕ) → f p q % 2 ^ k ≡ f (p % 2 ^ k) (q % 2 ^ k))
+    → (p q : ℕ) → p < 2 ^ k
+    → q < 2 ^ k
+    → f p q < 2 ^ k
+stays_low k f keeps p q p_low q_low =
+    subst (λ n. n < 2 ^ k)
+      (keeps k p q ∙ ap₂ f (native.Nat.mod-eq_of_lt p_low) (native.Nat.mod-eq_of_lt q_low))
+      (native.Nat.mod-lt (f p q) (native.Bits.two-pow-pos k))
+
+pub made_of : (own : IntTy) (bits : ℕ) (value : Value)
+    → is_short own ≡ true
+    → bits < 2 ^ width own
+    → some (int own (from_bits own bits)) ≡ some value
+    → (kind : Scalar) × IsA kind value
+made_of own bits value short less found = (an_int own,
+    subst (IsA (an_int own)) (some-injective (int own (from_bits own bits)) value found)
+      (is_int (from_bits own bits) short (fits-from_bits own bits less)))
+
+pub nonzero_found : (test : Bool) (found : Option Value) (value : Value)
+    → cond test none found ≡ some value
+    → found ≡ some value
+nonzero_found true _ value never = absurd (none-ne-some value never)
+nonzero_found false _ _ same = same
+
+rest_kind : (own : IntTy) (a b : ℤ) (mode : Mode) (value : Value)
+    → is_short own ≡ true
+    → fits own a ≡ true
+    → int_binary (rem mode) own a b ≡ some value
+    → (kind : Scalar) × IsA kind value
+rest_kind own a b mode value short fits_a found =
+    let (_, _, same) = bind_found (quotient mode own a b) (λ _. some (int own (a %ℤ b))) found in
+    (an_int own,
+      subst (IsA (an_int own)) (some-injective (int own (a %ℤ b)) value same)
+        (is_int (a %ℤ b) short (rest_fits own a b fits_a)))
+
+left_kind : (own : IntTy) (a b : ℤ) (mode : Mode) (value : Value)
+    → is_short own ≡ true
+    → int_binary (shl mode) own a b ≡ some value
+    → (kind : Scalar) × IsA kind value
+left_kind own a b mode value short found =
+    made_of own (to_bits own (a *ℤ pos (2 ^ modulo b (width own)))) value short (to_bits-lt own _)
+      (ap some (shifted mode own b (λ amount. wrap own (a *ℤ pos (2 ^ amount))) value short found))
+
+right_kind : (own : IntTy) (a b : ℤ) (mode : Mode) (value : Value)
+    → is_short own ≡ true
+    → fits own a ≡ true
+    → int_binary (shr mode) own a b ≡ some value
+    → (kind : Scalar) × IsA kind value
+right_kind own a b mode value short fits_a found = (an_int own,
+    subst (IsA (an_int own))
+      (shifted mode own b (λ amount. floor_div a (2 ^ amount)) value short found)
+      (is_int _ short (floor_fits own a (2 ^ modulo b (width own)) fits_a)))
+
+ordering_fits : (less more : Bool) → fits i8 (cond less (negsuc 0) (pos (cond more 1 0))) ≡ true
+ordering_fits true _ = refl
+ordering_fits false true = refl
+ordering_fits false false = refl
+
+either_fits : (own : IntTy) (test : Bool) (a b : ℤ)
+    → fits own a ≡ true
+    → fits own b ≡ true
+    → fits own (cond test a b) ≡ true
+either_fits _ true _ _ fits_a _ = fits_a
+either_fits _ false _ _ _ fits_b = fits_b
+
+-- What a binary operator on integers gives
+pub result_is : (op : BinaryOp) (own : IntTy) (a b : ℤ) (code : List Instruction) (value : Value)
+    → is_short own ≡ true
+    → fits own a ≡ true
+    → (is_shift op ≡ false → fits own b ≡ true)
+    → operate op own ≡ some code
+    → int_binary op own a b ≡ some value
+    → (kind : Scalar) × IsA kind value
+result_is (add strict) own a b _ value short _ _ _ found =
+    let it = only_if_found (fits own (a +ℤ b)) (int own (a +ℤ b)) found in
+    (an_int own, subst (IsA (an_int own)) it.1 (is_int (a +ℤ b) short (grind_qf only it.0)))
+result_is (add wrapping) own a b _ value short _ _ _ found =
+    made_of own (to_bits own (a +ℤ b)) value short (to_bits-lt own (a +ℤ b)) found
+result_is (sub strict) own a b _ value short _ _ _ found =
+    let it = only_if_found (fits own (a -ℤ b)) (int own (a -ℤ b)) found in
+    (an_int own, subst (IsA (an_int own)) it.1 (is_int (a -ℤ b) short (grind_qf only it.0)))
+result_is (sub wrapping) own a b _ value short _ _ _ found =
+    made_of own (to_bits own (a -ℤ b)) value short (to_bits-lt own (a -ℤ b)) found
+result_is (mul strict) own a b _ value short _ _ _ found =
+    let it = only_if_found (fits own (a *ℤ b)) (int own (a *ℤ b)) found in
+    (an_int own, subst (IsA (an_int own)) it.1 (is_int (a *ℤ b) short (grind_qf only it.0)))
+result_is (mul wrapping) own a b _ value short _ _ _ found =
+    made_of own (to_bits own (a *ℤ b)) value short (to_bits-lt own (a *ℤ b)) found
+result_is (div strict) own a b _ value short _ _ _ found =
+    let it =
+      only_if_found (fits own (a /ℤ b)) (int own (a /ℤ b))
+        (nonzero_found (eqb_ℤ b (pos 0)) _ value found) in
+    (an_int own, subst (IsA (an_int own)) it.1 (is_int (a /ℤ b) short (grind_qf only it.0)))
+result_is (div wrapping) own a b _ value short _ _ _ found =
+    made_of own (to_bits own (a /ℤ b)) value short (to_bits-lt own (a /ℤ b))
+      (nonzero_found (eqb_ℤ b (pos 0)) _ value found)
+result_is (rem strict) own a b _ value short fits_a _ _ found =
+    rest_kind own a b strict value short fits_a found
+result_is (rem wrapping) own a b _ value short fits_a _ _ found =
+    rest_kind own a b wrapping value short fits_a found
+result_is (min strict) own a b _ value short fits_a fits_b _ found = (an_int own,
+    subst (IsA (an_int own)) (some-injective (int own (cond (ltb_ℤ b a) b a)) value found)
+      (is_int _ short (either_fits own (ltb_ℤ b a) b a (fits_b refl) fits_a)))
+result_is (max strict) own a b _ value short fits_a fits_b _ found = (an_int own,
+    subst (IsA (an_int own)) (some-injective (int own (cond (ltb_ℤ a b) b a)) value found)
+      (is_int _ short (either_fits own (ltb_ℤ a b) b a (fits_b refl) fits_a)))
+result_is bit_nand own a b _ value short _ _ _ found =
+    made_of own (2 ^ width own - 1 - N.bit_and (to_bits own a) (to_bits own b)) value short
+      (omega (native.Bits.two-pow-pos (width own))) found
+result_is (shl strict) own a b _ value short _ _ _ found =
+    left_kind own a b strict value short found
+result_is (shl wrapping) own a b _ value short _ _ _ found =
+    left_kind own a b wrapping value short found
+result_is (shr strict) own a b _ value short fits_a _ _ found =
+    right_kind own a b strict value short fits_a found
+result_is (shr wrapping) own a b _ value short fits_a _ _ found =
+    right_kind own a b wrapping value short fits_a found
+result_is three_way own a b _ value _ _ _ _ found = (an_int i8,
+    subst (IsA (an_int i8)) (some-injective (int i8 (ordering a b)) value found)
+      (is_int (ordering a b) refl (ordering_fits (ltb_ℤ a b) (ltb_ℤ b a))))
+result_is bit_and own a b _ value short _ _ _ found =
+    made_of own (N.bit_and (to_bits own a) (to_bits own b)) value short
+      (stays_low (width own) N.bit_and native.Bits.bit_and-mod-two-pow (to_bits own a)
+        (to_bits own b) (to_bits-lt own a) (to_bits-lt own b))
+      found
+result_is bit_or own a b _ value short _ _ _ found =
+    made_of own (N.bit_or (to_bits own a) (to_bits own b)) value short
+      (stays_low (width own) N.bit_or native.Bits.bit_or-mod-two-pow (to_bits own a) (to_bits own b)
+        (to_bits-lt own a) (to_bits-lt own b))
+      found
+result_is bit_xor own a b _ value short _ _ _ found =
+    made_of own (N.bit_xor (to_bits own a) (to_bits own b)) value short
+      (stays_low (width own) N.bit_xor native.Bits.bit_xor-mod-two-pow (to_bits own a)
+        (to_bits own b) (to_bits-lt own a) (to_bits-lt own b))
+      found
+result_is eq own a b _ value _ _ _ _ found = (a_bool,
+    subst (IsA a_bool) (some-injective (bool (eqb_ℤ a b)) value found) (is_bool (eqb_ℤ a b)))
+result_is ne own a b _ value _ _ _ _ found = (a_bool,
+    subst (IsA a_bool) (some-injective (bool (not (eqb_ℤ a b))) value found)
+      (is_bool (not (eqb_ℤ a b))))
+result_is lt own a b _ value _ _ _ _ found = (a_bool,
+    subst (IsA a_bool) (some-injective (bool (ltb_ℤ a b)) value found) (is_bool (ltb_ℤ a b)))
+result_is gt own a b _ value _ _ _ _ found = (a_bool,
+    subst (IsA a_bool) (some-injective (bool (ltb_ℤ b a)) value found) (is_bool (ltb_ℤ b a)))
+result_is le own a b _ value _ _ _ _ found = (a_bool,
+    subst (IsA a_bool) (some-injective (bool (leb_ℤ a b)) value found) (is_bool (leb_ℤ a b)))
+result_is ge own a b _ value _ _ _ _ found = (a_bool,
+    subst (IsA a_bool) (some-injective (bool (leb_ℤ b a)) value found) (is_bool (leb_ℤ b a)))
+result_is _ _ _ _ code _ _ _ _ never _ = absurd (none-ne-some code never)

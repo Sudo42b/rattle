@@ -1,0 +1,301 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What shifts, complements, choices and casts leave in a word.
+
+from Prim.Native.Nat use bit_and, bit_xor, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.riscv_assembler.specs.Machine use low_word
+from Rattle.riscv_refinement.specs.Lemmas.Division use
+    IsLow, bounded, low_of_modulo, model, signed_is, word_bits
+use Rattle.riscv_refinement.specs.Lemmas.Words
+from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, wide
+from RattleIntegers.Integer use
+    floor_div, magnitude, modulo, neg_ℤ, negative, negative_part, negsuc, pos, positive_part, ℤ,
+    ◌%ℤ◌, ◌*ℤ◌
+from RattleIntegers.Proofs.Modulo use modulo-mul, modulo-neg
+from RattleLanguage.Proofs.Value use fits_iff
+from RattleLanguage.Syntax use IntTy, i128, i16, i32, i64, i8, u128, u16, u32, u64, u8
+from RattleLanguage.Value use fits, is_signed, to_bits, width
+from SailRV64.Bits use shift_left, shift_right, shift_right_arith, sign_extend, slice, sub_bits
+use native.Bits
+use native.Int as Z
+from native.Int use of_nat
+use native.Nat
+from std.Bool use cond, true
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Amounts
+
+masks : (ty : IntTy) (n : ℕ) → is_short ty ≡ true → bit_and n (width ty - 1) ≡ n % width ty
+masks u8 n _ = native.Bits.bit_and-two-pow-sub-one 3 n
+masks i8 n _ = native.Bits.bit_and-two-pow-sub-one 3 n
+masks u16 n _ = native.Bits.bit_and-two-pow-sub-one 4 n
+masks i16 n _ = native.Bits.bit_and-two-pow-sub-one 4 n
+masks u32 n _ = native.Bits.bit_and-two-pow-sub-one 5 n
+masks i32 n _ = native.Bits.bit_and-two-pow-sub-one 5 n
+masks u64 n _ = native.Bits.bit_and-two-pow-sub-one 6 n
+masks i64 n _ = native.Bits.bit_and-two-pow-sub-one 6 n
+masks u128 _ never = absurd (cc only never)
+masks i128 _ never = absurd (cc only never)
+
+of_word : (other : IntTy) (b : ℤ)
+    → is_short other ≡ true
+    → wide other (to_bits other b) % 64 ≡ modulo b 64
+unfolding sign_extend
+of_word u128 _ never = absurd (cc only never)
+of_word i128 _ never = absurd (cc only never)
+of_word _ (pos n) _ = grind
+of_word _ (negsuc n) _ = grind
+
+low : (ty other : IntTy) (b : ℤ)
+    → is_short ty ≡ true
+    → is_short other ≡ true
+    → wide other (to_bits other b) % width ty ≡ modulo b (width ty)
+low u128 _ _ never _ = absurd (cc only never)
+low i128 _ _ never _ = absurd (cc only never)
+low _ other (pos n) _ short = omega (of_word other (pos n) short)
+low _ other (negsuc n) _ short = omega (of_word other (negsuc n) short)
+
+-- The width of a type is a power of two, so the amount's low bits are enough.
+pub amount_is : (ty other : IntTy) (b : ℤ)
+    → is_short ty ≡ true
+    → is_short other ≡ true
+    → bit_and (wide other (to_bits other b)) (width ty - 1) ≡ modulo b (width ty)
+amount_is ty other b short short_other = masks ty _ short ∙ low ty other b short short_other
+
+pub amount_small : (ty : IntTy) (b : ℤ) → is_short ty ≡ true → modulo b (width ty) < width ty
+amount_small u128 _ never = absurd (cc only never)
+amount_small i128 _ never = absurd (cc only never)
+amount_small _ (pos n) _ = omega
+amount_small _ (negsuc n) _ = omega
+
+pub width_small : (ty : IntTy) → is_short ty ≡ true → width ty ≤ 64
+width_small u128 never = absurd (cc only never)
+width_small i128 never = absurd (cc only never)
+width_small _ _ = omega
+
+-- ## Shifts
+
+pub shifts_left : (ty : IntTy) (a : ℤ) (count : ℕ)
+    → is_short ty ≡ true
+    → count < 64
+    → IsLow ty (shift_left 64 (wide ty (to_bits ty a)) (slice count 0 6)) (a *ℤ pos (2 ^ count))
+unfolding shift_left
+shifts_left ty a count short small =
+    let positive = native.Bits.two-pow-pos (width ty) in
+    let same : count / 2 ^ 0 % 2 ^ 6 ≡ count = omega in
+    rw same (omega,
+      Words.low_of_word ty _ short
+        ∙ native.Nat.mul-mod _ (2 ^ count) (2 ^ width ty)
+        ∙ ap (λ p. p * (2 ^ count % 2 ^ width ty) % 2 ^ width ty) (Words.word_low ty short a a a)
+        ∙ sym (modulo-mul (2 ^ width ty) positive a (pos (2 ^ count))))
+
+-- What `shift_right` computes
+abbrev pub right_word : IntTy → (word count : ℕ) → ℕ
+right_word u32 word count = low_word (shift_right (word % 2 ^ 32) (slice (count % 2 ^ 32) 0 5))
+right_word ty word count =
+    cond (is_signed ty) (shift_right_arith 64 word (slice count 0 6))
+      (shift_right word (slice count 0 6))
+
+floors : (a : ℤ) (n : ℕ) → 0 < n → model a Z./ of_nat n ≡ model (floor_div a n)
+floors (pos m) n _ = sym (Z.of_nat-div m n)
+floors (negsuc m) n positive = Words.over m n positive
+
+floor_small : (a : ℤ) (n : ℕ) → magnitude (floor_div a n) ≤ magnitude a
+floor_small (pos m) n = native.Nat.div-le_self m n
+floor_small (negsuc m) n = omega (native.Nat.div-le_self m n)
+
+signed_right : (ty : IntTy) (a : ℤ) (count : ℕ)
+    → is_short ty ≡ true
+    → is_signed ty ≡ true
+    → fits ty a ≡ true
+    → count < 64
+    → IsLow ty
+        (shift_right_arith 64 (wide ty (to_bits ty a)) (slice count 0 6))
+        (floor_div a (2 ^ count))
+unfolding shift_right_arith
+signed_right ty a count short signs fits_a small =
+    let same : count / 2 ^ 0 % 2 ^ 6 ≡ count = omega in
+    subst (λ w. IsLow ty w (floor_div a (2 ^ count)))
+      (sym (
+        ap₂ (λ x k. SailRV64.Bits.to_bits 64 (x Z./ of_nat (2 ^ k)))
+          (signed_is ty a short signs fits_a) same
+        ∙ ap (SailRV64.Bits.to_bits 64) (floors a (2 ^ count) (native.Bits.two-pow-pos count))
+        ∙ word_bits (floor_div a (2 ^ count))
+            (omega (floor_small a (2 ^ count), bounded ty a short signs fits_a))))
+      (low_of_modulo ty (floor_div a (2 ^ count)) short)
+
+natural_right : (ty : IntTy) (m x count : ℕ)
+    → is_short ty ≡ true
+    → count < 64
+    → x ≡ m
+    → m < 2 ^ 64
+    → IsLow ty (shift_right x (slice count 0 6)) (pos (m / 2 ^ count))
+unfolding shift_right
+natural_right ty m x count short small is_m less =
+    let same : count / 2 ^ 0 % 2 ^ 6 ≡ count = omega in
+    rw (same, is_m) (omega (less, native.Nat.div-le_self m (2 ^ count)), refl)
+
+pub shifts_right : (ty : IntTy) (a : ℤ) (count : ℕ)
+    → is_short ty ≡ true
+    → fits ty a ≡ true
+    → count < width ty
+    → IsLow ty (right_word ty (wide ty (to_bits ty a)) count) (floor_div a (2 ^ count))
+unfolding sign_extend shift_right
+shifts_right i8 a count short x less = signed_right i8 a count short refl x omega
+shifts_right i16 a count short x less = signed_right i16 a count short refl x omega
+shifts_right i32 a count short x less = signed_right i32 a count short refl x omega
+shifts_right i64 a count short x less = signed_right i64 a count short refl x omega
+shifts_right u8 (pos m) count short x less =
+    natural_right u8 m _ count short omega (grind only x) (grind_qf only x)
+shifts_right u16 (pos m) count short x less =
+    natural_right u16 m _ count short omega (grind only x) (grind_qf only x)
+shifts_right u64 (pos m) count short x less =
+    natural_right u64 m _ count short omega (grind only x) (grind_qf only x)
+shifts_right u32 (pos m) count short x less =
+    let same : count % 2 ^ 32 / 2 ^ 0 % 2 ^ 5 ≡ count = omega in
+    let small : m < 2 ^ 32 = grind_qf only x in
+    let is_m : wide u32 (to_bits u32 (pos m)) % 2 ^ 32 ≡ m = grind only x in
+    let less = native.Nat.div-le_self m (2 ^ count) in
+    rw (same, is_m) (grind only (small, less), grind only (small, less))
+shifts_right u8 (negsuc _) _ _ never _ = absurd (grind_qf only never)
+shifts_right u16 (negsuc _) _ _ never _ = absurd (grind_qf only never)
+shifts_right u32 (negsuc _) _ _ never _ = absurd (grind_qf only never)
+shifts_right u64 (negsuc _) _ _ never _ = absurd (grind_qf only never)
+shifts_right u128 _ _ never _ _ = absurd (cc only never)
+shifts_right i128 _ _ never _ _ = absurd (cc only never)
+
+-- A number between 0 and one that fits also fits.
+pub fits_within : (ty : IntTy) (a b : ℤ)
+    → fits ty a ≡ true
+    → positive_part b ≤ positive_part a
+    → negative_part b ≤ negative_part a
+    → fits ty b ≡ true
+fits_within ty a b fits_a above below =
+    let it = (fits_iff ty a).0 fits_a in (fits_iff ty b).1 (omega (it, below), omega (it, above))
+
+pub floor_fits : (ty : IntTy) (a : ℤ) (n : ℕ) → fits ty a ≡ true → fits ty (floor_div a n) ≡ true
+floor_fits ty (pos m) n x =
+    fits_within ty (pos m) (pos (m / n)) x (native.Nat.div-le_self m n) omega
+floor_fits ty (negsuc m) n x =
+    fits_within ty (negsuc m) (negsuc (m / n)) x omega (omega (native.Nat.div-le_self m n))
+
+pub rest_fits : (ty : IntTy) (a b : ℤ) → fits ty a ≡ true → fits ty (a %ℤ b) ≡ true
+rest_fits ty (pos m) b x =
+    fits_within ty (pos m) (pos (m % magnitude b)) x (native.Nat.mod-le m (magnitude b)) omega
+rest_fits ty (negsuc m) b x =
+    fits_within ty (negsuc m) (negative (suc m % magnitude b)) x
+      (omega (parts (suc m % magnitude b)).0)
+      (omega ((parts (suc m % magnitude b)).1, native.Nat.mod-le (suc m) (magnitude b)))
+  where
+    parts : (n : ℕ) → (positive_part (negative n) ≡ 0) × (negative_part (negative n) ≡ n)
+    parts zero = (refl, refl)
+    parts (suc n) = (refl, refl)
+
+-- ## Complements
+
+-- A complement is an exclusive or with all the bits.
+pub flips : (n : ℕ) → n < 2 ^ 64 → bit_xor n (2 ^ 64 - 1) ≡ 2 ^ 64 - 1 - n
+flips n small =
+    let both : bit_and n (2 ^ 64 - 1) ≡ n =
+      native.Bits.bit_and-two-pow-sub-one 64 n ∙ native.Nat.mod-eq_of_lt small in
+    let sum : bit_xor n (2 ^ 64 - 1) + 2 * n ≡ n + (2 ^ 64 - 1) =
+      rw both at (native.Bits.bit_xor-add-bit_and n (2 ^ 64 - 1)) in
+    omega only (sum, small)
+
+pub low_flipped : (ty : IntTy) (n : ℕ)
+    → is_short ty ≡ true
+    → n < 2 ^ 64
+    → (2 ^ 64 - 1 - n) % 2 ^ width ty ≡ 2 ^ width ty - 1 - n % 2 ^ width ty
+low_flipped u128 _ never _ = absurd (cc only never)
+low_flipped i128 _ never _ = absurd (cc only never)
+low_flipped _ n _ small = omega
+
+-- ## Signs
+
+low_negated : (ty : IntTy) (n : ℕ)
+    → is_short ty ≡ true
+    → n < 2 ^ 64
+    → (2 ^ 64 + 0 - n) % 2 ^ 64 % 2 ^ width ty ≡ (2 ^ width ty - n % 2 ^ width ty) % 2 ^ width ty
+low_negated u128 _ never _ = absurd (cc only never)
+low_negated i128 _ never _ = absurd (cc only never)
+low_negated _ n _ small = omega
+
+pub negates : (ty : IntTy) (a : ℤ)
+    → is_short ty ≡ true
+    → IsLow ty (sub_bits 64 0 (wide ty (to_bits ty a))) (neg_ℤ a)
+unfolding sub_bits
+negates ty a short = (omega,
+    low_negated ty _ short (Words.word_small ty short a a a)
+      ∙ ap (λ p. (2 ^ width ty - p) % 2 ^ width ty) (Words.word_low ty short a a a)
+      ∙ sym (modulo-neg (2 ^ width ty) (native.Bits.two-pow-pos (width ty)) a))
+
+-- A signed word with all its bits flipped if it is negative, less that mask
+absolute : (a : ℤ) (x : ℕ)
+    → x ≡ modulo a (2 ^ 64)
+    → positive_part a < 2 ^ 63
+    → negative_part a ≤ 2 ^ 63
+    → sub_bits 64 (bit_xor x (shift_right_arith 64 x 63)) (shift_right_arith 64 x 63) ≡ magnitude a
+unfolding sub_bits
+absolute (pos n) x is above _ =
+    let word : x ≡ n = omega in
+    let mask : shift_right_arith 64 x 63 ≡ 0 =
+      Words.arith 63 x omega omega ∙ grind only (word, above) in
+    rw (mask, native.Bits.bit_xor-zero x) omega
+absolute (negsuc n) x is _ below =
+    let word : x ≡ 2 ^ 64 - 1 - n = omega in
+    let mask : shift_right_arith 64 x 63 ≡ 2 ^ 64 - 1 =
+      Words.arith 63 x omega omega ∙ grind only (word, below) in
+    rw (mask, flips x omega) omega
+
+signed_word : (ty : IntTy) (a : ℤ)
+    → is_short ty ≡ true
+    → is_signed ty ≡ true
+    → fits ty a ≡ true
+    → (wide ty (to_bits ty a) ≡ modulo a (2 ^ 64))
+      × (positive_part a < 2 ^ 63)
+      × (negative_part a ≤ 2 ^ 63)
+unfolding sign_extend
+signed_word i8 (pos n) _ _ x = (grind only x, grind_qf only x, omega)
+signed_word i8 (negsuc n) _ _ x = (grind only x, omega, grind_qf only x)
+signed_word i16 (pos n) _ _ x = (grind only x, grind_qf only x, omega)
+signed_word i16 (negsuc n) _ _ x = (grind only x, omega, grind_qf only x)
+signed_word i32 (pos n) _ _ x = (grind only x, grind_qf only x, omega)
+signed_word i32 (negsuc n) _ _ x = (grind only x, omega, grind_qf only x)
+signed_word i64 (pos n) _ _ x = (grind only x, grind_qf only x, omega)
+signed_word i64 (negsuc n) _ _ x = (grind only x, omega, grind_qf only x)
+signed_word _ _ short signs _ = absurd (cc only (short, signs))
+
+pub magnitudes : (ty : IntTy) (a : ℤ)
+    → is_short ty ≡ true
+    → is_signed ty ≡ true
+    → fits ty a ≡ true
+    → let x = wide ty (to_bits ty a) in
+      IsLow ty
+        (sub_bits 64 (bit_xor x (shift_right_arith 64 x 63)) (shift_right_arith 64 x 63))
+        (pos (magnitude a))
+magnitudes ty a short signs fits_a =
+    let it = signed_word ty a short signs fits_a in
+    subst (λ w. IsLow ty w (pos (magnitude a))) (sym (absolute a _ it.0 it.1 it.2))
+      (omega (bounded ty a short signs fits_a), refl)
+
+-- ## Casts
+
+-- A `u32` has a sign-extended word, and a wider type needs the number's own.
+abbrev pub crossed : (from to : IntTy) → ℕ → ℕ
+crossed u32 u64 word = shift_right (shift_left 64 word 32) 32
+crossed u32 i64 word = shift_right (shift_left 64 word 32) 32
+crossed _ _ word = word
+
+pub casts : (from to : IntTy) (a : ℤ)
+    → is_short from ≡ true
+    → is_short to ≡ true
+    → fits from a ≡ true
+    → IsLow to (crossed from to (wide from (to_bits from a))) a
+unfolding sign_extend shift_right shift_left
+casts u128 _ _ never _ _ = absurd (cc only never)
+casts i128 _ _ never _ _ = absurd (cc only never)
+casts _ u128 _ _ never _ = absurd (cc only never)
+casts _ i128 _ _ never _ = absurd (cc only never)
+casts _ _ (pos n) _ _ x = (grind only x, grind only x)
+casts _ _ (negsuc n) _ _ x = (grind only x, grind only x)

@@ -1,0 +1,449 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The words that the code of an operator computes, for the operators with no instruction of their own
+-- or with undefined operands.
+
+use Prim.Native.Nat as N
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.riscv_assembler.specs.Encoding use to_op
+from Rattle.riscv_assembler.specs.Instructions use
+    And, Instruction, OpImm, Reg, Shift, Sll, Slt, Sltu, Srai, Sub, T0, T1, T2, Xor, Xori, Zero
+from Rattle.riscv_assembler.specs.Machine use Core, execute, read
+from Rattle.riscv_refinement.specs.Code use
+    a_bool, choose, cross, divide, flip, leave_rest, less, mask_amount, narrow, operate_on,
+    shift_down
+from Rattle.riscv_refinement.specs.Lemmas.Division use IsLow, divides, is_low, leaves, on_type
+from Rattle.riscv_refinement.specs.Lemmas.Shifts use
+    amount_is, amount_small, casts, crossed, flips, low_flipped, magnitudes, negates, right_word,
+    shifts_left, shifts_right, width_small
+from Rattle.riscv_refinement.specs.Lemmas.Straight use are_plain, finish
+use Rattle.riscv_refinement.specs.Lemmas.Words
+from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, wide, word_of
+from RattleIntegers.Integer use
+    eqb_ℤ, floor_div, ltb_ℤ, magnitude, modulo, neg_ℤ, negsuc, pos, ℤ, ◌%ℤ◌, ◌*ℤ◌, ◌/ℤ◌
+from RattleLanguage.Operators use bitwise, bool_binary, ordering
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Value use to_bits-from_bits
+from RattleLanguage.Syntax use
+    BinaryOp, IntTy, bit_and, bit_nand, bit_or, bit_xor, eq, ge, gt, i128, i16, i32, i64, i8, le,
+    lt, ne, u128, u16, u32, u64, u8
+from RattleLanguage.Value use Value, bool, fits, from_bits, int, is_signed, to_bits, width
+from SailRV64.Bits use add_bits, shift_left, shift_right_arith, sign_extend, signed, sub_bits
+from SailRV64.Execute use div_value, iop_value, rem_value, rop_value, ropw_value, sop_value
+use SailRV64.Syntax
+use native.Bits
+from native.Bool use ltb
+from std.Bool use Bool, beq, cond, false, not, true, xor, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## `narrow`
+
+pub narrow_is_plain : (own : IntTy) → are_plain (narrow own) ≡ true
+narrow_is_plain u8 = refl
+narrow_is_plain _ = refl
+
+narrowed : (own : IntTy) (s : Core)
+    → is_short own ≡ true
+    → read T0 s < 2 ^ 64
+    → read T0 (finish (narrow own) s) ≡ wide own (read T0 s)
+unfolding sop_value iop_value sign_extend
+narrowed u8 s _ small = Words.by_and (read T0 s) small
+narrowed u16 s _ small = Words.by_shifts (read T0 s) small
+narrowed i8 s _ small = Words.by_arith_8 (read T0 s) small
+narrowed i16 s _ small = Words.by_arith_16 (read T0 s) small
+narrowed u32 s _ small = Words.by_addiw (read T0 s) small
+narrowed i32 s _ small = Words.by_addiw (read T0 s) small
+narrowed u64 s _ _ = refl
+narrowed i64 s _ _ = refl
+narrowed u128 _ never _ = absurd (cc only never)
+narrowed i128 _ never _ = absurd (cc only never)
+
+-- `narrow` makes the number's word of one with the same low bits.
+pub narrows_to : (own : IntTy) (s : Core) (word : ℕ) (a : ℤ)
+    → is_short own ≡ true
+    → read T0 s ≡ word
+    → IsLow own word a
+    → read T0 (finish (narrow own) s) ≡ word_of (int own a)
+narrows_to own s word a short is it =
+    narrowed own s short (subst (λ n. n < 2 ^ 64) (sym is) it.0)
+    ∙ ap (wide own) is
+    ∙ Words.wide_from_low own word a short it.0 it.1
+
+complemented : (own : IntTy) (n m : ℕ)
+    → is_short own ≡ true
+    → n < 2 ^ 64
+    → n % 2 ^ width own ≡ m
+    → IsLow own (N.bit_xor n (2 ^ 64 - 1)) (from_bits own (2 ^ width own - 1 - m))
+complemented own n m short small is =
+    subst (λ w. IsLow own w (from_bits own (2 ^ width own - 1 - m))) (sym (flips n small)) (omega,
+        low_flipped own n short small
+          ∙ ap (λ k. 2 ^ width own - 1 - k) is
+          ∙ sym (
+              to_bits-from_bits own (2 ^ width own - 1 - m)
+                (omega (native.Bits.two-pow-pos (width own)))))
+
+-- ## Choices
+
+chosen : (test : Bool) (x y : ℕ)
+    → x < 2 ^ 64
+    → y < 2 ^ 64
+    → add_bits 64 x (N.bit_and (sub_bits 64 y x) (sub_bits 64 0 (cond test 1 0))) ≡ cond test y x
+unfolding add_bits sub_bits
+chosen true x y small_x small_y =
+    ap (λ n. (x + n) % 2 ^ 64) (native.Bits.bit_and-two-pow-sub-one 64 ((2 ^ 64 + y - x) % 2 ^ 64))
+    ∙ omega
+chosen false x y small_x small_y =
+    ap (λ n. (x + n) % 2 ^ 64) (native.Bits.bit_and-zero ((2 ^ 64 + y - x) % 2 ^ 64)) ∙ omega
+
+mod _ (own : IntTy) (short : is_short own ≡ true) (a b : ℤ) (fits_a : fits own a ≡ true)
+    (fits_b : fits own b ≡ true) where
+  pub less_word :
+      rop_value
+        (to_op (cond (is_signed own) Slt Sltu))
+        (wide own (to_bits own a))
+        (wide own (to_bits own b))
+      ≡ cond (ltb_ℤ a b) 1 0
+  unfolding rop_value
+  less_word = go (is_signed own) refl
+    where
+      go : (signed : Bool)
+          → is_signed own ≡ signed
+          → rop_value
+              (to_op (cond signed Slt Sltu))
+              (wide own (to_bits own a))
+              (wide own (to_bits own b))
+            ≡ cond (ltb_ℤ a b) 1 0
+      go true is = ap (λ it. cond it 1 0) (Words.less-signed own a b short is fits_a fits_b)
+      go false is = ap (λ it. cond it 1 0) (Words.less-unsigned own a b short is fits_a fits_b)
+
+picks : (own : IntTy) (test : Bool) (a b : ℤ)
+    → cond test (wide own (to_bits own b)) (wide own (to_bits own a))
+      ≡ word_of (int own (cond test b a))
+picks own true a b = refl
+picks own false a b = refl
+
+ordered : (a b : ℤ)
+    → sub_bits 64 (cond (ltb_ℤ b a) 1 0) (cond (ltb_ℤ a b) 1 0) ≡ word_of (int i8 (ordering a b))
+unfolding sub_bits sign_extend
+ordered a b = go (ltb_ℤ a b) (ltb_ℤ b a) refl refl
+  where
+    go : (p q : Bool)
+        → ltb_ℤ a b ≡ p
+        → ltb_ℤ b a ≡ q
+        → sub_bits 64 (cond q 1 0) (cond p 1 0)
+          ≡ word_of (int i8 (cond p (negsuc 0) (pos (cond q 1 0))))
+    go true true less more = absurd (grind only (less, more))
+    go true false _ _ = refl
+    go false true _ _ = refl
+    go false false _ _ = refl
+
+pub divide_is_plain : (own : IntTy) → are_plain (divide own ∷ narrow own) ≡ true
+divide_is_plain u32 = refl
+divide_is_plain own = narrow_is_plain own
+
+pub rest_is_plain : (own : IntTy) → are_plain (leave_rest own ∷ narrow own) ≡ true
+rest_is_plain u32 = refl
+rest_is_plain own = narrow_is_plain own
+
+pub right_is_plain :
+    (own : IntTy) → are_plain (mask_amount own ∷ shift_down own ∷ narrow own) ≡ true
+right_is_plain u32 = refl
+right_is_plain own = narrow_is_plain own
+
+-- What an instruction of `divide`, `leave_rest` or `shift_down` computes
+divide_is : (own : IntTy) (s : Core)
+    → read T0 (execute (divide own) 0 s) ≡ on_type div_value own (read T0 s) (read T1 s)
+divide_is u32 s = refl
+divide_is _ s = refl
+
+rest_is : (own : IntTy) (s : Core)
+    → read T0 (execute (leave_rest own) 0 s) ≡ on_type rem_value own (read T0 s) (read T1 s)
+rest_is u32 s = refl
+rest_is _ s = refl
+
+right_is : (own : IntTy) (s : Core)
+    → read T0 (execute (shift_down own) 0 s) ≡ right_word own (read T0 s) (read T1 s)
+unfolding rop_value ropw_value
+right_is u32 s = refl
+right_is _ s = refl
+
+masks : (own : IntTy) (n : ℕ)
+    → is_short own ≡ true
+    → iop_value SailRV64.Syntax.ANDI n (sign_extend 12 64 (width own - 1))
+      ≡ N.bit_and n (width own - 1)
+unfolding iop_value sign_extend
+masks u128 _ never = absurd (cc only never)
+masks i128 _ never = absurd (cc only never)
+masks _ _ _ = refl
+
+mod _ (own : IntTy) (short : is_short own ≡ true) (a : ℤ) (fits_a : fits own a ≡ true) (s : Core)
+    (is_x : read T0 s ≡ wide own (to_bits own a)) where
+  small_x : wide own (to_bits own a) < 2 ^ 64
+  small_x = Words.word_small own short a a a
+
+  low_x : wide own (to_bits own a) % 2 ^ width own ≡ to_bits own a
+  low_x = Words.word_low own short a a a
+
+  mod _ (b : ℤ) (fits_b : fits own b ≡ true) (is_y : read T1 s ≡ wide own (to_bits own b)) where
+    small_y : wide own (to_bits own b) < 2 ^ 64
+    small_y = Words.word_small own short a b b
+
+    pub quotient_result :
+        eqb_ℤ b (pos 0) ≡ false
+        → read T0 (finish (divide own ∷ narrow own) s) ≡ word_of (int own (a /ℤ b))
+    quotient_result nonzero =
+        narrows_to own (execute (divide own) 0 s) _ (a /ℤ b) short
+          (divide_is own s ∙ ap₂ (on_type div_value own) is_x is_y)
+          (is_low divides own a b short fits_a fits_b nonzero)
+
+    pub rest_result :
+        eqb_ℤ b (pos 0) ≡ false
+        → read T0 (finish (leave_rest own ∷ narrow own) s) ≡ word_of (int own (a %ℤ b))
+    rest_result nonzero =
+        narrows_to own (execute (leave_rest own) 0 s) _ (a %ℤ b) short
+          (rest_is own s ∙ ap₂ (on_type rem_value own) is_x is_y)
+          (is_low leaves own a b short fits_a fits_b nonzero)
+
+    pub least_result :
+        read T0 (finish (less own T2 T1 T0 ∷ choose) s) ≡ word_of (int own (cond (ltb_ℤ b a) b a))
+    unfolding rop_value
+    least_result =
+        ap₂
+          (λ p q. add_bits 64 p (
+            N.bit_and (sub_bits 64 q p)
+              (sub_bits 64 0 (rop_value (to_op (cond (is_signed own) Slt Sltu)) q p))))
+          is_x is_y
+        ∙ ap
+            (λ it. add_bits 64 (wide own (to_bits own a)) (
+              N.bit_and (sub_bits 64 (wide own (to_bits own b)) (wide own (to_bits own a)))
+                (sub_bits 64 0 it)))
+            (less_word own short b a fits_b fits_a)
+        ∙ chosen (ltb_ℤ b a) _ _ small_x small_y
+        ∙ picks own (ltb_ℤ b a) a b
+
+    pub most_result :
+        read T0 (finish (less own T2 T0 T1 ∷ choose) s) ≡ word_of (int own (cond (ltb_ℤ a b) b a))
+    unfolding rop_value
+    most_result =
+        ap₂
+          (λ p q. add_bits 64 p (
+            N.bit_and (sub_bits 64 q p)
+              (sub_bits 64 0 (rop_value (to_op (cond (is_signed own) Slt Sltu)) p q))))
+          is_x is_y
+        ∙ ap
+            (λ it. add_bits 64 (wide own (to_bits own a)) (
+              N.bit_and (sub_bits 64 (wide own (to_bits own b)) (wide own (to_bits own a)))
+                (sub_bits 64 0 it)))
+            (less_word own short a b fits_a fits_b)
+        ∙ chosen (ltb_ℤ a b) _ _ small_x small_y
+        ∙ picks own (ltb_ℤ a b) a b
+
+    pub order_result :
+        read T0 (finish [ less own T2 T0 T1, less own T0 T1 T0, Reg Sub T0 T0 T2 ] s)
+        ≡ word_of (int i8 (ordering a b))
+    unfolding rop_value
+    order_result =
+        let test = to_op (cond (is_signed own) Slt Sltu) in
+        ap₂ (λ p q. sub_bits 64 (rop_value test q p) (rop_value test p q)) is_x is_y
+        ∙ ap₂ (sub_bits 64) (less_word own short b a fits_b fits_a)
+            (less_word own short a b fits_a fits_b)
+        ∙ ordered a b
+
+    pub nand_result :
+        read T0 (finish (Reg And T0 T0 T1 ∷ flip ∷ narrow own) s)
+        ≡ word_of (int own (bitwise (λ p q. 2 ^ width own - 1 - N.bit_and p q) own a b))
+    unfolding rop_value iop_value sign_extend
+    nand_result =
+        let x = wide own (to_bits own a) in
+        let y = wide own (to_bits own b) in
+        narrows_to own (finish [ Reg And T0 T0 T1, flip ] s)
+          (N.bit_xor (N.bit_and x y) (2 ^ 64 - 1)) _ short
+          (ap₂ (λ p q. N.bit_xor (N.bit_and p q) (2 ^ 64 - 1)) is_x is_y)
+          (complemented own (N.bit_and x y) (N.bit_and (to_bits own a) (to_bits own b)) short
+            (omega (native.Bits.bit_and-le_left x y, small_x))
+            (native.Bits.bit_and-mod-two-pow (width own) x y ∙ ap₂ N.bit_and low_x low_y))
+      where
+        low_y : wide own (to_bits own b) % 2 ^ width own ≡ to_bits own b
+        low_y = Words.word_low own short a b b
+
+  -- A shift's amount may have another type.
+  mod _ (other : IntTy) (short_other : is_short other ≡ true) (b : ℤ)
+      (is_y : read T1 s ≡ wide other (to_bits other b)) where
+    masked : Core
+    masked = execute (mask_amount own) 0 s
+
+    amount : read T1 (execute (mask_amount own) 0 s) ≡ modulo b (width own)
+    amount =
+        ap (λ n. iop_value SailRV64.Syntax.ANDI n (sign_extend 12 64 (width own - 1))) is_y
+        ∙ masks own _ short
+        ∙ amount_is own other b short short_other
+
+    pub left_result :
+        read T0 (finish (mask_amount own ∷ Reg Sll T0 T0 T1 ∷ narrow own) s)
+        ≡ word_of (int own (a *ℤ pos (2 ^ modulo b (width own))))
+    unfolding rop_value
+    left_result =
+        narrows_to own (finish [ mask_amount own, Reg Sll T0 T0 T1 ] s) _ _ short
+          (ap₂ (λ p q. shift_left 64 p (SailRV64.Bits.slice q 0 6)) is_x amount)
+          (shifts_left own a (modulo b (width own)) short
+            (omega (amount_small own b short, width_small own short)))
+
+    pub right_result :
+        read T0 (finish (mask_amount own ∷ shift_down own ∷ narrow own) s)
+        ≡ word_of (int own (floor_div a (2 ^ modulo b (width own))))
+    right_result =
+        narrows_to own (finish [ mask_amount own, shift_down own ] s) _ _ short
+          (right_is own (execute (mask_amount own) 0 s) ∙ ap₂ (right_word own) is_x amount)
+          (shifts_right own a (modulo b (width own)) short fits_a (amount_small own b short))
+
+  pub negated_result :
+      read T0 (finish (Reg Sub T0 Zero T0 ∷ narrow own) s) ≡ word_of (int own (neg_ℤ a))
+  unfolding rop_value
+  negated_result =
+      narrows_to own (finish [ Reg Sub T0 Zero T0 ] s) _ (neg_ℤ a) short (ap (sub_bits 64 0) is_x)
+        (negates own a short)
+
+  pub flipped_result :
+      read T0 (finish (flip ∷ narrow own) s)
+      ≡ word_of (int own (from_bits own (2 ^ width own - 1 - to_bits own a)))
+  unfolding iop_value sign_extend
+  flipped_result =
+      narrows_to own (finish [ flip ] s) _ _ short (ap (λ p. N.bit_xor p (2 ^ 64 - 1)) is_x)
+        (complemented own _ (to_bits own a) short small_x low_x)
+
+  pub magnitude_result :
+      is_signed own ≡ true
+      → read T0 (finish (Shift Srai T1 T0 63 ∷ Reg Xor T0 T0 T1 ∷ Reg Sub T0 T0 T1 ∷ narrow own) s)
+        ≡ word_of (int own (pos (magnitude a)))
+  unfolding rop_value sop_value
+  magnitude_result signs =
+      let x = wide own (to_bits own a) in
+      narrows_to own (finish [ Shift Srai T1 T0 63, Reg Xor T0 T0 T1, Reg Sub T0 T0 T1 ] s)
+        (sub_bits 64 (N.bit_xor x (shift_right_arith 64 x 63)) (shift_right_arith 64 x 63))
+        (pos (magnitude a)) short
+        (ap (λ p. sub_bits 64 (N.bit_xor p (shift_right_arith 64 p 63)) (shift_right_arith 64 p 63))
+          is_x)
+        (magnitudes own a short signs fits_a)
+
+-- ## Casts
+
+crossing :
+    (from to : IntTy) (s : Core) → read T0 (finish (cross from to) s) ≡ crossed from to (read T0 s)
+unfolding sop_value
+crossing u32 u64 s = refl
+crossing u32 i64 s = refl
+crossing _ _ s = refl
+
+finish_both : (first second : List Instruction) (s : Core)
+    → finish (first ++ second) s ≡ finish second (finish first s)
+finish_both [] second s = refl
+finish_both (i ∷ first) second s = finish_both first second (execute i 0 s)
+
+pub cast_is_plain : (from to : IntTy) → are_plain (cross from to ++ narrow to) ≡ true
+cast_is_plain u32 u64 = refl
+cast_is_plain u32 i64 = refl
+cast_is_plain _ to = narrow_is_plain to
+
+pub cast_result : (from to : IntTy) (a : ℤ) (s : Core)
+    → is_short from ≡ true
+    → is_short to ≡ true
+    → fits from a ≡ true
+    → read T0 s ≡ wide from (to_bits from a)
+    → read T0 (finish (cross from to ++ narrow to) s) ≡ word_of (int to a)
+cast_result from to a s short short_to fits_a is_x =
+    ap (read T0) (finish_both (cross from to) (narrow to) s)
+    ∙ narrows_to to (finish (cross from to) s) _ a short_to
+        (crossing from to s ∙ ap (crossed from to) is_x) (casts from to a short short_to fits_a)
+
+-- ## `bool`s
+
+both_ways : (f : ℕ → ℕ → ℕ) (g : Bool → Bool → Bool)
+    → f 1 1 ≡ cond (g true true) 1 0
+    → f 1 0 ≡ cond (g true false) 1 0
+    → f 0 1 ≡ cond (g false true) 1 0
+    → f 0 0 ≡ cond (g false false) 1 0
+    → (a b : Bool) → f (cond a 1 0) (cond b 1 0) ≡ cond (g a b) 1 0
+both_ways _ _ same _ _ _ true true = same
+both_ways _ _ _ same _ _ true false = same
+both_ways _ _ _ _ same _ false true = same
+both_ways _ _ _ _ _ same false false = same
+
+mod _ (a b : Bool) (value : Value) (code : List Instruction) (s : Core)
+    (is_x : read T0 s ≡ cond a 1 0) (is_y : read T1 s ≡ cond b 1 0) where
+  abbrev IsResult : Type 0
+  IsResult = (are_plain code ≡ true) × (read T0 (finish code s) ≡ word_of value)
+
+  result : (mine : List Instruction) (f : ℕ → ℕ → ℕ) (g : Bool → Bool → Bool)
+      → are_plain mine ≡ true
+      → read T0 (finish mine s) ≡ f (read T0 s) (read T1 s)
+      → f 1 1 ≡ cond (g true true) 1 0
+      → f 1 0 ≡ cond (g true false) 1 0
+      → f 0 1 ≡ cond (g false true) 1 0
+      → f 0 0 ≡ cond (g false false) 1 0
+      → some mine ≡ some code
+      → some (bool (g a b)) ≡ some value
+      → IsResult
+  result mine f g plain computes one two three four is found =
+      let same = some-injective mine code is in
+      let is_value = some-injective (bool (g a b)) value found in
+      (subst (λ it. are_plain it ≡ true) same plain,
+        ap (λ it. read T0 (finish it s)) (sym same)
+          ∙ computes
+          ∙ ap₂ f is_x is_y
+          ∙ both_ways f g one two three four a b
+          ∙ ap word_of is_value)
+
+  pub bool_result : (op : BinaryOp)
+      → operate_on op (some a_bool) ≡ some code
+      → bind (bool_binary op a b) (λ c. some (bool c)) ≡ some value
+      → IsResult
+  unfolding rop_value iop_value sub_bits sign_extend signed xor
+  bool_result bit_and is found =
+      result _ (λ p q. N.bit_and (N.bit_and p q) 255) (λ p q. p && q) refl refl refl refl refl refl
+        is found
+  bool_result bit_or is found =
+      result _ (λ p q. N.bit_and (N.bit_or p q) 255) (λ p q. p || q) refl refl refl refl refl refl
+        is found
+  bool_result bit_xor is found =
+      result _ (λ p q. N.bit_and (N.bit_xor p q) 255) xor refl refl refl refl refl refl is found
+  bool_result bit_nand is found =
+      result _ (λ p q. N.bit_xor (N.bit_and p q) 1) (λ p q. not (p && q)) refl refl refl refl refl
+        refl is found
+  bool_result eq is found =
+      result _ (λ p q. cond (ltb (sub_bits 64 p q) 1) 1 0) beq refl refl refl refl refl refl is
+        found
+  bool_result ne is found =
+      result _ (λ p q. cond (ltb 0 (sub_bits 64 p q)) 1 0) xor refl refl refl refl refl refl is
+        found
+  bool_result lt is found =
+      result _ (λ p q. cond (ltb p q) 1 0) (λ p q. not p && q) refl refl refl refl refl refl is
+        found
+  bool_result gt is found =
+      result _ (λ p q. cond (ltb q p) 1 0) (λ p q. p && not q) refl refl refl refl refl refl is
+        found
+  bool_result le is found =
+      result _ (λ p q. N.bit_xor (cond (ltb q p) 1 0) 1) (λ p q. not p || q) refl refl refl refl
+        refl refl is found
+  bool_result ge is found =
+      result _ (λ p q. N.bit_xor (cond (ltb p q) 1 0) 1) (λ p q. p || not q) refl refl refl refl
+        refl refl is found
+  bool_result _ _ never = absurd (none-ne-some value never)
+
+pub not_result : (b : Bool) (s : Core)
+    → read T0 s ≡ cond b 1 0
+    → read T0 (finish [ OpImm Xori T0 T0 1 ] s) ≡ word_of (bool (not b))
+unfolding iop_value sign_extend
+not_result b s is = ap (λ n. N.bit_xor n 1) is ∙ Words.flipped b
+
+pub bool_number : (own : IntTy) (b : Bool)
+    → is_short own ≡ true
+    → (fits own (pos (cond b 1 0)) ≡ true)
+      × (word_of (bool b) ≡ word_of (int own (pos (cond b 1 0))))
+unfolding sign_extend
+bool_number u128 _ never = absurd (cc only never)
+bool_number i128 _ never = absurd (cc only never)
+bool_number _ true _ = (refl, refl)
+bool_number _ false _ = (refl, refl)
