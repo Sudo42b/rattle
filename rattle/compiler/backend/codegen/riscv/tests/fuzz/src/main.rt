@@ -125,17 +125,21 @@ fn interpret(function: &PackedFunction, arguments: &[u64]) -> Option<u64> {
 fn random_function(random: &mut Random) -> PackedFunction {
     let parameter_count = random.below(9);
     let count = if random.one_in(50) {
-        253
+        253 - MOST_DEPTH
     } else {
         parameter_count + random.below(8) + 1
     };
     let types: Vec<Ty> = (0..count).map(|_| random.pick(&TYPES)).collect();
-    let (parameters, variables) = types.split_at(parameter_count as usize);
+    let counter = random.pick(&TYPES[1..]);
+    let mut all = types.clone();
+    all.resize(types.len() + MOST_DEPTH as usize, counter);
+    let (parameters, variables) = all.split_at(parameter_count as usize);
     let mut ready: Vec<u32> = (0..parameter_count).collect();
 
     let result = random.pick(&types);
     let scope = Scope {
         types: &types,
+        counter,
         result,
         blocks: 0,
         depth: MOST_DEPTH,
@@ -151,8 +155,10 @@ fn random_function(random: &mut Random) -> PackedFunction {
 #[derive(Clone, Copy)]
 struct Scope<'a> {
     types: &'a [Ty],
+    /// The type of the loops' counters, which are the locals after those. No other statement has them.
+    counter: Ty,
     result: Ty,
-    /// How many blocks are around them.
+    /// How many blocks and loops are around them.
     blocks: u32,
     /// How many more bodies may be inside each other here.
     depth: u32,
@@ -184,7 +190,8 @@ fn push_statements(
 
 fn push_nested(random: &mut Random, scope: &Scope<'_>, ready: &[u32], body: &mut BodyBuf) {
     let types = scope.types;
-    match random.below(3) {
+    match random.below(4) {
+        3 => push_loop(random, scope, ready, body),
         0 => {
             let inside = Scope {
                 blocks: scope.blocks + 1,
@@ -218,6 +225,38 @@ fn push_nested(random: &mut Random, scope: &Scope<'_>, ready: &[u32], body: &mut
             body.push_switch(test, &mut arms, &mut otherwise);
         }
     }
+}
+
+/// A block with a loop that goes round a few times, unless its body leaves first.
+fn push_loop(random: &mut Random, scope: &Scope<'_>, ready: &[u32], body: &mut BodyBuf) {
+    let ty = scope.counter;
+    let counter = scope.types.len() as u32 + scope.depth - 1;
+    let rounds = Operand::Constant(ty, random.below(5) as u64);
+    body.push(&Statement::Assign(counter, Rvalue::Operand(rounds)));
+
+    let mut leaving = BodyBuf::new();
+    leaving.push(&Statement::Exit(1));
+    let mut arms = ArmBuf::new();
+    arms.push_arm(List::new(&[0]), &mut leaving);
+    let mut repeated = BodyBuf::new();
+    repeated.push_switch(Operand::Copy(counter), &mut arms, &mut BodyBuf::new());
+    let one = Operand::Constant(ty, 1);
+    let fewer = Rvalue::Binary(
+        BinaryOp::Sub(Mode::Wrapping),
+        ty,
+        Operand::Copy(counter),
+        one,
+    );
+    repeated.push(&Statement::Assign(counter, fewer));
+    let inside = Scope {
+        blocks: scope.blocks + 2,
+        ..*scope
+    };
+    repeated.append(&mut random_body(random, &inside, ready));
+
+    let mut block = BodyBuf::new();
+    block.push_loop(&mut repeated);
+    body.push_block(&mut block);
 }
 
 /// A body inside another. It may leave, and even have statements after that.
@@ -342,10 +381,14 @@ fn check_refusals() {
         body
     };
     assert!(!is_body_refused(&inside(&Statement::Block(plain.as_body()))));
-    assert!(is_body_refused(&inside(&Statement::Loop(plain.as_body()))));
+    assert!(is_body_refused(&inside(&Statement::Label(0))));
     assert!(is_body_refused(&inside(&Statement::Exit(0))));
     let leaving = inside(&Statement::Exit(1));
     assert!(is_body_refused(&inside(&Statement::Block(leaving.as_body()))));
+    let again = inside(&Statement::Exit(0));
+    assert!(!is_body_refused(&inside(&Statement::Loop(BodyBuf::new().as_body()))));
+    assert!(!is_body_refused(&inside(&Statement::Loop(again.as_body()))));
+    assert!(is_body_refused(&inside(&Statement::Loop(leaving.as_body()))));
 
     let switch = |source: Operand, key: u128| {
         let mut arms = ArmBuf::new();
@@ -361,11 +404,12 @@ fn check_refusals() {
     assert!(is_body_refused(&switch(Operand::Copy(0), 1 << 64)));
     assert!(is_body_refused(&switch(Operand::Copy(1), 0)));
 
-    // The first body has too much code to jump over.
+    // This body has too much code to jump over.
     let mut long = BodyBuf::new();
     for _ in 0..90_000 {
         long.push(&Statement::Assign(0, Rvalue::Binary(BinaryOp::BitOr, word, zero, zero)));
     }
+    assert!(is_body_refused(&inside(&Statement::Loop(long.as_body()))));
     let mut far = BodyBuf::new();
     far.push_cond(Operand::Copy(1), &mut long, &mut BodyBuf::new());
     assert!(is_body_refused(&far));

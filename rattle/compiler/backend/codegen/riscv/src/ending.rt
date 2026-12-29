@@ -87,6 +87,28 @@ impl Ending {
         self.targets.pop();
     }
 
+    /// The code before a loop's jump back. Its last instruction isn't here yet, but counts.
+    pub(crate) fn inside_loop(&self) -> Option<Ending>
+        ensures {
+            (inside : _)
+            → result ≡ Some inside
+            → inside ≡ record {
+              pieces = [];
+              count = self.now.count + 1;
+              targets = self.now.targets ++ [ self.now.count + 1 ];
+            }
+        }
+    {
+        let count = self.count.checked_add(1)?;
+        let mut targets = self.targets.clone();
+        targets.push(count);
+        Some(Ending {
+            pieces: Vec::new(),
+            count,
+            targets,
+        })
+    }
+
     /// How many instructions there are up to the end of the block with this many others inside it.
     pub(crate) fn left_to(&self, depth: usize) -> Option<usize>
         ensures {
@@ -120,5 +142,18 @@ pub(crate) fn emit_jump(out: &mut Vec<u8>, count: usize) -> Option<()>
         return None;
     }
     emit(out, Jal(Zero, 4 * count as u32 + 4));
+    Some(())
+}
+
+/// Goes back to the start of this many instructions, which are before it.
+pub(crate) fn emit_jump_back(out: &mut Vec<u8>, count: usize) -> Option<()>
+    ensures {
+        OnSome result ((count < 2 ^ 18) × Emits out.old (some [ Code.back_by count ]) out.new)
+    }
+{
+    if count >= 1 << 18 {
+        return None;
+    }
+    emit(out, Jal(Zero, ((1 << 21) - 4 * count as u32) % (1 << 21)));
     Some(())
 }

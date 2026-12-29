@@ -13,10 +13,10 @@ from Rattle.riscv_refinement.specs.Convention use
     word_register, word_slot
 from Rattle.riscv_refinement.specs.Lemmas.Bodies use AreKnown, words
 from Rattle.riscv_refinement.specs.Lemmas.Encodings use held_word
-from Rattle.riscv_refinement.specs.Lemmas.Runs use HasRoom, InFrame, Runs, stores_home, with_word
+from Rattle.riscv_refinement.specs.Lemmas.Runs use
+    HasRest, HasRoom, InFrame, Runs, stores_home, with_word
 from Rattle.riscv_refinement.specs.Lemmas.Values use IsA, is_bool, is_int, type_of_scalar, word_fits
 from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, word_of
-from Rattle.riscv_refinement.specs.Processor use HasCode
 from RattleFunction.Agreement use Encodes
 from RattleFunction.Processor use Image, Setting
 from RattleLanguage.Bytes use range
@@ -191,7 +191,8 @@ word_within list index n is_word = by_value (get_elem? list index) refl is_word
     by_value (some value) is _ = found_within list index value is
     by_value none _ never = absurd (none-ne-some n never)
 
-mod _ {image : Image} {is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47}
+mod _ {image : Image} {over : ℕ}
+    {is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47}
     {Goal : ℕ → Core → Type 0} {start : Core} {count low top : ℕ} (room : HasRoom count low top)
     (arguments : List Value) (are_few : length arguments ≤ 8)
     (have_homes : length arguments ≤ count)
@@ -204,10 +205,10 @@ mod _ {image : Image} {is_low : (address n : ℕ) → image.bytes address ≡ so
       → index + left ≡ length arguments
       → ((local : ℕ) → local < index → word local ≡ words (get_elem? arguments) local)
       → ((r : ℕ) → r < 8 → read (word_register r) s ≡ read (word_register r) start)
-      → HasCode image here (store_parameters index left ++ rest)
+      → HasRest image over here (store_parameters index left ++ rest)
       → InFrame start low top word s
       → ((there : ℕ) (last : Core)
-          → HasCode image there rest
+          → HasRest image over there rest
           → InFrame start low top (words (get_elem? arguments)) last
           → Runs image (range low (top - low)) Goal there last)
       → Runs image (range low (top - low)) Goal here s

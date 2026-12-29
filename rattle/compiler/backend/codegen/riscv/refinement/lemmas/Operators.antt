@@ -12,11 +12,11 @@ from Rattle.riscv_assembler.specs.Instructions use
 from Rattle.riscv_assembler.specs.Machine use
     CanExecute, Core, access_of, destination, execute, read, set
 from Rattle.riscv_refinement.specs.Code use Scalar, an_int, less, narrow, operate
-from Rattle.riscv_refinement.specs.Lemmas.Runs use HasRoom, InFrame, Runs, StaysIn, computes
+from Rattle.riscv_refinement.specs.Lemmas.Runs use
+    HasRest, HasRoom, InFrame, Runs, StaysIn, computes
 from Rattle.riscv_refinement.specs.Lemmas.Values use IsA, is_bool, is_int, word_fits
 use Rattle.riscv_refinement.specs.Lemmas.Words
 from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, wide, word_of
-from Rattle.riscv_refinement.specs.Processor use HasCode
 from RattleFunction.Processor use Image
 from RattleIntegers.Integer use eqb_ℤ, leb_ℤ, ltb_ℤ, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
 from RattleLanguage.Bytes use range
@@ -39,7 +39,8 @@ from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
 
-mod _ {image : Image} {is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47}
+mod _ {image : Image} {over : ℕ}
+    {is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47}
     {Goal : ℕ → Core → Type 0} {start : Core} {count low top : ℕ} (room : HasRoom count low top)
     {word : ℕ → Option ℕ} where
   abbrev Goes : ℕ → Core → Type 0
@@ -49,14 +50,14 @@ mod _ {image : Image} {is_low : (address n : ℕ) → image.bytes address ≡ so
   abbrev pub With : (rest : List Instruction) (n : ℕ) → Type 0
   With rest n =
       (there : ℕ) (after : Core)
-      → HasCode image there rest
+      → HasRest image over there rest
       → InFrame start low top word after
       → read T0 after ≡ n
       → Goes there after
 
   -- One instruction that computes in `t0`
   t0 : {here : ℕ} {s : Core} (i : Instruction) (rest : List Instruction) (n : ℕ)
-      → HasCode image here (i ∷ rest)
+      → HasRest image over here (i ∷ rest)
       → CanExecute i here s
       → destination i here s ≡ add_bits 64 here 4
       → StaysIn (range low (top - low)) (access_of i s)
@@ -72,7 +73,7 @@ mod _ {image : Image} {is_low : (address n : ℕ) → image.bytes address ≡ so
   shifts :
       (rest : List Instruction) (by : ℕ) (second : Instruction) (n made : ℕ) {here : ℕ} {s : Core}
       → by < 64
-      → HasCode image here (Shift Slli T0 T0 by ∷ second ∷ rest)
+      → HasRest image over here (Shift Slli T0 T0 by ∷ second ∷ rest)
       → ((here : ℕ) (s : Core)
           → read T0 s ≡ shift_left 64 n by
           → (execute second here s ≡ set T0 made s)
@@ -94,7 +95,7 @@ mod _ {image : Image} {is_low : (address n : ℕ) → image.bytes address ≡ so
   narrows : (own : IntTy) (rest : List Instruction) (n : ℕ) {here : ℕ} {s : Core}
       → is_short own ≡ true
       → n < 2 ^ 64
-      → HasCode image here (narrow own ++ rest)
+      → HasRest image over here (narrow own ++ rest)
       → InFrame start low top word s
       → read T0 s ≡ n
       → With rest (wide own n)
@@ -146,7 +147,7 @@ mod _ {image : Image} {is_low : (address n : ℕ) → image.bytes address ≡ so
       (own : IntTy) (i : Instruction) (rest : List Instruction) (made result : ℕ) {here : ℕ}
       {s : Core}
       → is_short own ≡ true
-      → HasCode image here (i ∷ narrow own ++ rest)
+      → HasRest image over here (i ∷ narrow own ++ rest)
       → CanExecute i here s
       → destination i here s ≡ add_bits 64 here 4
       → StaysIn (range low (top - low)) (access_of i s)
@@ -163,7 +164,7 @@ mod _ {image : Image} {is_low : (address n : ℕ) → image.bytes address ≡ so
 
   -- A comparison leaves a `bool`'s word.
   compares : (i : Instruction) (rest : List Instruction) (b : Bool) {here : ℕ} {s : Core}
-      → HasCode image here (i ∷ rest)
+      → HasRest image over here (i ∷ rest)
       → CanExecute i here s
       → destination i here s ≡ add_bits 64 here 4
       → StaysIn (range low (top - low)) (access_of i s)
@@ -175,10 +176,10 @@ mod _ {image : Image} {is_low : (address n : ℕ) → image.bytes address ≡ so
 
   coded : {mine code : List Instruction} (rest : List Instruction) {here : ℕ}
       → some mine ≡ some code
-      → HasCode image here (code ++ rest)
-      → HasCode image here (mine ++ rest)
+      → HasRest image over here (code ++ rest)
+      → HasRest image over here (mine ++ rest)
   coded {mine} {code} rest {here} same =
-      subst (λ it. HasCode image here (it ++ rest)) (sym (some-injective mine code same))
+      subst (λ it. HasRest image over here (it ++ rest)) (sym (some-injective mine code same))
 
   mod _ (own : IntTy) (short : is_short own ≡ true) (a b : ℤ) (fits_a : fits own a ≡ true)
       (fits_b : fits own b ≡ true) where
@@ -258,7 +259,7 @@ mod _ {image : Image} {is_low : (address n : ℕ) → image.bytes address ≡ so
         subst (λ v. With rest (word_of v)) (sym (some-injective (bool b) value found))
 
     abbrev Code : Instruction → (rest : List Instruction) → ℕ → Type 0
-    Code i rest here = HasCode image here (i ∷ narrow own ++ rest)
+    Code i rest here = HasRest image over here (i ∷ narrow own ++ rest)
 
     mod _ (value : Value) (rest : List Instruction) {here : ℕ} {s : Core}
         (frame : InFrame start low top word s) (loaded : Loaded s)
@@ -297,7 +298,7 @@ mod _ {image : Image} {is_low : (address n : ℕ) → image.bytes address ≡ so
         (op : BinaryOp) (value : Value) (code rest : List Instruction) {here : ℕ} {s : Core}
         → operate op own ≡ some code
         → int_binary op own a b ≡ some value
-        → HasCode image here (code ++ rest)
+        → HasRest image over here (code ++ rest)
         → InFrame start low top word s
         → Loaded s
         → With rest (word_of value)

@@ -7,12 +7,14 @@
 -- as the convention passes it: widened to the whole word. Each statement loads what it reads into `t0`
 -- and `t1`, and stores its result from `t0`.
 --
--- A jump only goes forward, to a place that is known by the number of instructions after it. So each
+-- A jump forward goes to a place that is known by the number of instructions after it. So each
 -- part's code depends on how many follow it in the function: a jump from there to where `target` are
--- left passes `below - target`. No label is ever filled in later.
+-- left passes `below - target`. A
+-- loop ends with a jump back over its body, whose code is known by then. No label is ever filled in
+-- later.
 --
 -- It covers functions with no generics, whose locals are integers of up to 64 bits or `bool`s, and
--- whose body only assigns, branches forward and returns. `Scalar` and `Plan` have the shape that they
+-- whose body only assigns, branches, loops and returns. `Scalar` and `Plan` have the shape that they
 -- have for x86-64, so a float and a function's tables have their places here, and `Never` for their
 -- code. The functions call nothing, so their frame lies in the stack that is kept below the limit, and
 -- `ra` stays where it is.
@@ -29,7 +31,7 @@ from RattleLanguage.Options use all, bind, only_if
 from RattleLanguage.Syntax use
     Arms, BinaryOp, Body, Function, Generics, IntTy, Local, Operand, Rvalue, Statement, Ty, add,
     arm, assign, binary, bit_and, bit_or, bit_xor, block, constant, copy, eq, exit, float, ge, gt,
-    i128, i16, i32, i64, i8, int, isize, le, local_types, lt, maybe_nan, mul, ne, operand,
+    i128, i16, i32, i64, i8, int, isize, le, local_types, loop, lt, maybe_nan, mul, ne, operand,
     otherwise, return, skip, strict, sub, switch, u128, u16, u32, u64, u8, unreachable, usize,
     wrapping, ◌⨾◌
 from RattleLanguage.Types use scalar
@@ -168,6 +170,10 @@ mod _ (count : ℕ) where  -- of the locals
 abbrev pub jump : (count : ℕ) → Code
 jump count = only_if (ltb count (2 ^ 18 - 1)) [ Jal Zero (4 * count + 4) ]
 
+-- Goes back to the start of this many instructions, which are before it.
+abbrev pub back_by : (count : ℕ) → Instruction
+back_by count = Jal Zero ((2 ^ 21 - 4 * count) % 2 ^ 21)
+
 -- Goes to the code after these tests if `t0` has one of the keys, and else passes that many more.
 abbrev pub code_tests : IntTy → (past : ℕ) (keys : List ℕ) → Code
 code_tests _ past [] = jump past
@@ -201,6 +207,11 @@ mod _ (types : List Ty) (size : ℕ) where  -- of the locals and of the frame
           | _ ↦ Never
         ]
     code_statement below targets (block body) = code_body below (below ∷ targets) body
+    -- Its body leaves for the jump back if it leaves by itself.
+    code_statement below targets (loop body) =
+        bind (code_body (ℕ.suc below) (ℕ.suc below ∷ targets) body) λ inside.
+          bind (only_if (ltb (length inside) (2 ^ 18)) (length inside))
+            λ count. some (inside ++ [ back_by count ])
     code_statement below targets (exit depth) =
         bind (get_elem? targets depth) λ target. jump (below - target)
     code_statement _ _ (return source) =

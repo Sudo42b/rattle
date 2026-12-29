@@ -10,23 +10,26 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌
 from Rattle.riscv_assembler.specs.Instructions use A0, Bne, Branch, Instruction, T0, T1, Zero
 from Rattle.riscv_assembler.specs.Machine use Core, read
 from Rattle.riscv_refinement.specs.Code use
-    Scalar, a_bool, a_float, an_int, code_arms, code_body, code_rvalue, code_statement, code_tests,
-    has_code, jump, leave, load_constant, load_operand, operand_scalar, scalar_of, store_home
+    Scalar, a_bool, a_float, an_int, back_by, code_arms, code_body, code_rvalue, code_statement,
+    code_tests, has_code, jump, leave, load_constant, load_operand, operand_scalar, scalar_of,
+    store_home
 from Rattle.riscv_refinement.specs.Convention use widened
 from Rattle.riscv_refinement.specs.Lemmas.Bodies use
     AreKnown, IsComputed, computes_rvalue, loads_operand, run_covered, words, words_after
-from Rattle.riscv_refinement.specs.Lemmas.Jumps use drop-past, jumps, passes_unless
+from Rattle.riscv_refinement.specs.Lemmas.Jumps use drop-past, goes_back, jumps, passes_unless
+from Rattle.riscv_refinement.specs.Lemmas.Places use
+    AreBelow, AreTyped, At, IsHead, are_below, at_end, in_block, in_loop, iteration, opened, round,
+    still_below, then_body, then_jump
 from Rattle.riscv_refinement.specs.Lemmas.Runs use
-    HasRoom, InFrame, Runs, ends, loads_constant, stores_home, with_word
+    HasRest, HasRoom, InFrame, Runs, RunsOn, ends, loads_constant, starts, stores_home, with_word
 from Rattle.riscv_refinement.specs.Lemmas.Trees use HaveCode, is_a
 from Rattle.riscv_refinement.specs.Lemmas.Values use
     IsA, carried, constant_word, is_bool, is_int, typed, word_fits
 from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, wide, wide-lt, wide-mod, word_of
-from Rattle.riscv_refinement.specs.Processor use HasCode
 from RattleDenotation.Context use Action, Context, as_bits, as_bool, gives, has_type
 from RattleDenotation.Denotation use
-    Flow, after_block, and_then, exiting, finish_with, normally, or_fault, reserving, returning,
-    run_action, run_arms, run_body, run_statement, write
+    Flow, after_block, after_iteration, and_then, exiting, finish_with, normally, or_fault,
+    reserving, returning, run_action, run_arms, run_body, run_statement, write
 from RattleDenotation.Expressions use Locals, evaluate, read as value_of, update
 from RattleDenotation.Operations use Call, Op, for_tables
 from RattleDenotation.Tables use late_method
@@ -37,12 +40,12 @@ from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLanguage.Proofs.Value use to_bits-lt
 from RattleLanguage.Syntax use
     Arms, Body, IntTy, Local, Operand, Rvalue, Statement, Ty, arm, assign, block, constant, copy,
-    exit, i128, otherwise, return, skip, switch, u128, unreachable, ◌⨾◌
+    exit, i128, loop, otherwise, return, skip, switch, u128, unreachable, ◌⨾◌
 from RattleLanguage.Target use Target, bits64
 from RattleLanguage.Value use Value, to_bits, width
 from RattleTrees.Node use fault, ◌⊕◌
-from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, pure-bind
-from RattleTrees.Tree use Tree, node, pure, ◌>>=◌
+from RattleTrees.Proofs.Tree use again, bind_assoc, fault-bind, iterate_unfold, pure-bind, step-bind
+from RattleTrees.Tree use Tree, iterate, node, pure, step, ◌>>=◌
 from native.Bool use eqb, ltb
 from native.List use drop, drop_left, get_elem?, length, length-append
 use native.Nat
@@ -53,13 +56,6 @@ from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ## Types
-
--- Each local's value has its type.
-abbrev pub AreTyped : Context → List Ty → Locals → Type 0
-AreTyped context types locals =
-    (local : Local) (value : Value)
-    → locals local ≡ some value
-    → (ty : Ty) × (get_elem? types local ≡ some ty) × (has_type context value ty ≡ true)
 
 type_has_code : (types : List Ty) (local : ℕ) (ty : Ty)
     → HaveCode types
@@ -143,17 +139,21 @@ no_table machine types size below targets (assign target rvalue) code is =
 no_table _ _ _ _ _ (Statement.cond _ _ _) _ _ = refl
 no_table _ _ _ _ _ (switch _ _) _ _ = refl
 no_table _ _ _ _ _ (block _) _ _ = refl
+no_table _ _ _ _ _ (loop _) _ _ = refl
 no_table _ _ _ _ _ (exit _) _ _ = refl
 no_table _ _ _ _ _ (return _) _ _ = refl
 no_table _ _ _ _ _ unreachable _ _ = refl
 no_table _ _ _ _ _ _ code never = absurd (none-ne-some code never)
 
 mod _ (context : Context) (has_words : context.declarations.target.pointer_size ≡ bits64)
-    (types : List Ty) (have : HaveCode types) (size : ℕ) {image : Image}
+    (types : List Ty) (have : HaveCode types) (size : ℕ) {image : Image} {over : ℕ}
     (is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47)
     {Goal : Tree (Op ⊕ Call) Value → ℕ → Core → Type 0}
     (faulty : (here : ℕ) (s : Core) → Goal (node fault) here s) {start : Core} {low top : ℕ}
-    (room : HasRoom (length types) low top) where
+    (room : HasRoom (length types) low top) (last : Flow → Tree (Op ⊕ Call) Value)
+    (at_heads : (tree : Tree (Op ⊕ Call) Value) (here : ℕ) (s : Core)
+      → IsHead context types size image over last start low top tree here s
+      → Goal tree here s) where
   abbrev count : ℕ
   count = length types
 
@@ -167,29 +167,26 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
   -- Every way on, with this code after it
   pub record After (next : Flow → Tree (Op ⊕ Call) Value) (targets : List ℕ)
       (rest : List Instruction) : Type 0 where
+    pub place : At context types size image over last next targets rest
     pub goes_on : (there : ℕ) (s : Core) (locals : Locals)
         → AreTyped context types locals
-        → HasCode image there rest
+        → HasRest image over there rest
         → In locals s
         → Works (next (normally locals)) there s
     pub leaves_for : (depth target there : ℕ) (s : Core) (locals : Locals)
         → get_elem? targets depth ≡ some target
         → AreTyped context types locals
-        → HasCode image there (drop (length rest - target) rest)
+        → HasRest image over there (drop (length rest - target) rest)
         → In locals s
         → Works (next (exiting depth locals)) there s
     pub returns :
         (value : Value) (kind : Scalar) (others : List Instruction) (there : ℕ) (s : Core)
         (locals : Locals)
         → IsA kind value
-        → HasCode image there (leave size ++ others)
+        → HasRest image over there (leave size ++ others)
         → In locals s
         → read A0 s ≡ word_of value
         → Works (next (returning value)) there s
-
-  abbrev AreBelow : List ℕ → ℕ → Type 0
-  AreBelow targets below =
-      (depth target : ℕ) → get_elem? targets depth ≡ some target → target ≤ below
 
   known : (locals : Locals) → AreTyped context types locals → AreKnown locals
   known locals are local value found =
@@ -211,20 +208,14 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       → (depth target there : ℕ) (s : Core) (locals : Locals)
       → get_elem? targets depth ≡ some target
       → AreTyped context types locals
-      → HasCode image there (drop (length (others ++ rest) - target) (others ++ rest))
+      → HasRest image over there (drop (length (others ++ rest) - target) (others ++ rest))
       → In locals s
       → Works (next (exiting depth locals)) there s
   further {rest = rest} others below after depth target there s locals is are has frame =
       after.leaves_for depth target there s locals is are
-        (subst (λ code. HasCode image there code)
+        (subst (λ code. HasRest image over there code)
           (drop-past others rest target (below depth target is)) has)
         frame
-
-  still_below : {targets : List ℕ} {rest : List Instruction} (others : List Instruction)
-      → AreBelow targets (length rest)
-      → AreBelow targets (length (others ++ rest))
-  still_below {rest = rest} others below depth target is =
-      omega only (below depth target is, length-append others rest)
 
   -- Before a jump past `others`
   before_jump :
@@ -235,20 +226,174 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       → After next targets rest
       → After next targets (finish ++ (others ++ rest))
   before_jump {next} {rest = rest} finish others is_jump below after = record {
+    place = then_jump finish others is_jump after.place;
     goes_on = λ there s locals are has frame.
         jumps image (range low (top - low)) is_low {Goal = Goal (next (normally locals))}
-          (length others) finish (others ++ rest) is_jump has
+          (length others) finish (others ++ rest) is_jump (omega only (length-append others rest))
+          has
           λ there more.
             after.goes_on there s locals are
-              (subst (λ code. HasCode image there code) (drop_left others rest) more) frame;
+              (subst (λ code. HasRest image over there code) (drop_left others rest) more) frame;
     leaves_for = λ depth target there s locals is are has frame.
         further others below after depth target there s locals is are
-          (subst (λ code. HasCode image there code)
+          (subst (λ code. HasRest image over there code)
             (drop-past finish (others ++ rest) target (still_below others below depth target is))
             has)
           frame;
     returns = after.returns;
   }
+
+  -- `flow` was still to go through `f`.
+  through : {A : Type 0} (a : A) (f : A → Tree (Op ⊕ Call) Value) (there : ℕ) (now : Core)
+      → Works (f a) there now
+      → Works (pure a >>= f) there now
+  through a f there now = subst (λ t. Works t there now) (sym (pure-bind a f))
+
+  -- Before the rest of a body
+  before_rest :
+      {next : Flow → Tree (Op ⊕ Call) Value} {targets : List ℕ} {rest : List Instruction}
+      (others : Body) (later : List Instruction)
+      → code_body types size (length rest) targets others ≡ some later
+      → AreBelow targets (length rest)
+      → After next targets rest
+      → ((there : ℕ) (now : Core) (locals : Locals)
+          → AreTyped context types locals
+          → HasRest image over there (later ++ rest)
+          → In locals now
+          → Works (run_body context types others locals >>= next) there now)
+      → After
+          (λ flow. and_then (run_body context types others) flow >>= next)
+          targets
+          (later ++ rest)
+  before_rest {next} others later is_later below after go_on = record {
+    place = then_body others later is_later after.place;
+    goes_on = go_on;
+    leaves_for = λ depth target there now locals is are has frame.
+        through (exiting depth locals) next there now
+          (further later below after depth target there now locals is are has frame);
+    returns = λ value kind others there now locals is has frame in_a0.
+        through (returning value) next there now
+          (after.returns value kind others there now locals is has frame in_a0);
+  }
+
+  -- Inside a block
+  inside_block : {next : Flow → Tree (Op ⊕ Call) Value} {targets : List ℕ} {rest : List Instruction}
+      → After next targets rest
+      → After (λ flow. pure (after_block flow) >>= next) (length rest ∷ targets) rest
+  inside_block {next} {targets} {rest} after = record {
+    place = in_block after.place;
+    goes_on = λ there now locals are has frame.
+        through (normally locals) next there now (after.goes_on there now locals are has frame);
+    leaves_for = leaves;
+    returns = λ value kind others there now locals is has frame in_a0.
+        through (returning value) next there now
+          (after.returns value kind others there now locals is has frame in_a0);
+  }
+    where
+      leaves : (depth target there : ℕ) (now : Core) (locals : Locals)
+          → get_elem? (length rest ∷ targets) depth ≡ some target
+          → AreTyped context types locals
+          → HasRest image over there (drop (length rest - target) rest)
+          → In locals now
+          → Works (pure (after_block (exiting depth locals)) >>= next) there now
+      leaves zero target there now locals is are has frame =
+          let none_left : length rest - target ≡ 0 =
+            omega only (some-injective (length rest) target is) in
+          through (normally locals) next there now (
+            after.goes_on there now locals are
+              (subst (λ n. HasRest image over there (drop n rest)) none_left has) frame)
+      leaves (suc depth) target there now locals is are has frame =
+          through (exiting depth locals) next there now
+            (after.leaves_for depth target there now locals is are has frame)
+
+  -- Inside a loop, whose code starts at `head`
+  inside_loop :
+      {next : Flow → Tree (Op ⊕ Call) Value} {targets : List ℕ} {rest : List Instruction}
+      (body : Body) (inside : List Instruction) (head : ℕ)
+      → code_body types size (suc (length rest)) (suc (length rest) ∷ targets) body ≡ some inside
+      → length inside < 2 ^ 18
+      → HasRest image over head (inside ++ (back_by (length inside) ∷ rest))
+      → AreBelow targets (length rest)
+      → After next targets rest
+      → After
+          (round context types body next)
+          (suc (length rest) ∷ targets)
+          (back_by (length inside) ∷ rest)
+  inside_loop {next} {targets} {rest} body inside head is_code is_near at_head below after =
+      record {
+        place = in_loop body inside head is_code is_near at_head after.place;
+        goes_on = goes_round;
+        leaves_for = leaves;
+        returns = λ value kind others there now locals is has frame in_a0.
+            leaves_by (returning value) there now
+              (after.returns value kind others there now locals is has frame in_a0);
+      }
+    where
+      goes_round : (there : ℕ) (now : Core) (locals : Locals)
+          → AreTyped context types locals
+          → HasRest image over there (back_by (length inside) ∷ rest)
+          → In locals now
+          → Works (pure (inl locals) >>= again (iteration context types body) >>= next) there now
+      goes_round there now locals are has frame = ends (
+          at_heads _ there now (record {
+            next = next;
+            targets = targets;
+            rest = rest;
+            body = body;
+            inside = inside;
+            head = head;
+            is_code = is_code;
+            is_near = is_near;
+            at_head = at_head;
+            place = after.place;
+            locals = locals;
+            are_typed = are;
+            is_here = has;
+            has_frame = frame;
+            is_tree =
+                ap (λ t. t >>= next) (pure-bind (inl locals) (again (iteration context types body)))
+                ∙ step-bind (iterate (iteration context types body) locals) next;
+          }))
+
+      leaves_by : (flow : Flow) (there : ℕ) (now : Core)
+          → Works (next flow) there now
+          → Works (pure (inr flow) >>= again (iteration context types body) >>= next) there now
+      leaves_by flow there now =
+          subst (λ t. Works t there now)
+            (sym (
+              ap (λ t. t >>= next) (pure-bind (inr flow) (again (iteration context types body)))
+              ∙ pure-bind flow next))
+
+      leaves : (depth target there : ℕ) (now : Core) (locals : Locals)
+          → get_elem? (suc (length rest) ∷ targets) depth ≡ some target
+          → AreTyped context types locals
+          → HasRest image over there
+              (drop (suc (length rest) - target) (back_by (length inside) ∷ rest))
+          → In locals now
+          → Works (round context types body next (exiting depth locals)) there now
+      leaves zero target there now locals is are has frame =
+          let none_left : suc (length rest) - target ≡ 0 =
+            omega only (some-injective (suc (length rest)) target is) in
+          goes_round there now locals are
+            (subst (λ n. HasRest image over there (drop n (back_by (length inside) ∷ rest)))
+              none_left has)
+            frame
+      leaves (suc depth) target there now locals is are has frame =
+          leaves_by (exiting depth locals) there now (
+            further [ back_by (length inside) ] below after depth target there now locals is are has
+              frame)
+
+  -- A loop, as its first iteration and what follows
+  unrolled : (body : Body) (locals : Locals) (next : Flow → Tree (Op ⊕ Call) Value)
+      → (iterate (iteration context types body) locals >>= next)
+        ≡ (run_body context types body locals >>= round context types body next)
+  unrolled body locals next =
+      ap (λ t. t >>= next)
+        (iterate_unfold (iteration context types body) locals
+          ∙ bind_assoc (run_body context types body locals) (λ flow. pure (after_iteration flow))
+              (again (iteration context types body)))
+      ∙ bind_assoc (run_body context types body locals)
+          (λ flow. pure (after_iteration flow) >>= again (iteration context types body)) next
 
   -- What the operand of a switch is
   operand_is : (source : Operand) (locals : Locals) (own : IntTy) (value : Value)
@@ -273,23 +418,24 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
     abbrev Tests : (there : ℕ) → List Instruction → Type 0
     Tests there code =
         (s : Core)
-        → HasCode image there code
+        → HasRest image over there code
         → In locals s
         → read T0 s ≡ wide own bits
         → Runs image (range low (top - low)) Aim there s
 
     runs_tests : (keys : List ℕ) (past : ℕ) (code rest : List Instruction) {here : ℕ} {s : Core}
         → code_tests own past keys ≡ some code
-        → HasCode image here (code ++ rest)
+        → past ≤ length rest
+        → HasRest image over here (code ++ rest)
         → In locals s
         → read T0 s ≡ wide own bits
         → (is_some (find (eqb bits) keys) ≡ true → (there : ℕ) → Tests there rest)
         → (is_some (find (eqb bits) keys) ≡ false → (there : ℕ) → Tests there (drop past rest))
         → Runs image (range low (top - low)) Aim here s
-    runs_tests [] past code rest {s = s} is_code has frame in_t0 _ if_not =
-        jumps image (range low (top - low)) is_low past code rest is_code has
+    runs_tests [] past code rest {s = s} is_code fits has frame in_t0 _ if_not =
+        jumps image (range low (top - low)) is_low past code rest is_code fits has
           λ there more. if_not refl there s more frame in_t0
-    runs_tests (key ∷ keys) past code rest {here} {s} is_code has frame in_t0 if_found if_not =
+    runs_tests (key ∷ keys) past code rest {here} {s} is_code fits has frame in_t0 if_found if_not =
         let (others, is_others, more) =
           bind_found (code_tests own past keys)
             (λ others. bind (only_if (ltb key (2 ^ width own)) key) λ _.
@@ -310,8 +456,8 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
           grind_qf only (only_if_found (ltb key (2 ^ width own)) key is_key).0 in
         let load = load_constant T1 (wide own key) in
         let test = Branch Bne T0 T1 8 ∷ enter in
-        let parts : HasCode image here (load ++ (test ++ (others ++ rest))) =
-          subst (λ them. HasCode image here them)
+        let parts : HasRest image over here (load ++ (test ++ (others ++ rest))) =
+          subst (λ them. HasRest image over here them)
             (sym (ap (λ them. them ++ rest) (some-injective (load ++ test ++ others) code last))
               ∙ append_assoc (load ++ test) others rest
               ∙ append_assoc load test (others ++ rest))
@@ -323,18 +469,18 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
             let same : eqb (read T0 after) (read T1 after) ≡ eqb bits key =
               rw (still, in_t1) (same_bits own bits key short is_less less) in
             passes_unless image (range low (top - low)) is_low T0 T1 (length others) enter
-              (others ++ rest) refl is_enter at_test
+              (others ++ rest) refl is_enter (omega only (length-append others rest)) at_test
               (λ equal there more.
                 let is_found : is_some (find (eqb bits) (key ∷ keys)) ≡ true =
                   rw (sym same ∙ equal) refl in
                 if_found is_found there after
-                  (subst (λ them. HasCode image there them) (drop_left others rest) more) kept
+                  (subst (λ them. HasRest image over there them) (drop_left others rest) more) kept
                   still)
               λ differ there more.
                 let is_later : is_some (find (eqb bits) (key ∷ keys))
                     ≡ is_some (find (eqb bits) keys) =
                   rw (sym same ∙ differ) refl in
-                runs_tests keys past others rest is_others more kept still
+                runs_tests keys past others rest is_others fits more kept still
                   (λ is. if_found (is_later ∙ is)) λ is. if_not (is_later ∙ is)
 
   -- ## Statements
@@ -374,10 +520,10 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       → code_rvalue count rvalue ≡ some first
       → ((there : ℕ) (now : Core) (last : Locals)
           → AreTyped context types last
-          → HasCode image there rest
+          → HasRest image over there rest
           → In last now
           → Works (next (normally last)) there now)
-      → HasCode image here (first ++ (store_home T0 target ∷ rest))
+      → HasRest image over here (first ++ (store_home T0 target ∷ rest))
       → In locals s
       → Works (run_statement context types (assign target rvalue) locals >>= next) here s
   runs_assign target rvalue locals first rest next {here} {s} are in_range is_first after has
@@ -400,8 +546,8 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
 
       by_value :
           (evaluate context locals rvalue ≡ none)
-            ⊎ IsComputed context has_words {image = image} {is_low = is_low} {Goal = Goal whole}
-                {start = start} {low = low} {top = top} types room locals first
+            ⊎ IsComputed context has_words {image = image} {over = over} {is_low = is_low}
+                {Goal = Goal whole} {start = start} {low = low} {top = top} types room locals first
                 (evaluate context locals rvalue)
           → Works whole here s
       by_value (inl undefined) = fails (
@@ -462,15 +608,15 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       → IsA kind value
       → value_of context locals condition ≡ some value
       → jump (length middle) ≡ some pass
-      → HasCode image here ((Branch Bne T0 Zero 8 ∷ pass) ++ (middle ++ others))
+      → HasRest image over here ((Branch Bne T0 Zero 8 ∷ pass) ++ (middle ++ others))
       → In locals s
       → read T0 s ≡ word_of value
       → ((there : ℕ) (now : Core)
-          → HasCode image there (middle ++ others)
+          → HasRest image over there (middle ++ others)
           → In locals now
           → Works (run_body context types on_true locals >>= next) there now)
       → ((there : ℕ) (now : Core)
-          → HasCode image there others
+          → HasRest image over there others
           → In locals now
           → Works (run_body context types on_false locals >>= next) there now)
       → Works (chooses on_true on_false locals next (value_of context locals condition)) here s
@@ -486,17 +632,19 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       by_value _ _ (is_int _ _ _) _ = fails (ap (λ t. t >>= next) (fault-bind _) ∙ fault-bind next)
       by_value _ _ (is_bool true) is_one =
           passes_unless image (range low (top - low)) is_low T0 Zero (length middle) pass
-            (middle ++ others) refl is_pass has (λ never. absurd (cc only (rw is_one at never)))
+            (middle ++ others) refl is_pass (omega only (length-append middle others)) has
+            (λ never. absurd (cc only (rw is_one at never)))
             λ _ there more.
               subst (λ t. Works t there s) (sym (ap (λ t. t >>= next) (pure-bind true _)))
                 (if_true there s more frame)
       by_value _ _ (is_bool false) is_zero =
           passes_unless image (range low (top - low)) is_low T0 Zero (length middle) pass
-            (middle ++ others) refl is_pass has
+            (middle ++ others) refl is_pass (omega only (length-append middle others)) has
             (λ _ there more.
               subst (λ t. Works t there s) (sym (ap (λ t. t >>= next) (pure-bind false _)))
                 (if_false there s
-                  (subst (λ them. HasCode image there them) (drop_left middle others) more) frame))
+                  (subst (λ them. HasRest image over there them) (drop_left middle others) more)
+                  frame))
             λ never. absurd (cc only (rw is_zero at never))
 
   runs_switch :
@@ -504,13 +652,13 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       (code rest : List Instruction) (next : Flow → Tree (Op ⊕ Call) Value) {here : ℕ} {s : Core}
       → AreTyped context types locals
       → code_statement types size (length rest) targets (switch source arms) ≡ some code
-      → HasCode image here (code ++ rest)
+      → HasRest image over here (code ++ rest)
       → In locals s
       → ((own : IntTy) (bits : ℕ) (others : List Instruction) (there : ℕ) (now : Core)
           → is_short own ≡ true
           → bits < 2 ^ width own
           → code_arms types size own (length rest) targets arms ≡ some others
-          → HasCode image there (others ++ rest)
+          → HasRest image over there (others ++ rest)
           → In locals now
           → read T0 now ≡ wide own bits
           → Works (run_arms context types arms bits locals >>= next) there now)
@@ -534,7 +682,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
           → code_arms types size own (length rest) targets arms ≡ some others
           → value_of context locals source ≡ some value
           → IsA (an_int own) value
-          → HasCode image there (others ++ rest)
+          → HasRest image over there (others ++ rest)
           → In locals now
           → read T0 now ≡ word_of value
           → Works whole there now
@@ -571,7 +719,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
                   ∙ fault-bind next)
               | inr it ↦
                   it.loads (others ++ rest) here s
-                    (subst (λ them. HasCode image here them)
+                    (subst (λ them. HasRest image over here them)
                       (sym (ap (λ them. them ++ rest) (some-injective (test ++ others) code last))
                         ∙ append_assoc test others rest)
                       has)
@@ -591,18 +739,18 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       → AreBelow targets (length rest)
       → code_body types size (length rest) targets (first ⨾ others) ≡ some code
       → After next targets rest
-      → HasCode image here (code ++ rest)
+      → HasRest image over here (code ++ rest)
       → In locals s
       → ((code rest : List Instruction) (next : Flow → Tree (Op ⊕ Call) Value)
           → AreBelow targets (length rest)
           → code_statement types size (length rest) targets first ≡ some code
           → After next targets rest
-          → HasCode image here (code ++ rest)
+          → HasRest image over here (code ++ rest)
           → Works (run_statement context types first locals >>= next) here s)
       → ((later : List Instruction) (last : Locals) (there : ℕ) (now : Core)
           → AreTyped context types last
           → code_body types size (length rest) targets others ≡ some later
-          → HasCode image there (later ++ rest)
+          → HasRest image over there (later ++ rest)
           → In last now
           → Works (run_body context types others last >>= next) there now)
       → Works (run_body context types (first ⨾ others) locals >>= next) here s
@@ -621,17 +769,9 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
         (go code_ (later ++ rest) onward (still_below later below)
           (subst (λ n. code_statement types size n targets first ≡ some code_)
             (sym (length-append later rest)) is_first)
-          (record {
-            goes_on =
-                λ there now last are has frame. go_on later last there now are is_later has frame;
-            leaves_for = λ depth target there now last is are has frame.
-                back (exiting depth last) there now
-                  (further later below after depth target there now last is are has frame);
-            returns = λ value kind others there now last is has frame in_a0.
-                back (returning value) there now
-                  (after.returns value kind others there now last is has frame in_a0);
-          })
-          (subst (λ them. HasCode image here them)
+          (before_rest others later is_later below after
+            λ there now last are has frame. go_on later last there now are is_later has frame)
+          (subst (λ them. HasRest image over here them)
             (sym (ap (λ them. them ++ rest) (some-injective (code_ ++ later) code last))
               ∙ append_assoc code_ later rest)
             has))
@@ -653,11 +793,6 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
           ∙ bind_assoc (run_statement context types first locals)
               (and_then (run_body context types others)) next)
 
-      back : (flow : Flow) (there : ℕ) (now : Core)
-          → Works (next flow) there now
-          → Works (pure flow >>= next) there now
-      back flow there now = subst (λ t. Works t there now) (sym (pure-bind flow next))
-
   mutual
     pub runs_statement :
         (first : Statement) (targets : List ℕ) (locals : Locals) (code rest : List Instruction)
@@ -666,7 +801,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
         → AreBelow targets (length rest)
         → code_statement types size (length rest) targets first ≡ some code
         → After next targets rest
-        → HasCode image here (code ++ rest)
+        → HasRest image over here (code ++ rest)
         → In locals s
         → Works (run_statement context types first locals >>= next) here s
     runs_statement (assign target rvalue) targets locals code rest next {here = here} {s = s} are
@@ -686,7 +821,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
                   bind (code_rvalue count rvalue) λ first. some (first ++ [ store_home T0 target ]))
                 is_code).1).0 in
         runs_assign target rvalue locals first rest next are in_range is_first after.goes_on
-          (subst (λ them. HasCode image here them)
+          (subst (λ them. HasRest image over here them)
             (sym (
                 ap (λ them. them ++ rest)
                   (some-injective (first ++ [ store_home T0 target ]) code last))
@@ -738,15 +873,15 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
         let middle = chosen ++ finish in
         let whole : Tree (Op ⊕ Call) Value =
           run_statement context types (Statement.cond condition on_true on_false) locals >>= next in
-        let parts : HasCode image here (test ++ (branch ++ (middle ++ (other ++ rest)))) =
-          subst (λ them. HasCode image here them)
+        let parts : HasRest image over here (test ++ (branch ++ (middle ++ (other ++ rest)))) =
+          subst (λ them. HasRest image over here them)
             (sym (
                 ap (λ them. them ++ rest)
                   (some-injective (test ++ branch ++ middle ++ other) code last))
               ∙ four test branch middle other rest)
             has in
         let when_true : (there : ℕ) (now : Core)
-            → HasCode image there (middle ++ (other ++ rest))
+            → HasRest image over there (middle ++ (other ++ rest))
             → In locals now
             → Works (run_body context types on_true locals >>= next) there now =
           λ there now has now_in.
@@ -758,11 +893,11 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
                   ∙ ap (λ n. length finish + n) (length-append other rest)))
                 is_chosen)
               (before_jump finish other is_finish below after)
-              (subst (λ them. HasCode image there them) (append_assoc chosen finish (other ++ rest))
-                has)
+              (subst (λ them. HasRest image over there them)
+                (append_assoc chosen finish (other ++ rest)) has)
               now_in in
         let when_false : (there : ℕ) (now : Core)
-            → HasCode image there (other ++ rest)
+            → HasRest image over there (other ++ rest)
             → In locals now
             → Works (run_body context types on_false locals >>= next) there now =
           λ there now has now_in.
@@ -793,49 +928,44 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
           (sym (
             bind_assoc (run_body context types body locals) (λ flow. pure (after_block flow)) next))
           (runs_body body (length rest ∷ targets) locals code rest
-            (λ flow. pure (after_block flow) >>= next) are is_below is_code
-            (record {
-              goes_on = λ there now last are has frame.
-                  back (normally last) there now (after.goes_on there now last are has frame);
-              leaves_for = leaves;
-              returns = λ value kind others there now last is has frame in_a0.
-                  back (returning value) there now
-                    (after.returns value kind others there now last is has frame in_a0);
-            })
-            has frame)
-      where
-        back : (flow : Flow) (there : ℕ) (now : Core)
-            → Works (next (after_block flow)) there now
-            → Works (pure (after_block flow) >>= next) there now
-        back flow there now =
-            subst (λ t. Works t there now) (sym (pure-bind (after_block flow) next))
-
-        is_below : AreBelow (length rest ∷ targets) (length rest)
-        is_below zero target is = omega only (some-injective (length rest) target is)
-        is_below (suc depth) target is = below depth target is
-
-        leaves : (depth target there : ℕ) (now : Core) (last : Locals)
-            → get_elem? (length rest ∷ targets) depth ≡ some target
-            → AreTyped context types last
-            → HasCode image there (drop (length rest - target) rest)
-            → In last now
-            → Works (pure (after_block (exiting depth last)) >>= next) there now
-        leaves zero target there now last is are has frame =
-            let none_left : length rest - target ≡ 0 =
-              omega only (some-injective (length rest) target is) in
-            back (exiting zero last) there now (
-              after.goes_on there now last are
-                (subst (λ n. HasCode image there (drop n rest)) none_left has) frame)
-        leaves (suc depth) target there now last is are has frame =
-            back (exiting (suc depth) last) there now
-              (after.leaves_for depth target there now last is are has frame)
+            (λ flow. pure (after_block flow) >>= next) are (opened targets (length rest) below)
+            is_code (inside_block after) has frame)
+    runs_statement (loop body) targets locals code rest next {here = here} {s = s} are below is_code
+          after has frame =
+        let (inside, is_inside, more) =
+          bind_found (code_body types size (suc (length rest)) (suc (length rest) ∷ targets) body)
+            (λ inside.
+              bind (only_if (ltb (length inside) (2 ^ 18)) (length inside))
+                λ count. some (inside ++ [ back_by count ]))
+            is_code in
+        let (count_, is_count, same) =
+          bind_found (only_if (ltb (length inside) (2 ^ 18)) (length inside))
+            (λ count. some (inside ++ [ back_by count ])) more in
+        let (within, is_length) =
+          only_if_found (ltb (length inside) (2 ^ 18)) (length inside) is_count in
+        let is_near : length inside < 2 ^ 18 = grind_qf only within in
+        let at_head : HasRest image over here (inside ++ (back_by (length inside) ∷ rest)) =
+          subst (λ them. HasRest image over here them)
+            (sym (
+                ap (λ them. them ++ rest)
+                  (ap (λ n. inside ++ [ back_by n ]) is_length
+                    ∙ some-injective (inside ++ [ back_by count_ ]) code same))
+              ∙ append_assoc inside [ back_by (length inside) ] rest)
+            has in
+        subst (λ t. Works t here s) (sym (unrolled body locals next))
+          (runs_body body (suc (length rest) ∷ targets) locals inside
+            (back_by (length inside) ∷ rest) (round context types body next) are
+            (opened targets (suc (length rest))
+              λ depth target is. omega only (below depth target is))
+            is_inside (inside_loop body inside here is_inside is_near at_head below after) at_head
+            frame)
     runs_statement (exit depth) targets locals code rest next {here = here} {s = s} are below
           is_code after has frame =
         let (target, is_target, is_jump) =
           bind_found (get_elem? targets depth) (λ target. jump (length rest - target)) is_code in
         subst (λ t. Works t here s) (sym (pure-bind (exiting depth locals) next))
           (jumps image (range low (top - low)) is_low {Goal = Goal (next (exiting depth locals))}
-            (length rest - target) code rest is_jump has
+            (length rest - target) code rest is_jump omega has
             λ there more. after.leaves_for depth target there _ locals is_target are more frame)
     runs_statement (return source) targets locals code rest next {here = here} {s = s} are below
           is_code after has frame =
@@ -848,7 +978,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
             | inl undefined ↦ fails (ap (λ v. ending next v) undefined ∙ fault-bind next)
             | inr it ↦
                 it.loads (leave size ++ rest) _ _
-                  (subst (λ them. HasCode image here them)
+                  (subst (λ them. HasRest image over here them)
                     (sym
                         (ap (λ them. them ++ rest) (some-injective (first ++ leave size) code last))
                       ∙ append_assoc first (leave size) rest)
@@ -871,14 +1001,14 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
         → AreBelow targets (length rest)
         → code_body types size (length rest) targets body ≡ some code
         → After next targets rest
-        → HasCode image here (code ++ rest)
+        → HasRest image over here (code ++ rest)
         → In locals s
         → Works (run_body context types body locals >>= next) here s
     runs_body skip targets locals code rest next {here = here} {s = s} are below is_code after has
           frame =
         subst (λ t. Works t here s) (sym (pure-bind (normally locals) next))
           (after.goes_on _ _ locals are
-            (subst (λ them. HasCode image here (them ++ rest))
+            (subst (λ them. HasRest image over here (them ++ rest))
               (sym (some-injective [] code is_code)) has)
             frame)
     runs_body (first ⨾ others) targets locals code rest next {s = s} are below is_code after has
@@ -899,7 +1029,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
         → AreBelow targets (length rest)
         → code_arms types size own (length rest) targets arms ≡ some code
         → After next targets rest
-        → HasCode image here (code ++ rest)
+        → HasRest image over here (code ++ rest)
         → In locals s
         → read T0 s ≡ wide own bits
         → Works (run_arms context types arms bits locals >>= next) here s
@@ -941,8 +1071,8 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
           cond test (run_body context types body locals) (run_arms context types arms bits locals)
           >>= next in
         runs_tests own bits short less locals keys (length middle) tests
-          (middle ++ (others ++ rest)) is_tests
-          (subst (λ them. HasCode image here them)
+          (middle ++ (others ++ rest)) is_tests (omega only (length-append middle (others ++ rest)))
+          (subst (λ them. HasRest image over here them)
             (sym (ap (λ them. them ++ rest) (some-injective (tests ++ middle ++ others) code last))
               ∙ append_assoc (tests ++ middle) others rest
               ∙ append_assoc tests middle (others ++ rest))
@@ -958,12 +1088,60 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
                     ∙ ap (λ n. length finish + n) (length-append others rest)))
                   is_chosen)
                 (before_jump finish others is_finish below after)
-                (subst (λ them. HasCode image there them)
+                (subst (λ them. HasRest image over there them)
                   (append_assoc chosen finish (others ++ rest)) has)
                 kept))
           λ is there now has kept still.
             subst (λ t. Works t there now) (ap picks (sym is))
               (runs_arms arms own bits targets locals others rest next short less are below
                 is_others after
-                (subst (λ them. HasCode image there them) (drop_left middle (others ++ rest)) has)
+                (subst (λ them. HasRest image over there them) (drop_left middle (others ++ rest))
+                  has)
                 kept still)
+
+  -- ## Places
+
+  -- Every place in the function has its ways on, if its end has.
+  pub ways_on : {next : Flow → Tree (Op ⊕ Call) Value} {targets : List ℕ} {rest : List Instruction}
+      → After last [] []
+      → At context types size image over last next targets rest
+      → After next targets rest
+  ways_on ended at_end = ended
+  ways_on ended
+        (then_body {next = next} {targets = targets} {rest = rest} others later is_later place) =
+      let after = ways_on ended place in
+      let below = are_below context types size image over last place in
+      before_rest others later is_later below after λ there now locals are has frame.
+        runs_body others targets locals later rest next are below is_later after has frame
+  ways_on ended (then_jump finish others is_jump place) =
+      before_jump finish others is_jump (are_below context types size image over last place)
+        (ways_on ended place)
+  ways_on ended (in_block place) = inside_block (ways_on ended place)
+  ways_on ended (in_loop body inside head is_code is_near at_head place) =
+      inside_loop body inside head is_code is_near at_head
+        (are_below context types size image over last place) (ways_on ended place)
+
+  -- From a loop's head, MIR takes its silent step, the code jumps back, and both run on.
+  pub runs_again : {tree : Tree (Op ⊕ Call) Value} {here : ℕ} {s : Core}
+      → After last [] []
+      → IsHead context types size image over last start low top tree here s
+      → (more : Tree (Op ⊕ Call) Value) × (tree ≡ step more)
+        × RunsOn image (range low (top - low)) (Goal more) here s
+  runs_again {here = here} {s = s} ended at =
+      let back = back_by (length at.inside) in
+      let rest = back ∷ at.rest in
+      let below = are_below context types size image over last at.place in
+      let goes = goes_back {s = s} is_low at.inside at.rest at.is_near at.at_head at.is_here in
+      (iterate (iteration context types at.body) at.locals >>= at.next, at.is_tree,
+        starts back at.is_here.0.0 at.is_here.0.1 goes.1 tt (
+          subst (λ pc. Works (iterate (iteration context types at.body) at.locals >>= at.next) pc s)
+            (sym goes.0)
+            (subst (λ t. Works t at.head s) (sym (unrolled at.body at.locals at.next))
+              (runs_body at.body (suc (length at.rest) ∷ at.targets) at.locals at.inside rest
+                (round context types at.body at.next) at.are_typed
+                (opened at.targets (suc (length at.rest))
+                  λ depth target is. omega only (below depth target is))
+                at.is_code
+                (inside_loop at.body at.inside at.head at.is_code at.is_near at.at_head below
+                  (ways_on ended at.place))
+                at.at_head at.has_frame))))

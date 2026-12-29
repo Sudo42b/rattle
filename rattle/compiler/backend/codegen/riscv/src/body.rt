@@ -9,7 +9,7 @@ ghost { from RattleLanguage.Syntax use skip };
 ghost { from std.List use map };
 
 use crate::emit::{emit, load_constant, store_home};
-use crate::ending::{Ending, emit_jump};
+use crate::ending::{Ending, emit_jump, emit_jump_back};
 use crate::statement::{Scalar, compute, load_operand, scalar_of, widen};
 use mir::{Arm, Body, Element, IntTy, List, Operand, Statement, Ty};
 use riscv_assembler::Instruction::{Branch, Jalr, OpImm};
@@ -93,6 +93,14 @@ fn put_statement(
             put_body(ending, types, size, body)?;
             ending.close_block();
             return Some(());
+        }
+        Statement::Loop(body) => {
+            let mut inside = ending.inside_loop()?;
+            let end = inside.count();
+            put_body(&mut inside, types, size, body)?;
+            let length = inside.count().saturating_sub(end);
+            inside.append_to(&mut piece);
+            emit_jump_back(&mut piece, length)?;
         }
         Statement::Exit(depth) => {
             emit_jump(&mut piece, ending.left_to(depth as usize)?)?;

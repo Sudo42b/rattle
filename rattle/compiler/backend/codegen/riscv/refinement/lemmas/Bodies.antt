@@ -14,11 +14,10 @@ from Rattle.riscv_refinement.specs.Code use
 from Rattle.riscv_refinement.specs.Convention use widened
 from Rattle.riscv_refinement.specs.Lemmas.Operators use operates
 from Rattle.riscv_refinement.specs.Lemmas.Runs use
-    HasRoom, InFrame, IsScratch, Runs, loads_constant, loads_home, with_word
+    HasRest, HasRoom, InFrame, IsScratch, Runs, loads_constant, loads_home, with_word
 from Rattle.riscv_refinement.specs.Lemmas.Values use
     IsA, carried, constant_word, is_bool, is_int, type_of_scalar, typed, word_fits
 from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, word_of
-from Rattle.riscv_refinement.specs.Processor use HasCode
 from RattleDenotation.Context use Action, Context, concrete, gives, has_type
 from RattleDenotation.Denotation use run_action, run_rvalue
 from RattleDenotation.Expressions use
@@ -98,7 +97,8 @@ run_covered _ _ (binary _ _ _ _) _ _ _ = (refl, λ _. refl)
 run_covered _ _ _ _ code never = absurd (none-ne-some code never)
 
 mod _ (context : Context) (has_words : context.declarations.target.pointer_size ≡ bits64)
-    {image : Image} {is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47}
+    {image : Image} {over : ℕ}
+    {is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47}
     {Goal : ℕ → Core → Type 0} {start : Core} {low top : ℕ} (types : List Ty)
     (room : HasRoom (length types) low top) where
   abbrev count : ℕ
@@ -111,10 +111,10 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
   abbrev pub Loads : Register → Locals → List Instruction → Value → Type 0
   Loads d locals code value =
       (rest : List Instruction) (here : ℕ) (s : Core)
-      → HasCode image here (code ++ rest)
+      → HasRest image over here (code ++ rest)
       → InFrame start low top (words locals) s
       → ((there : ℕ) (after : Core)
-          → HasCode image there rest
+          → HasRest image over there rest
           → InFrame start low top (words locals) after
           → read d after ≡ word_of value
           → ((other : Register)
@@ -162,7 +162,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
                     ])
                     is)
                   (word_fits has_kind.0 value has_kind.1)
-                  (subst (λ them. HasCode image here (them ++ rest)) (sym it.1) has) frame
+                  (subst (λ them. HasRest image over here (them ++ rest)) (sym it.1) has) frame
                   (next (here + 4));
           })
   loads_operand d (constant ty bits) locals code scratch known is_code =
@@ -192,7 +192,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
             loads = λ rest here s has frame next.
                 loads_constant {is_low = is_low} room rest d word scratch
                   (subst (λ n. n < 2 ^ 64) (sym is_word) (word_fits kind value is_a))
-                  (subst (λ them. HasCode image here (them ++ rest))
+                  (subst (λ them. HasRest image over here (them ++ rest))
                     (sym (some-injective (load_constant d word) code same)) has)
                   frame
                   λ there after more kept is_loaded.
@@ -224,10 +224,10 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
     pub is_found : found ≡ gives value
     pub is : IsA kind value
     pub computes : (rest : List Instruction) (here : ℕ) (s : Core)
-        → HasCode image here (code ++ rest)
+        → HasRest image over here (code ++ rest)
         → InFrame start low top (words locals) s
         → ((there : ℕ) (after : Core)
-            → HasCode image there rest
+            → HasRest image over there rest
             → InFrame start low top (words locals) after
             → read T0 after ≡ word_of value
             → Goes there after)
@@ -310,12 +310,12 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       (value : Value) × (kind : Scalar) × (binary_value op left right ≡ some value)
       × IsA kind value
       × ((rest : List Instruction) (here : ℕ) (s : Core)
-          → HasCode image here (code ++ rest)
+          → HasRest image over here (code ++ rest)
           → InFrame start low top (words locals) s
           → read T0 s ≡ word_of left
           → read T1 s ≡ word_of right
           → ((there : ℕ) (after : Core)
-              → HasCode image there rest
+              → HasRest image over there rest
               → InFrame start low top (words locals) after
               → read T0 after ≡ word_of value
               → Goes there after)
@@ -472,7 +472,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
                 is = is;
                 computes = λ rest here s has frame next.
                     l.loads (second ++ (others ++ rest)) here s
-                      (subst (λ them. HasCode image here them)
+                      (subst (λ them. HasRest image over here them)
                         (sym (
                             ap (λ them. them ++ rest)
                               (some-injective (first ++ second ++ others) code same))

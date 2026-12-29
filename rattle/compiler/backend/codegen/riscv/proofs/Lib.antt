@@ -17,8 +17,8 @@ from Rattle.riscv_backend.specs.Lemmas.Emits use
     on_some, one, some-same, store_more
 from Rattle.riscv_backend.specs.Lemmas.Puts use
     all_arms, arms_before, arms_before_last, before_last, element_of_map, fits_if_wide, from_end,
-    joins_last, puts_arm, puts_block, puts_both, puts_cond, puts_key, puts_piece, puts_switch,
-    wants, without_last
+    joins_last, puts_arm, puts_block, puts_both, puts_cond, puts_key, puts_loop, puts_piece,
+    puts_switch, wants, without_last
 from Rattle.riscv_backend.specs.Puts use Puts, before, joined
 from Rattle.riscv_backend.types use ending-Ending as Ending
 from Rattle.riscv_refinement.specs.Code use
@@ -417,6 +417,33 @@ body-put_statement-returns known =
                 known.put.ensures.value _
                   (rw (known.new-piece.ensures.value, sym way.piece-is) at (known_code test)))))
       | inr (inr (inr (inl way))) ↦
+          let opened =
+            way.inside_loop-inside.ensures.value way.in_ok-inside.field-0 way.in_ok-inside.is in
+          let it = rw way.in_ok-put_body-4.is at way.put_body-in-Loop.ensures.value in
+          let (near, back) = rw way.in_ok-emit_jump_back.is at way.emit_jump_back.ensures.value in
+          let inside : Emits [] (some it.code) way.borrow-append_to.new = record {
+            code = it.code;
+            is_code = refl;
+            is_new =
+                way.append_to.ensures.value
+                ∙ ap (λ them. them ++ joined way.borrow-put_body-in-Loop.new.pieces)
+                    known.new-piece.ensures.value
+                ∙ it.is_new
+                ∙ ap (λ (e : Ending). bytes_of it.code ++ joined e.pieces) opened
+                ∙ append-nil (bytes_of it.code);
+            are_supported = it.are_supported;
+          } in
+          rw way.in-Loop.is (
+            on_some known.put.result
+              (puts_loop types known.args.size (body_of way.in-Loop.field-0)
+                {a = known.args.ending.old} opened it
+                (way.saturating_sub-length.ensures.value
+                  ∙ ap₂ (λ a b. a - b) way.count-in-Loop.ensures.value
+                      way.count-end-in-Loop.ensures.value)
+                near)
+              (rw way.ending-is at
+                (known.put.ensures.value _ (rw (sym way.piece-is) at (both inside back)))))
+      | inr (inr (inr (inr (inl way)))) ↦
           let left = way.left_to.ensures.value way.in_ok-left_to.field-0 way.in_ok-left_to.is in
           let past = rw way.in_ok-emit_jump-2.is at way.emit_jump-in-Exit.ensures.value in
           rw way.in-Exit.is (
@@ -425,7 +452,7 @@ body-put_statement-returns known =
               (rw way.ending-is at (
                 known.put.ensures.value _
                   (rw (known.new-piece.ensures.value, sym way.piece-is) at (known_code past)))))
-      | inr (inr (inr (inr way))) ↦
+      | inr (inr (inr (inr (inr way)))) ↦
           let value = rw way.in_ok-load_operand-3.is at way.load_operand-in-Return.ensures.value in
           rw (way.in-Return.is, sym way.ending-is)
             (on_some known.put.result (λ it. wants _ it (rw (sym count, value.is_code) refl))

@@ -91,6 +91,27 @@ load_stored (suc count) address word bytes =
 
 -- ## Runs
 
+-- What is left of a function's code, whose end is at `over`. So its place follows from its length.
+abbrev pub HasRest : Image → (over here : ℕ) → List Instruction → Type 0
+HasRest _ over here [] = here ≡ over
+HasRest image over here (i ∷ rest) =
+    (HasBytes image here (encode i) × IsSupported i × (here % 4 ≡ 0))
+    × HasRest image over (here + 4) rest
+
+pub with_end : (image : Image) (here : ℕ) (code : List Instruction)
+    → HasCode image here code
+    → HasRest image (here + 4 * length code) here code
+with_end _ here [] _ = omega
+with_end image here (_ ∷ rest) has = (has.0,
+    subst (λ over. HasRest image over (here + 4) rest) omega (with_end image (here + 4) rest has.1))
+
+pub place_of : {image : Image} {over here : ℕ} (code : List Instruction)
+    → HasRest image over here code
+    → here + 4 * length code ≡ over
+place_of [] is = omega only is
+place_of {image = image} {over = over} {here = here} (_ ∷ rest) has =
+    omega only (place_of {image = image} {over = over} {here = here + 4} rest has.1)
+
 pub record IsMine (mine part : Range) : Type 0 where
   pub is_in : is_inside part mine ≡ true
   pub is_aligned : part.start % part.size ≡ 0
@@ -113,9 +134,19 @@ mod _ (image : Image) (mine : Range) where
         → Runs Goal (destination i here s) (execute i here s)
         → Runs Goal here s
 
-pub code_splits : (image : Image) (here : ℕ) (first rest : List Instruction)
-    → HasCode image here (first ++ rest)
-    → (there : ℕ) × HasCode image there rest
+-- The same, by at least one instruction
+pub data RunsOn (image : Image) (mine : Range) (Goal : ℕ → Core → Type 0) : ℕ → Core → Type 0 where
+  starts : {here : ℕ} {s : Core} (i : Instruction)
+      → HasBytes image here (encode i)
+      → IsSupported i
+      → CanExecute i here s
+      → StaysIn mine (access_of i s)
+      → Runs image mine Goal (destination i here s) (execute i here s)
+      → RunsOn image mine Goal here s
+
+pub code_splits : (image : Image) {over : ℕ} (here : ℕ) (first rest : List Instruction)
+    → HasRest image over here (first ++ rest)
+    → (there : ℕ) × HasRest image over there rest
 code_splits image here [] rest has = (here, has)
 code_splits image here (_ ∷ first) rest has = code_splits image (here + 4) first rest has.1
 
@@ -123,24 +154,34 @@ is_long : {i : Instruction} → 0 < length (encode i)
 unfolding Rattle.object.specs.Code.little_endian
 is_long {i} = omega
 
-mod _ (image : Image) (mine : Range)
+mod _ (image : Image) {over : ℕ} (mine : Range)
     (is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47)
     {Goal : ℕ → Core → Type 0} where
   -- Any instruction that goes on to the next one
-  pub goes_on : {here : ℕ} {s : Core} (i : Instruction) (rest : List Instruction)
-      → HasCode image here (i ∷ rest)
+  pub starts_on : {here : ℕ} {s : Core} (i : Instruction) (rest : List Instruction)
+      → HasRest image over here (i ∷ rest)
       → CanExecute i here s
       → destination i here s ≡ add_bits 64 here 4
       → StaysIn mine (access_of i s)
-      → (HasCode image (here + 4) rest → Runs image mine Goal (here + 4) (execute i here s))
-      → Runs image mine Goal here s
+      → (HasRest image over (here + 4) rest → Runs image mine Goal (here + 4) (execute i here s))
+      → RunsOn image mine Goal here s
   unfolding add_bits
-  goes_on {here} {s} i rest has can on stays next =
-      let first = has.0.0.byte 0 is_long in
-      let less = is_low (here + 0) _ first in
-      does i has.0.0 has.0.1 can stays (
+  starts_on {here} {s} i rest has can on stays next =
+      let less = is_low (here + 0) _ (has.0.0.byte 0 is_long) in
+      starts i has.0.0 has.0.1 can stays (
         subst (λ pc. Runs image mine Goal pc (execute i here s)) (sym (on ∙ omega less))
           (next has.1))
+
+  pub goes_on : {here : ℕ} {s : Core} (i : Instruction) (rest : List Instruction)
+      → HasRest image over here (i ∷ rest)
+      → CanExecute i here s
+      → destination i here s ≡ add_bits 64 here 4
+      → StaysIn mine (access_of i s)
+      → (HasRest image over (here + 4) rest → Runs image mine Goal (here + 4) (execute i here s))
+      → Runs image mine Goal here s
+  goes_on i rest has can on stays next = elim (starts_on i rest has can on stays next) [
+    | starts i bytes supported can stays more ↦ does i bytes supported can stays more
+  ]
 
 -- ## Homes
 
@@ -229,7 +270,8 @@ home_is_mine count low top local room less = record {
   is_aligned = omega only room.is_aligned;
 }
 
-mod _ {image : Image} {is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47}
+mod _ {image : Image} {over : ℕ}
+    {is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47}
     {Goal : ℕ → Core → Type 0} {start : Core} {count low top : ℕ}
     (room : HasRoom count low top) where
   abbrev mine : Range
@@ -242,10 +284,10 @@ mod _ {image : Image} {is_low : (address n : ℕ) → image.bytes address ≡ so
       → local < count
       → word local ≡ some n
       → n < 2 ^ 64
-      → HasCode image here (load_home d local ∷ rest)
+      → HasRest image over here (load_home d local ∷ rest)
       → InFrame start low top word s
       → ((after : Core)
-          → HasCode image (here + 4) rest
+          → HasRest image over (here + 4) rest
           → InFrame start low top word after
           → read d after ≡ n
           → ((other : Register)
@@ -271,10 +313,10 @@ mod _ {image : Image} {is_low : (address n : ℕ) → image.bytes address ≡ so
       (local : ℕ)
       → local < count
       → read from s < 2 ^ 64
-      → HasCode image here (store_home from local ∷ rest)
+      → HasRest image over here (store_home from local ∷ rest)
       → InFrame start low top word s
       → ((after : Core)
-          → HasCode image (here + 4) rest
+          → HasRest image over (here + 4) rest
           → InFrame start low top (with_word word local (read from s)) after
           → ((other : Register) → read other after ≡ read other s)
           → Runs image mine Goal (here + 4) after)
@@ -326,14 +368,14 @@ mod _ {image : Image} {is_low : (address n : ℕ) → image.bytes address ≡ so
       {word : ℕ → Option ℕ} {here : ℕ} {s : Core} {rest : List Instruction} (i : Instruction)
       (d : Register) (n : ℕ)
       → IsScratch d
-      → HasCode image here (i ∷ rest)
+      → HasRest image over here (i ∷ rest)
       → CanExecute i here s
       → destination i here s ≡ add_bits 64 here 4
       → StaysIn mine (access_of i s)
       → execute i here s ≡ set d n s
       → InFrame start low top word s
       → ((after : Core)
-          → HasCode image (here + 4) rest
+          → HasRest image over (here + 4) rest
           → InFrame start low top word after
           → read d after ≡ n
           → ((other : Register)
@@ -353,11 +395,11 @@ mod _ {image : Image} {is_low : (address n : ℕ) → image.bytes address ≡ so
       → IsScratch d
       → now < 2 ^ 64
       → above ≡ now / 2 ^ 11
-      → HasCode image here (Shift Slli d d 11 ∷ OpImm Addi d d (now % 2 ^ 11) ∷ rest)
+      → HasRest image over here (Shift Slli d d 11 ∷ OpImm Addi d d (now % 2 ^ 11) ∷ rest)
       → InFrame start low top word s
       → read d s ≡ above
       → ((there : ℕ) (after : Core)
-          → HasCode image there rest
+          → HasRest image over there rest
           → InFrame start low top word after
           → read d after ≡ now
           → ((other : Register)
@@ -385,10 +427,10 @@ mod _ {image : Image} {is_low : (address n : ℕ) → image.bytes address ≡ so
       {word : ℕ → Option ℕ} {here : ℕ} {s : Core} (rest : List Instruction) (d : Register) (n : ℕ)
       → IsScratch d
       → n < 2 ^ 64
-      → HasCode image here (load_constant d n ++ rest)
+      → HasRest image over here (load_constant d n ++ rest)
       → InFrame start low top word s
       → ((there : ℕ) (after : Core)
-          → HasCode image there rest
+          → HasRest image over there rest
           → InFrame start low top word after
           → read d after ≡ n
           → ((other : Register)
@@ -405,7 +447,7 @@ mod _ {image : Image} {is_low : (address n : ℕ) → image.bytes address ≡ so
 
       either : (test : Bool)
           → ltb n (2 ^ 11) ≡ test
-          → HasCode image here (
+          → HasRest image over here (
               cond test
                 [ OpImm Addi d Zero n ]
                 [ OpImm Addi d Zero (n / 2 ^ 55), Shift Slli d d 11,

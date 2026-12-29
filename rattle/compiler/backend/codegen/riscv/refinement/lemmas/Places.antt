@@ -1,0 +1,129 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where some code is in its function: what MIR does after it, and what code follows it. A function
+-- that gets to the end of a loop's body is at a loop's head, and may go on from there forever. So its
+-- place has to be data, and not the proof that the rest is right, which would hold itself.
+
+from Prim use omega
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.riscv_assembler.specs.Instructions use Instruction
+from Rattle.riscv_assembler.specs.Machine use Core
+from Rattle.riscv_refinement.specs.Code use back_by, code_body, jump
+from Rattle.riscv_refinement.specs.Lemmas.Bodies use words
+from Rattle.riscv_refinement.specs.Lemmas.Runs use HasRest, InFrame
+from RattleDenotation.Context use Context, has_type
+from RattleDenotation.Denotation use Flow, after_block, after_iteration, and_then, run_body
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use Call, Op
+from RattleFunction.Processor use Image
+from RattleLanguage.Syntax use Body, Local, Ty
+from RattleLanguage.Value use Value
+from RattleTrees.Node use ◌⊕◌
+from RattleTrees.Proofs.Tree use again
+from RattleTrees.Tree use Tree, iterate, pure, step, ◌>>=◌
+from native.List use get_elem?, length, length-append
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use none-ne-some, some, some-injective
+from std.Path use ◌≡◌
+
+-- Each local's value has its type.
+abbrev pub AreTyped : Context → List Ty → Locals → Type 0
+AreTyped context types locals =
+    (local : Local) (value : Value)
+    → locals local ≡ some value
+    → (ty : Ty) × (get_elem? types local ≡ some ty) × (has_type context value ty ≡ true)
+
+-- Every enclosing block ends in the code that is left.
+abbrev pub AreBelow : List ℕ → ℕ → Type 0
+AreBelow targets below = (depth target : ℕ) → get_elem? targets depth ≡ some target → target ≤ below
+
+pub opened :
+    (targets : List ℕ) (below : ℕ) → AreBelow targets below → AreBelow (below ∷ targets) below
+opened _ below _ zero target is = omega only (some-injective below target is)
+opened _ _ are (suc depth) target is = are depth target is
+
+pub still_below : {targets : List ℕ} {rest : List Instruction} (others : List Instruction)
+    → AreBelow targets (length rest)
+    → AreBelow targets (length (others ++ rest))
+still_below {rest = rest} others below depth target is =
+    omega only (below depth target is, length-append others rest)
+
+mod _ (context : Context) (types : List Ty) where
+  abbrev pub iteration : Body → Locals → Tree (Op ⊕ Call) (Locals ⊎ Flow)
+  iteration body current =
+      run_body context types body current >>= λ flow. pure (after_iteration flow)
+
+  -- What follows the body of a loop
+  abbrev pub round : Body → (Flow → Tree (Op ⊕ Call) Value) → Flow → Tree (Op ⊕ Call) Value
+  round body next flow = pure (after_iteration flow) >>= again (iteration body) >>= next
+
+  -- `last` is what follows the function's body, and `over` is where its code ends.
+  mod _ (size : ℕ) (image : Image) (over : ℕ) (last : Flow → Tree (Op ⊕ Call) Value) where
+    pub data At
+        : (next : Flow → Tree (Op ⊕ Call) Value) (targets : List ℕ) (rest : List Instruction)
+          → Type 0 where
+      at_end : At last [] []
+      then_body :
+          {next : Flow → Tree (Op ⊕ Call) Value} {targets : List ℕ} {rest : List Instruction}
+          (others : Body) (later : List Instruction)
+          → code_body types size (length rest) targets others ≡ some later
+          → At next targets rest
+          → At
+              (λ flow. and_then (run_body context types others) flow >>= next)
+              targets
+              (later ++ rest)
+      then_jump :
+          {next : Flow → Tree (Op ⊕ Call) Value} {targets : List ℕ} {rest : List Instruction}
+          (finish others : List Instruction)
+          → jump (length others) ≡ some finish
+          → At next targets rest
+          → At next targets (finish ++ (others ++ rest))
+      in_block : {next : Flow → Tree (Op ⊕ Call) Value} {targets : List ℕ} {rest : List Instruction}
+          → At next targets rest
+          → At (λ flow. pure (after_block flow) >>= next) (length rest ∷ targets) rest
+      in_loop :
+          {next : Flow → Tree (Op ⊕ Call) Value} {targets : List ℕ} {rest : List Instruction}
+          (body : Body) (inside : List Instruction) (head : ℕ)
+          → code_body types size (suc (length rest)) (suc (length rest) ∷ targets) body
+            ≡ some inside
+          → length inside < 2 ^ 18
+          → HasRest image over head (inside ++ (back_by (length inside) ∷ rest))
+          → At next targets rest
+          → At (round body next) (suc (length rest) ∷ targets) (back_by (length inside) ∷ rest)
+
+    pub are_below :
+        {next : Flow → Tree (Op ⊕ Call) Value} {targets : List ℕ} {rest : List Instruction}
+        → At next targets rest
+        → AreBelow targets (length rest)
+    are_below at_end = λ _ target never. absurd (none-ne-some target never)
+    are_below (then_body _ later _ place) = still_below later (are_below place)
+    are_below (then_jump finish others _ place) =
+        still_below finish (still_below others (are_below place))
+    are_below (in_block {targets = targets} {rest = rest} place) =
+        opened targets (length rest) (are_below place)
+    are_below (in_loop {targets = targets} {rest = rest} _ _ _ _ _ _ place) =
+        opened targets (suc (length rest))
+          λ depth target is. omega only (are_below place depth target is)
+
+    -- An iteration has ended, and the code is at the jump back.
+    pub record IsHead (start : Core) (low top : ℕ) (tree : Tree (Op ⊕ Call) Value) (here : ℕ)
+        (s : Core) : Type 0 where
+      pub next : Flow → Tree (Op ⊕ Call) Value
+      pub targets : List ℕ
+      pub rest : List Instruction
+      pub body : Body
+      pub inside : List Instruction
+      pub head : ℕ
+      pub is_code :
+          code_body types size (suc (length rest)) (suc (length rest) ∷ targets) body ≡ some inside
+      pub is_near : length inside < 2 ^ 18
+      pub at_head : HasRest image over head (inside ++ (back_by (length inside) ∷ rest))
+      pub place : At next targets rest
+      pub locals : Locals
+      pub are_typed : AreTyped context types locals
+      pub is_here : HasRest image over here (back_by (length inside) ∷ rest)
+      pub has_frame : InFrame start low top (words locals) s
+      pub is_tree : tree ≡ step (iterate (iteration body) locals >>= next)

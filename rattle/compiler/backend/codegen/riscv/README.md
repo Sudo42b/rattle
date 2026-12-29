@@ -8,6 +8,7 @@ Compiles MIR to RV64IM code, one function at a time, for the calling convention 
 | `refinement/specs/Convention.antt` | the calling convention |
 | `refinement/specs/Code.antt` | `code_of`, the instructions for each function |
 | `refinement/specs/Processor.antt` | `Follows`, what is assumed of a chip |
+| `refinement/lemmas/Places.antt` | where code is in its function, and what holds at the head of a loop |
 | `refinement/lemmas/Theorem.antt` | that code does what its MIR does |
 | `refinement/lemmas/Sail.antt` | a chip made of the [model after Sail](../../../../rv64-model), which meets `Follows` |
 | `src/`, `proofs/` | the generator, and that it writes that code |
@@ -21,8 +22,9 @@ a jump to any other address traps without compressed instructions.
 Each instruction has four bytes, so the code is a function of the MIR here, where x86 has a relation. Where `code_of` is `none`,
 `compile` gives `None`.
 
-A jump only goes forward. `compile` makes a body's code from its end, so it knows each distance when it writes the jump, and there are
-no labels to fill in. A branch passes the jump after it, which reaches 1 MiB.
+A jump goes forward, or back over the body of a loop. `compile` makes a body's code from its end, so it knows each distance when it
+writes the jump, and there are no labels to fill in. A loop's body is made apart, before the jump back that ends it. A branch passes the
+jump after it, which reaches 1 MiB.
 
 ```sh
 bazel run //compiler/backend/codegen/riscv:riscv_backend.dev                          # open goals
@@ -33,12 +35,12 @@ compiler/backend/codegen/riscv/tests/fuzz/compare.sh bazel-bin/compiler/backend/
 ```
 
 What it takes: functions with no generics, up to 8 parameters and up to 253 locals, all of them `bool`s or integers of up to 64 bits,
-whose body has assignments, `cond`, `switch`, `block`, `exit`, `return` and `unreachable`. A value is an operand, or `+`, `-`, `*`, `&`, `|`, `^` or a comparison of two integers.
+whose body has assignments, `cond`, `switch`, `block`, `loop`, `exit`, `return` and `unreachable`. A value is an operand, or `+`, `-`, `*`, `&`, `|`, `^` or a comparison of two integers.
 
 What is left out:
 
-- Everything else: loops, other operators, casts, memory, calls, 128-bit integers, floats and atomics.
-- A jump past more than 262,142 instructions, which `compile` refuses.
+- Everything else: other operators, casts, memory, calls, 128-bit integers, floats and atomics.
+- A jump past more than 262,142 instructions, and a loop with more code than that. `compile` refuses both.
 - A proof that `compile` ends, as on x86.
 - A `Target` for RISC-V. The specs of functions still name x86-64's in places.
 - A contract on what `compile` refuses. The comparison tests some refusals.

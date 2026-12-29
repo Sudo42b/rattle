@@ -14,11 +14,11 @@ from Rattle.riscv_backend.specs.Lemmas.Emits use both_supported, bytes_of-append
 from Rattle.riscv_backend.specs.Puts use Puts, before, joined
 from Rattle.riscv_backend.types use ending-Ending as Ending
 from Rattle.riscv_refinement.specs.Code use
-    Code, an_int, code_arms, code_body, code_statement, code_tests, jump, load_constant,
+    Code, an_int, back_by, code_arms, code_body, code_statement, code_tests, jump, load_constant,
     load_operand, operand_scalar
 from Rattle.riscv_refinement.specs.Convention use widened
 from RattleLanguage.Syntax use
-    Arms, Body, IntTy, Operand, Statement, Ty, arm, block, int, otherwise, switch, ◌⨾◌
+    Arms, Body, IntTy, Operand, Statement, Ty, arm, block, int, loop, otherwise, switch, ◌⨾◌
 from RattleLanguage.Types use scalar
 from RattleLanguage.Value use width
 from RattleLemmas.Proofs.Rules use elements
@@ -185,6 +185,27 @@ mod _ (types : List Ty) (size : ℕ) where
         ∙ ap (λ (e : Ending). length it.code + e.count) is_b;
     same_targets = ap (λ (e : Ending). e.targets) is_d;
   }
+
+  -- The body's code was made apart, from the jump back on.
+  pub puts_loop : (body : Body) {a b c d : Ending} {count : ℕ}
+      → b ≡ record { pieces = []; count = a.count + 1; targets = a.targets ++ [ a.count + 1 ] }
+      → (it : Puts b (Body_ body) c) → count ≡ c.count - b.count
+      → count < 2 ^ 18
+      → Puts a (λ _ _. some (it.code ++ [ back_by count ])) d
+      → Puts a (Statement_ (loop body)) d
+  puts_loop body {a} {b} {count = count} is_b it is_length near all =
+      let same : count ≡ length it.code = is_length ∙ passed it in
+      let within : ltb (length it.code) (2 ^ 18) ≡ true = grind_qf only (near, same) in
+      let is_inside : code_body types size (suc a.count) (suc a.count ∷ reverse a.targets) body
+          ≡ some it.code =
+        subst (λ n. code_body types size n (n ∷ reverse a.targets) body ≡ some it.code)
+          {x = a.count + 1} {y = suc a.count} omega
+          (ap (λ them. code_body types size (a.count + 1) them body)
+              (sym (reverse-append a.targets [ a.count + 1 ]))
+            ∙ sym (ap (λ (e : Ending). code_body types size e.count (reverse e.targets) body) is_b)
+            ∙ it.is_code) in
+      wants (Statement_ (loop body)) all
+        (rw (is_inside, within) (ap (λ n. some (it.code ++ [ back_by n ])) (sym same)))
 
   pub puts_cond :
       (condition : Operand) (on_true on_false : Body) {a b c d e : Ending}

@@ -5,6 +5,7 @@ pub mod Encodings
 pub mod Functions
 pub mod Operators
 pub mod Placements
+pub mod Places
 pub mod Jumps
 pub mod Runs
 pub mod Sail
