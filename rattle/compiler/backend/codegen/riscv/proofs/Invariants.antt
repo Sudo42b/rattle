@@ -2,16 +2,21 @@
 
 from RattleGenerated.Prelude use ThisTarget
 mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
-from Prim.Native.Nat use ◌-◌
+from Prim.Native.Nat use ℕ, ◌-◌
 from Rattle.base.specs.Text use Bytes
-from Rattle.mir.specs.Bodies use body_of
-from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.contracts use bytes-Writer-read-Hidden
+from Rattle.mir.specs.Bodies use arms_with, body_of
+from Rattle.mir.specs.Meaning use int_ty_of, ty_of
 use Rattle.riscv_backend.crate.given {𝓁} as goal
 from Rattle.riscv_backend.specs.Emits use Emits
-from Rattle.riscv_refinement.specs.Code use code_body, has_code, scalar_of, store_parameters
+from Rattle.riscv_backend.specs.Lemmas.Puts use arms_before
+from Rattle.riscv_backend.specs.Puts use Puts, before, joined
+from Rattle.riscv_refinement.specs.Code use
+    code_arms, code_body, code_tests, has_code, scalar_of, store_parameters
 from RattleLanguage.Options use all
+from RattleLanguage.Syntax use Arms, Body
 from std.Bool use true
-from std.List use map
+from std.List use List, map, ◌++◌
 from std.Option use some
 from std.Path use ◌≡◌
 
@@ -30,14 +35,48 @@ function-store_parameters = record {
       → Emits now.args.out.old (some (store_parameters 0 now.args.count)) last;
 }
 
-abbrev pub statement-compile_body : goal.statement-compile_body-given {0}
-statement-compile_body = record {
-  loop-statement = λ now.
-      (now.count ≡ now.args.count)
-      × (now.size ≡ now.args.size)
-      × ((last : Bytes)
-          → Emits now.out.old
-              (code_body now.args.count now.args.size (body_of now.statement-iterator)) last
-          → Emits now.args.out.old (code_body now.args.count now.args.size (body_of now.args.body))
-              last);
+abbrev pub body-statements_of : goal.body-statements_of-given {0}
+body-statements_of = record {
+  loop-statement = λ now. before now.all (body_of now.statement-iterator) ≡ body_of now.args.body;
+}
+
+abbrev pub body-collect : ⦃the-bytes-Writer-read : bytes-Writer-read-Hidden {𝓁}⦄ (generics : _)
+    → goal.body-collect-given {0} generics
+body-collect _ = record { loop-element = λ now. now.all ++ now.element-iterator ≡ now.args.list }
+
+abbrev pub body-put_body : goal.body-put_body-given {0}
+body-put_body = record {
+  loop-statements = λ now.
+      (done : Body) × (before now.statements done ≡ body_of now.args.body)
+      × Puts now.args.ending.old
+          (λ below targets.
+            code_body (map ty_of now.args.types.now) now.args.size below targets done)
+          now.ending.old;
+}
+
+abbrev pub body-put_arms : goal.body-put_arms-given {0}
+body-put_arms = record {
+  loop-arms = λ now.
+      (done : Arms) × (arms_before now.arms done
+        ≡ arms_with body_of now.args.arms now.args.otherwise)
+      × Puts now.args.ending.old
+          (λ below targets.
+            code_arms (map ty_of now.args.types.now) now.args.size (int_ty_of now.args.own) below
+              targets done)
+          now.ending.old;
+}
+
+abbrev pub body-put_tests : goal.body-put_tests-given {0}
+body-put_tests = record {
+  loop-keys = λ now.
+      (done : List ℕ) × (now.keys ++ done ≡ now.args.keys)
+      × Puts now.args.ending.old
+          (λ below _. code_tests (int_ty_of now.args.own) (below - now.args.past) done)
+          now.ending.old;
+}
+
+abbrev pub ending-impl-Ending-append_to : goal.ending-impl-Ending-append_to-given {0}
+ending-impl-Ending-append_to = record {
+  loop-pieces =
+      λ now. now.out.old ++ joined now.pieces ≡ now.args.out.old ++ joined now.args.self.pieces;
 }

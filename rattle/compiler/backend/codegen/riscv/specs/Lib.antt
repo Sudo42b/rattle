@@ -3,3 +3,5 @@ pub mod Emits
 -- What the bytes of a whole function are.
 pub mod Compiled
 pub mod Lemmas
+-- What a function that puts code before the rest promises.
+pub mod Puts

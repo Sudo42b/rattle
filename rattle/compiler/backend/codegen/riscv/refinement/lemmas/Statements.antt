@@ -1,0 +1,969 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the code of statements and bodies does. A body may go on after its end, leave for the end of
+-- an enclosing block, or return. So each proof takes a proof for every way on (`After`), and gives
+-- one for the start of the code.
+
+from Prim use cc, grind_qf, omega, rw
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.riscv_assembler.specs.Instructions use A0, Bne, Branch, Instruction, T0, T1, Zero
+from Rattle.riscv_assembler.specs.Machine use Core, read
+from Rattle.riscv_refinement.specs.Code use
+    Scalar, a_bool, a_float, an_int, code_arms, code_body, code_rvalue, code_statement, code_tests,
+    has_code, jump, leave, load_constant, load_operand, operand_scalar, scalar_of, store_home
+from Rattle.riscv_refinement.specs.Convention use widened
+from Rattle.riscv_refinement.specs.Lemmas.Bodies use
+    AreKnown, IsComputed, computes_rvalue, loads_operand, run_covered, words, words_after
+from Rattle.riscv_refinement.specs.Lemmas.Jumps use drop-past, jumps, passes_unless
+from Rattle.riscv_refinement.specs.Lemmas.Runs use
+    HasRoom, InFrame, Runs, ends, loads_constant, stores_home, with_word
+from Rattle.riscv_refinement.specs.Lemmas.Trees use HaveCode, is_a
+from Rattle.riscv_refinement.specs.Lemmas.Values use
+    IsA, carried, constant_word, is_bool, is_int, typed, word_fits
+from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, wide, wide-lt, wide-mod, word_of
+from Rattle.riscv_refinement.specs.Processor use HasCode
+from RattleDenotation.Context use Action, Context, as_bits, as_bool, gives, has_type
+from RattleDenotation.Denotation use
+    Flow, after_block, and_then, exiting, finish_with, normally, or_fault, reserving, returning,
+    run_action, run_arms, run_body, run_statement, write
+from RattleDenotation.Expressions use Locals, evaluate, read as value_of, update
+from RattleDenotation.Operations use Call, Op, for_tables
+from RattleDenotation.Tables use late_method
+from RattleFunction.Processor use Image
+from RattleLanguage.Bytes use range
+from RattleLanguage.Options use bind, find, is_some, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use to_bits-lt
+from RattleLanguage.Syntax use
+    Arms, Body, IntTy, Local, Operand, Rvalue, Statement, Ty, arm, assign, block, constant, copy,
+    exit, i128, otherwise, return, skip, switch, u128, unreachable, ◌⨾◌
+from RattleLanguage.Target use Target, bits64
+from RattleLanguage.Value use Value, to_bits, width
+from RattleTrees.Node use fault, ◌⊕◌
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, pure-bind
+from RattleTrees.Tree use Tree, node, pure, ◌>>=◌
+from native.Bool use eqb, ltb
+from native.List use drop, drop_left, get_elem?, length, length-append
+use native.Nat
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Types
+
+-- Each local's value has its type.
+abbrev pub AreTyped : Context → List Ty → Locals → Type 0
+AreTyped context types locals =
+    (local : Local) (value : Value)
+    → locals local ≡ some value
+    → (ty : Ty) × (get_elem? types local ≡ some ty) × (has_type context value ty ≡ true)
+
+type_has_code : (types : List Ty) (local : ℕ) (ty : Ty)
+    → HaveCode types
+    → get_elem? types local ≡ some ty
+    → has_code (scalar_of ty) ≡ true
+type_has_code [] _ ty _ never = absurd (none-ne-some ty never)
+type_has_code (first ∷ _) zero ty have is =
+    subst (λ t. has_code (scalar_of t) ≡ true) (some-injective first ty is) (grind_qf only have)
+type_has_code (_ ∷ rest) (suc local) ty have is =
+    type_has_code rest local ty (grind_qf only have) is
+
+bits_fit : (own : IntTy) → is_short own ≡ true → {m : ℕ} → m < 2 ^ width own → m < 2 ^ 64
+bits_fit u128 never _ = absurd (cc only never)
+bits_fit i128 never _ = absurd (cc only never)
+bits_fit _ _ less = omega less
+
+typed_after :
+    (context : Context) (types : List Ty) (locals : Locals) (target : Local) (ty : Ty)
+    (value : Value)
+    → AreTyped context types locals
+    → get_elem? types target ≡ some ty
+    → has_type context value ty ≡ true
+    → AreTyped context types (update locals target value)
+typed_after context types locals target ty value are is right other found has =
+    either (eqb other target) refl has
+  where
+    either : (test : Bool)
+        → eqb other target ≡ test
+        → cond test (some value) (locals other) ≡ some found
+        → (ty : Ty) × (get_elem? types other ≡ some ty) × (has_type context found ty ≡ true)
+    either true same is_value =
+        let is_target : other ≡ target = grind_qf only same in
+        (ty, ap (get_elem? types) is_target ∙ is,
+          subst (λ v. has_type context v ty ≡ true) (some-injective value found is_value) right)
+    either false _ before = are other found before
+
+-- Which bits a widened word stands for
+same_bits : (own : IntTy) (a b : ℕ)
+    → is_short own ≡ true
+    → a < 2 ^ width own
+    → b < 2 ^ width own
+    → eqb (wide own a) (wide own b) ≡ eqb a b
+same_bits own a b short less_a less_b = by_test (eqb a b) refl (eqb (wide own a) (wide own b)) refl
+  where
+    by_test : (test : Bool)
+        → eqb a b ≡ test
+        → (wides : Bool) → eqb (wide own a) (wide own b) ≡ wides
+        → wides ≡ test
+    by_test true _ true _ = refl
+    by_test false _ false _ = refl
+    by_test true same false differ =
+        let is : a ≡ b = grind_qf only same in
+        let itself : eqb (wide own b) (wide own b) ≡ true = grind_qf in
+        absurd (cc only (rw is at differ, itself))
+    by_test false differ true same =
+        let is : wide own a ≡ wide own b = grind_qf only same in
+        let bits : a ≡ b =
+          sym (native.Nat.mod-eq_of_lt less_a)
+          ∙ sym (wide-mod own a short (bits_fit own short less_a))
+          ∙ ap (λ n. n % 2 ^ width own) is
+          ∙ wide-mod own b short (bits_fit own short less_b)
+          ∙ native.Nat.mod-eq_of_lt less_b in
+        absurd (grind_qf only (bits, differ))
+
+no_table :
+    (machine : Target) (types : List Ty) (size below : ℕ) (targets : List ℕ) (first : Statement)
+    (code : List Instruction)
+    → code_statement types size below targets first ≡ some code
+    → late_method first ≡ none
+no_table machine types size below targets (assign target rvalue) code is =
+    let (_, _, more) =
+      bind_found (only_if (ltb target (length types)) target)
+        (λ _.
+          bind (code_rvalue (length types) rvalue)
+            λ first. some (first ++ [ store_home T0 target ]))
+        is in
+    let (first, is_first, _) =
+      bind_found (code_rvalue (length types) rvalue)
+        (λ first. some (first ++ [ store_home T0 target ])) more in
+    (run_covered (length types) machine rvalue target first is_first).0
+no_table _ _ _ _ _ (Statement.cond _ _ _) _ _ = refl
+no_table _ _ _ _ _ (switch _ _) _ _ = refl
+no_table _ _ _ _ _ (block _) _ _ = refl
+no_table _ _ _ _ _ (exit _) _ _ = refl
+no_table _ _ _ _ _ (return _) _ _ = refl
+no_table _ _ _ _ _ unreachable _ _ = refl
+no_table _ _ _ _ _ _ code never = absurd (none-ne-some code never)
+
+mod _ (context : Context) (has_words : context.declarations.target.pointer_size ≡ bits64)
+    (types : List Ty) (have : HaveCode types) (size : ℕ) {image : Image}
+    (is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47)
+    {Goal : Tree (Op ⊕ Call) Value → ℕ → Core → Type 0}
+    (faulty : (here : ℕ) (s : Core) → Goal (node fault) here s) {start : Core} {low top : ℕ}
+    (room : HasRoom (length types) low top) where
+  abbrev count : ℕ
+  count = length types
+
+  -- The code from here does what is left of the function.
+  abbrev pub Works : Tree (Op ⊕ Call) Value → ℕ → Core → Type 0
+  Works tree = Runs image (range low (top - low)) (Goal tree)
+
+  abbrev pub In : Locals → Core → Type 0
+  In locals = InFrame start low top (words locals)
+
+  -- Every way on, with this code after it
+  pub record After (next : Flow → Tree (Op ⊕ Call) Value) (targets : List ℕ)
+      (rest : List Instruction) : Type 0 where
+    pub goes_on : (there : ℕ) (s : Core) (locals : Locals)
+        → AreTyped context types locals
+        → HasCode image there rest
+        → In locals s
+        → Works (next (normally locals)) there s
+    pub leaves_for : (depth target there : ℕ) (s : Core) (locals : Locals)
+        → get_elem? targets depth ≡ some target
+        → AreTyped context types locals
+        → HasCode image there (drop (length rest - target) rest)
+        → In locals s
+        → Works (next (exiting depth locals)) there s
+    pub returns :
+        (value : Value) (kind : Scalar) (others : List Instruction) (there : ℕ) (s : Core)
+        (locals : Locals)
+        → IsA kind value
+        → HasCode image there (leave size ++ others)
+        → In locals s
+        → read A0 s ≡ word_of value
+        → Works (next (returning value)) there s
+
+  abbrev AreBelow : List ℕ → ℕ → Type 0
+  AreBelow targets below =
+      (depth target : ℕ) → get_elem? targets depth ≡ some target → target ≤ below
+
+  known : (locals : Locals) → AreTyped context types locals → AreKnown locals
+  known locals are local value found =
+      let (ty, is_there, right) = are local value found in
+      let (kind, _, is) =
+        is_a context has_words ty value (type_has_code types local ty have is_there) right in
+      (kind, is)
+
+  fails :
+      {tree : Tree (Op ⊕ Call) Value} {here : ℕ} {s : Core} → tree ≡ node fault → Works tree here s
+  fails {here = here} {s = s} is = subst (λ t. Works t here s) (sym is) (ends (faulty here s))
+
+  -- The same ways on, from further up
+  further :
+      {next : Flow → Tree (Op ⊕ Call) Value} {targets : List ℕ} {rest : List Instruction}
+      (others : List Instruction)
+      → AreBelow targets (length rest)
+      → After next targets rest
+      → (depth target there : ℕ) (s : Core) (locals : Locals)
+      → get_elem? targets depth ≡ some target
+      → AreTyped context types locals
+      → HasCode image there (drop (length (others ++ rest) - target) (others ++ rest))
+      → In locals s
+      → Works (next (exiting depth locals)) there s
+  further {rest = rest} others below after depth target there s locals is are has frame =
+      after.leaves_for depth target there s locals is are
+        (subst (λ code. HasCode image there code)
+          (drop-past others rest target (below depth target is)) has)
+        frame
+
+  still_below : {targets : List ℕ} {rest : List Instruction} (others : List Instruction)
+      → AreBelow targets (length rest)
+      → AreBelow targets (length (others ++ rest))
+  still_below {rest = rest} others below depth target is =
+      omega only (below depth target is, length-append others rest)
+
+  -- Before a jump past `others`
+  before_jump :
+      {next : Flow → Tree (Op ⊕ Call) Value} {targets : List ℕ} {rest : List Instruction}
+      (finish others : List Instruction)
+      → jump (length others) ≡ some finish
+      → AreBelow targets (length rest)
+      → After next targets rest
+      → After next targets (finish ++ (others ++ rest))
+  before_jump {next} {rest = rest} finish others is_jump below after = record {
+    goes_on = λ there s locals are has frame.
+        jumps image (range low (top - low)) is_low {Goal = Goal (next (normally locals))}
+          (length others) finish (others ++ rest) is_jump has
+          λ there more.
+            after.goes_on there s locals are
+              (subst (λ code. HasCode image there code) (drop_left others rest) more) frame;
+    leaves_for = λ depth target there s locals is are has frame.
+        further others below after depth target there s locals is are
+          (subst (λ code. HasCode image there code)
+            (drop-past finish (others ++ rest) target (still_below others below depth target is))
+            has)
+          frame;
+    returns = after.returns;
+  }
+
+  -- What the operand of a switch is
+  operand_is : (source : Operand) (locals : Locals) (own : IntTy) (value : Value)
+      → AreTyped context types locals
+      → operand_scalar types size source ≡ some (an_int own)
+      → value_of context locals source ≡ some value
+      → IsA (an_int own) value
+  operand_is (copy local) locals own value are is found =
+      let (ty, is_there, right) = are local value found in
+      let is_own : scalar_of ty ≡ some (an_int own) =
+        sym (ap (λ (it : Option Ty). bind it scalar_of) is_there) ∙ is in
+      let (is_type, short) = carried context has_words ty (an_int own) is_own refl in
+      typed context has_words (an_int own) ty value is_type short right
+  operand_is (constant ty bits) _ own value _ is found =
+      let (is_type, short) = carried context has_words ty (an_int own) is refl in
+      (constant_word context has_words (an_int own) ty bits value is_type short found).0
+
+  -- ## Keys
+
+  mod _ {Aim : ℕ → Core → Type 0} (own : IntTy) (bits : ℕ) (short : is_short own ≡ true)
+      (is_less : bits < 2 ^ width own) (locals : Locals) where
+    abbrev Tests : (there : ℕ) → List Instruction → Type 0
+    Tests there code =
+        (s : Core)
+        → HasCode image there code
+        → In locals s
+        → read T0 s ≡ wide own bits
+        → Runs image (range low (top - low)) Aim there s
+
+    runs_tests : (keys : List ℕ) (past : ℕ) (code rest : List Instruction) {here : ℕ} {s : Core}
+        → code_tests own past keys ≡ some code
+        → HasCode image here (code ++ rest)
+        → In locals s
+        → read T0 s ≡ wide own bits
+        → (is_some (find (eqb bits) keys) ≡ true → (there : ℕ) → Tests there rest)
+        → (is_some (find (eqb bits) keys) ≡ false → (there : ℕ) → Tests there (drop past rest))
+        → Runs image (range low (top - low)) Aim here s
+    runs_tests [] past code rest {s = s} is_code has frame in_t0 _ if_not =
+        jumps image (range low (top - low)) is_low past code rest is_code has
+          λ there more. if_not refl there s more frame in_t0
+    runs_tests (key ∷ keys) past code rest {here} {s} is_code has frame in_t0 if_found if_not =
+        let (others, is_others, more) =
+          bind_found (code_tests own past keys)
+            (λ others. bind (only_if (ltb key (2 ^ width own)) key) λ _.
+              bind (jump (length others)) λ enter.
+                some (load_constant T1 (wide own key) ++ (Branch Bne T0 T1 8 ∷ enter) ++ others))
+            is_code in
+        let (_, is_key, most) =
+          bind_found (only_if (ltb key (2 ^ width own)) key)
+            (λ _. bind (jump (length others)) λ enter.
+              some (load_constant T1 (wide own key) ++ (Branch Bne T0 T1 8 ∷ enter) ++ others))
+            more in
+        let (enter, is_enter, last) =
+          bind_found (jump (length others))
+            (λ enter.
+              some (load_constant T1 (wide own key) ++ (Branch Bne T0 T1 8 ∷ enter) ++ others))
+            most in
+        let less : key < 2 ^ width own =
+          grind_qf only (only_if_found (ltb key (2 ^ width own)) key is_key).0 in
+        let load = load_constant T1 (wide own key) in
+        let test = Branch Bne T0 T1 8 ∷ enter in
+        let parts : HasCode image here (load ++ (test ++ (others ++ rest))) =
+          subst (λ them. HasCode image here them)
+            (sym (ap (λ them. them ++ rest) (some-injective (load ++ test ++ others) code last))
+              ∙ append_assoc (load ++ test) others rest
+              ∙ append_assoc load test (others ++ rest))
+            has in
+        loads_constant {is_low = is_low} room (test ++ (others ++ rest)) T1 (wide own key) refl
+          (wide-lt own key short (bits_fit own short less)) parts frame
+          λ there after at_test kept in_t1 keeps.
+            let still : read T0 after ≡ wide own bits = keeps T0 refl ∙ in_t0 in
+            let same : eqb (read T0 after) (read T1 after) ≡ eqb bits key =
+              rw (still, in_t1) (same_bits own bits key short is_less less) in
+            passes_unless image (range low (top - low)) is_low T0 T1 (length others) enter
+              (others ++ rest) refl is_enter at_test
+              (λ equal there more.
+                let is_found : is_some (find (eqb bits) (key ∷ keys)) ≡ true =
+                  rw (sym same ∙ equal) refl in
+                if_found is_found there after
+                  (subst (λ them. HasCode image there them) (drop_left others rest) more) kept
+                  still)
+              λ differ there more.
+                let is_later : is_some (find (eqb bits) (key ∷ keys))
+                    ≡ is_some (find (eqb bits) keys) =
+                  rw (sym same ∙ differ) refl in
+                runs_tests keys past others rest is_others more kept still
+                  (λ is. if_found (is_later ∙ is)) λ is. if_not (is_later ∙ is)
+
+  -- ## Statements
+
+  four : (a b c d e : List Instruction) → (a ++ b ++ c ++ d) ++ e ≡ a ++ (b ++ (c ++ (d ++ e)))
+  four a b c d e =
+      append_assoc (a ++ b ++ c) d e
+      ∙ append_assoc (a ++ b) c (d ++ e)
+      ∙ append_assoc a b (c ++ (d ++ e))
+
+  -- The meaning of some statements, once their operand has been read
+  abbrev chooses : (on_true on_false : Body)
+      → Locals
+      → (Flow → Tree (Op ⊕ Call) Value)
+      → Option Value
+      → Tree (Op ⊕ Call) Value
+  chooses on_true on_false locals next found =
+      or_fault (bind found as_bool)
+      >>= (λ holds.
+          cond holds (run_body context types on_true locals)
+            (run_body context types on_false locals))
+      >>= next
+
+  abbrev switches :
+      Arms → Locals → (Flow → Tree (Op ⊕ Call) Value) → Option Value → Tree (Op ⊕ Call) Value
+  switches arms locals next found =
+      or_fault (bind found as_bits) >>= (λ bits. run_arms context types arms bits locals) >>= next
+
+  abbrev ending : (Flow → Tree (Op ⊕ Call) Value) → Option Value → Tree (Op ⊕ Call) Value
+  ending next found = or_fault (bind found λ value. some (returning value)) >>= next
+
+  runs_assign :
+      (target : Local) (rvalue : Rvalue) (locals : Locals) (first rest : List Instruction)
+      (next : Flow → Tree (Op ⊕ Call) Value) {here : ℕ} {s : Core}
+      → AreTyped context types locals
+      → target < count
+      → code_rvalue count rvalue ≡ some first
+      → ((there : ℕ) (now : Core) (last : Locals)
+          → AreTyped context types last
+          → HasCode image there rest
+          → In last now
+          → Works (next (normally last)) there now)
+      → HasCode image here (first ++ (store_home T0 target ∷ rest))
+      → In locals s
+      → Works (run_statement context types (assign target rvalue) locals >>= next) here s
+  runs_assign target rvalue locals first rest next {here} {s} are in_range is_first after has
+        frame =
+      by_value (
+        computes_rvalue context has_words {is_low = is_low} {Goal = Goal whole} types room rvalue
+          locals first (known locals are) is_first)
+    where
+      whole : Tree (Op ⊕ Call) Value
+      whole = run_statement context types (assign target rvalue) locals >>= next
+
+      from : Option Action → Tree (Op ⊕ Call) Value
+      from action = run_action action >>= finish_with context types locals target >>= next
+
+      is_plain : whole ≡ from (evaluate context locals rvalue)
+      is_plain =
+          ap (λ tree. tree >>= finish_with context types locals target >>= next)
+            ((run_covered count context.declarations.target rvalue target first is_first).1
+              (evaluate context locals rvalue))
+
+      by_value :
+          (evaluate context locals rvalue ≡ none)
+            ⊎ IsComputed context has_words {image = image} {is_low = is_low} {Goal = Goal whole}
+                {start = start} {low = low} {top = top} types room locals first
+                (evaluate context locals rvalue)
+          → Works whole here s
+      by_value (inl undefined) = fails (
+          is_plain
+          ∙ ap from undefined
+          ∙ ap (λ tree. tree >>= next) (fault-bind (finish_with context types locals target))
+          ∙ fault-bind next)
+      by_value (inr it) = by_write (write context types locals target it.value) refl
+        where
+          written : Option Locals → Tree (Op ⊕ Call) Value
+          written it = or_fault (bind it λ changed. some (normally changed)) >>= next
+
+          is_written : whole ≡ written (write context types locals target it.value)
+          is_written =
+              is_plain
+              ∙ ap from it.is_found
+              ∙ ap (λ tree. tree >>= next)
+                  (pure-bind it.value (finish_with context types locals target))
+
+          changed : Locals
+          changed = update locals target it.value
+
+          by_write : (found : Option Locals)
+              → write context types locals target it.value ≡ found
+              → Works whole here s
+          by_write none is = fails (is_written ∙ ap written is ∙ fault-bind next)
+          by_write (some last) is =
+              let (ty, is_there, checked) =
+                bind_found (get_elem? types target)
+                  (λ ty. only_if (has_type context it.value ty) changed) is in
+              let (right, same) = only_if_found (has_type context it.value ty) changed checked in
+              let goes : next (normally changed) ≡ whole = sym (
+                is_written
+                ∙ ap written (is ∙ ap some (sym same))
+                ∙ pure-bind (normally changed) next) in
+              it.computes (store_home T0 target ∷ rest) here s has frame
+                λ there loaded has_store kept in_t0.
+                  stores_home {is_low = is_low} room T0 target in_range
+                    (subst (λ n. n < 2 ^ 64) (sym in_t0) (word_fits it.kind it.value it.is))
+                    has_store kept
+                    λ stored has_rest still _.
+                      subst (λ t. Works t (there + 4) stored) goes
+                        (after (there + 4) stored changed
+                          (typed_after context types locals target ty it.value are is_there right)
+                          has_rest
+                          (subst (λ them. InFrame start low top them stored)
+                            (λ i local.
+                              (ap (λ n. with_word (words locals) target n local) in_t0
+                                  ∙ sym (words_after locals target it.value local))
+                                i)
+                            still))
+
+  -- The branch of a `cond`, once `t0` has the condition
+  chosen_by :
+      (value : Value) (kind : Scalar) (on_true on_false : Body) (locals : Locals)
+      (next : Flow → Tree (Op ⊕ Call) Value) (pass middle others : List Instruction)
+      {condition : Operand} {here : ℕ} {s : Core}
+      → IsA kind value
+      → value_of context locals condition ≡ some value
+      → jump (length middle) ≡ some pass
+      → HasCode image here ((Branch Bne T0 Zero 8 ∷ pass) ++ (middle ++ others))
+      → In locals s
+      → read T0 s ≡ word_of value
+      → ((there : ℕ) (now : Core)
+          → HasCode image there (middle ++ others)
+          → In locals now
+          → Works (run_body context types on_true locals >>= next) there now)
+      → ((there : ℕ) (now : Core)
+          → HasCode image there others
+          → In locals now
+          → Works (run_body context types on_false locals >>= next) there now)
+      → Works (chooses on_true on_false locals next (value_of context locals condition)) here s
+  chosen_by value kind on_true on_false locals next pass middle others {condition} {here} {s} is
+        found is_pass has frame in_t0 if_true if_false =
+      subst (λ v. Works (chooses on_true on_false locals next v) here s) (sym found)
+        (by_value value kind is in_t0)
+    where
+      by_value : (value : Value) (kind : Scalar)
+          → IsA kind value
+          → read T0 s ≡ word_of value
+          → Works (chooses on_true on_false locals next (some value)) here s
+      by_value _ _ (is_int _ _ _) _ = fails (ap (λ t. t >>= next) (fault-bind _) ∙ fault-bind next)
+      by_value _ _ (is_bool true) is_one =
+          passes_unless image (range low (top - low)) is_low T0 Zero (length middle) pass
+            (middle ++ others) refl is_pass has (λ never. absurd (cc only (rw is_one at never)))
+            λ _ there more.
+              subst (λ t. Works t there s) (sym (ap (λ t. t >>= next) (pure-bind true _)))
+                (if_true there s more frame)
+      by_value _ _ (is_bool false) is_zero =
+          passes_unless image (range low (top - low)) is_low T0 Zero (length middle) pass
+            (middle ++ others) refl is_pass has
+            (λ _ there more.
+              subst (λ t. Works t there s) (sym (ap (λ t. t >>= next) (pure-bind false _)))
+                (if_false there s
+                  (subst (λ them. HasCode image there them) (drop_left middle others) more) frame))
+            λ never. absurd (cc only (rw is_zero at never))
+
+  runs_switch :
+      (source : Operand) (arms : Arms) (targets : List ℕ) (locals : Locals)
+      (code rest : List Instruction) (next : Flow → Tree (Op ⊕ Call) Value) {here : ℕ} {s : Core}
+      → AreTyped context types locals
+      → code_statement types size (length rest) targets (switch source arms) ≡ some code
+      → HasCode image here (code ++ rest)
+      → In locals s
+      → ((own : IntTy) (bits : ℕ) (others : List Instruction) (there : ℕ) (now : Core)
+          → is_short own ≡ true
+          → bits < 2 ^ width own
+          → code_arms types size own (length rest) targets arms ≡ some others
+          → HasCode image there (others ++ rest)
+          → In locals now
+          → read T0 now ≡ wide own bits
+          → Works (run_arms context types arms bits locals >>= next) there now)
+      → Works (run_statement context types (switch source arms) locals >>= next) here s
+  runs_switch source arms targets locals code rest next {here} {s} are is_code has frame go =
+      let (test, is_test, more) =
+        bind_found (load_operand count T0 source)
+          (λ test. elim (operand_scalar types size source) as (λ _. Option (List Instruction)) [
+            | some (an_int own) ↦
+                bind (code_arms types size own (length rest) targets arms)
+                  λ others. some (test ++ others)
+            | _ ↦ none
+          ])
+          is_code in
+      by_kind (operand_scalar types size source) refl test is_test more
+    where
+      whole : Tree (Op ⊕ Call) Value
+      whole = run_statement context types (switch source arms) locals >>= next
+
+      by_value : (own : IntTy) (others : List Instruction) (value : Value) {there : ℕ} {now : Core}
+          → code_arms types size own (length rest) targets arms ≡ some others
+          → value_of context locals source ≡ some value
+          → IsA (an_int own) value
+          → HasCode image there (others ++ rest)
+          → In locals now
+          → read T0 now ≡ word_of value
+          → Works whole there now
+      by_value own others _ {there} {now} is_others found (is_int n short _) at_arms kept in_t0 =
+          subst (λ t. Works t there now)
+            (sym (
+              ap (λ v. switches arms locals next v) found
+              ∙ ap (λ t. t >>= next)
+                  (pure-bind (to_bits own n) λ bits. run_arms context types arms bits locals)))
+            (go own (to_bits own n) others there now short (to_bits-lt own n) is_others at_arms kept
+              in_t0)
+
+      by_kind : (found : Option Scalar)
+          → operand_scalar types size source ≡ found
+          → (test : List Instruction) → load_operand count T0 source ≡ some test
+          → (elim found as (λ _. Option (List Instruction)) [
+            | some (an_int own) ↦
+                bind
+                  (code_arms types size own (length rest) targets arms)
+                  λ others. some (test ++ others)
+            | _ ↦ none
+          ])
+            ≡ some code
+          → Works whole here s
+      by_kind (some (an_int own)) is test is_test more =
+          let (others, is_others, last) =
+            bind_found (code_arms types size own (length rest) targets arms)
+              (λ others. some (test ++ others)) more in
+          elim (loads_operand context has_words {is_low = is_low} {Goal = Goal whole} types room T0
+            source locals test refl (known locals are) is_test) [
+              | inl undefined ↦ fails (
+                  ap (λ v. switches arms locals next v) undefined
+                  ∙ ap (λ t. t >>= next) (fault-bind _)
+                  ∙ fault-bind next)
+              | inr it ↦
+                  it.loads (others ++ rest) here s
+                    (subst (λ them. HasCode image here them)
+                      (sym (ap (λ them. them ++ rest) (some-injective (test ++ others) code last))
+                        ∙ append_assoc test others rest)
+                      has)
+                    frame
+                    λ there now at_arms kept in_t0 _.
+                      by_value own others it.value is_others it.is_found
+                        (operand_is source locals own it.value are is it.is_found) at_arms kept
+                        in_t0
+            ]
+      by_kind (some a_bool) _ _ _ never = absurd (none-ne-some code never)
+      by_kind (some (a_float _)) _ _ _ never = absurd (none-ne-some code never)
+      by_kind none _ _ _ never = absurd (none-ne-some code never)
+
+  runs_both :
+      (first : Statement) (others : Body) (targets : List ℕ) (locals : Locals)
+      (code rest : List Instruction) (next : Flow → Tree (Op ⊕ Call) Value) {here : ℕ} {s : Core}
+      → AreBelow targets (length rest)
+      → code_body types size (length rest) targets (first ⨾ others) ≡ some code
+      → After next targets rest
+      → HasCode image here (code ++ rest)
+      → In locals s
+      → ((code rest : List Instruction) (next : Flow → Tree (Op ⊕ Call) Value)
+          → AreBelow targets (length rest)
+          → code_statement types size (length rest) targets first ≡ some code
+          → After next targets rest
+          → HasCode image here (code ++ rest)
+          → Works (run_statement context types first locals >>= next) here s)
+      → ((later : List Instruction) (last : Locals) (there : ℕ) (now : Core)
+          → AreTyped context types last
+          → code_body types size (length rest) targets others ≡ some later
+          → HasCode image there (later ++ rest)
+          → In last now
+          → Works (run_body context types others last >>= next) there now)
+      → Works (run_body context types (first ⨾ others) locals >>= next) here s
+  runs_both first others targets locals code rest next {here} {s} below is_code after has frame go
+        go_on =
+      let (later, is_later, more) =
+        bind_found (code_body types size (length rest) targets others)
+          (λ later.
+            bind (code_statement types size (length later + length rest) targets first)
+              λ code. some (code ++ later))
+          is_code in
+      let (code_, is_first, last) =
+        bind_found (code_statement types size (length later + length rest) targets first)
+          (λ code. some (code ++ later)) more in
+      subst (λ t. Works t here s) (same is_first)
+        (go code_ (later ++ rest) onward (still_below later below)
+          (subst (λ n. code_statement types size n targets first ≡ some code_)
+            (sym (length-append later rest)) is_first)
+          (record {
+            goes_on =
+                λ there now last are has frame. go_on later last there now are is_later has frame;
+            leaves_for = λ depth target there now last is are has frame.
+                back (exiting depth last) there now
+                  (further later below after depth target there now last is are has frame);
+            returns = λ value kind others there now last is has frame in_a0.
+                back (returning value) there now
+                  (after.returns value kind others there now last is has frame in_a0);
+          })
+          (subst (λ them. HasCode image here them)
+            (sym (ap (λ them. them ++ rest) (some-injective (code_ ++ later) code last))
+              ∙ append_assoc code_ later rest)
+            has))
+    where
+      onward : Flow → Tree (Op ⊕ Call) Value
+      onward flow = and_then (run_body context types others) flow >>= next
+
+      same : {code : List Instruction} {below : ℕ}
+          → code_statement types size below targets first ≡ some code
+          → (run_statement context types first locals >>= onward)
+            ≡ (run_body context types (first ⨾ others) locals >>= next)
+      same {code} {below} is = sym (
+          ap
+            (λ late.
+              reserving (is_some late) for_tables (run_statement context types first locals)
+              >>= and_then (run_body context types others)
+              >>= next)
+            (no_table context.declarations.target types size below targets first code is)
+          ∙ bind_assoc (run_statement context types first locals)
+              (and_then (run_body context types others)) next)
+
+      back : (flow : Flow) (there : ℕ) (now : Core)
+          → Works (next flow) there now
+          → Works (pure flow >>= next) there now
+      back flow there now = subst (λ t. Works t there now) (sym (pure-bind flow next))
+
+  mutual
+    pub runs_statement :
+        (first : Statement) (targets : List ℕ) (locals : Locals) (code rest : List Instruction)
+        (next : Flow → Tree (Op ⊕ Call) Value) {here : ℕ} {s : Core}
+        → AreTyped context types locals
+        → AreBelow targets (length rest)
+        → code_statement types size (length rest) targets first ≡ some code
+        → After next targets rest
+        → HasCode image here (code ++ rest)
+        → In locals s
+        → Works (run_statement context types first locals >>= next) here s
+    runs_statement (assign target rvalue) targets locals code rest next {here = here} {s = s} are
+          below is_code after has frame =
+        let (_, _, more) =
+          bind_found (only_if (ltb target count) target)
+            (λ _. bind (code_rvalue count rvalue) λ first. some (first ++ [ store_home T0 target ]))
+            is_code in
+        let (first, is_first, last) =
+          bind_found (code_rvalue count rvalue) (λ first. some (first ++ [ store_home T0 target ]))
+            more in
+        let in_range : target < count =
+          grind_qf only
+            (only_if_found (ltb target count) target
+              (bind_found (only_if (ltb target count) target)
+                (λ _.
+                  bind (code_rvalue count rvalue) λ first. some (first ++ [ store_home T0 target ]))
+                is_code).1).0 in
+        runs_assign target rvalue locals first rest next are in_range is_first after.goes_on
+          (subst (λ them. HasCode image here them)
+            (sym (
+                ap (λ them. them ++ rest)
+                  (some-injective (first ++ [ store_home T0 target ]) code last))
+              ∙ append_assoc first [ store_home T0 target ] rest)
+            has)
+          frame
+    runs_statement (Statement.cond condition on_true on_false) targets locals code rest next
+          {here = here} {s = s} are below is_code after has frame =
+        let (test, is_test, a) =
+          bind_found (load_operand count T0 condition)
+            (λ test. bind (code_body types size (length rest) targets on_false) λ other.
+              bind (jump (length other)) λ finish.
+                bind
+                  (code_body types size (length finish + (length other + length rest)) targets
+                    on_true)
+                  λ chosen. bind (jump (length (chosen ++ finish))) λ pass.
+                    some (test ++ (Branch Bne T0 Zero 8 ∷ pass) ++ (chosen ++ finish) ++ other))
+            is_code in
+        let (other, is_other, b) =
+          bind_found (code_body types size (length rest) targets on_false)
+            (λ other. bind (jump (length other)) λ finish.
+              bind
+                (code_body types size (length finish + (length other + length rest)) targets
+                  on_true)
+                λ chosen. bind (jump (length (chosen ++ finish))) λ pass.
+                  some (test ++ (Branch Bne T0 Zero 8 ∷ pass) ++ (chosen ++ finish) ++ other))
+            a in
+        let (finish, is_finish, c) =
+          bind_found (jump (length other))
+            (λ finish.
+              bind
+                (code_body types size (length finish + (length other + length rest)) targets
+                  on_true)
+                λ chosen. bind (jump (length (chosen ++ finish))) λ pass.
+                  some (test ++ (Branch Bne T0 Zero 8 ∷ pass) ++ (chosen ++ finish) ++ other))
+            b in
+        let (chosen, is_chosen, d) =
+          bind_found
+            (code_body types size (length finish + (length other + length rest)) targets on_true)
+            (λ chosen.
+              bind (jump (length (chosen ++ finish)))
+                λ pass. some (test ++ (Branch Bne T0 Zero 8 ∷ pass) ++ (chosen ++ finish) ++ other))
+            c in
+        let (pass, is_pass, last) =
+          bind_found (jump (length (chosen ++ finish)))
+            (λ pass. some (test ++ (Branch Bne T0 Zero 8 ∷ pass) ++ (chosen ++ finish) ++ other))
+            d in
+        let branch = Branch Bne T0 Zero 8 ∷ pass in
+        let middle = chosen ++ finish in
+        let whole : Tree (Op ⊕ Call) Value =
+          run_statement context types (Statement.cond condition on_true on_false) locals >>= next in
+        let parts : HasCode image here (test ++ (branch ++ (middle ++ (other ++ rest)))) =
+          subst (λ them. HasCode image here them)
+            (sym (
+                ap (λ them. them ++ rest)
+                  (some-injective (test ++ branch ++ middle ++ other) code last))
+              ∙ four test branch middle other rest)
+            has in
+        let when_true : (there : ℕ) (now : Core)
+            → HasCode image there (middle ++ (other ++ rest))
+            → In locals now
+            → Works (run_body context types on_true locals >>= next) there now =
+          λ there now has now_in.
+            runs_body on_true targets locals chosen (finish ++ (other ++ rest)) next {here = there}
+              {s = now} are (still_below finish (still_below other below))
+              (subst (λ n. code_body types size n targets on_true ≡ some chosen)
+                (sym (
+                  length-append finish (other ++ rest)
+                  ∙ ap (λ n. length finish + n) (length-append other rest)))
+                is_chosen)
+              (before_jump finish other is_finish below after)
+              (subst (λ them. HasCode image there them) (append_assoc chosen finish (other ++ rest))
+                has)
+              now_in in
+        let when_false : (there : ℕ) (now : Core)
+            → HasCode image there (other ++ rest)
+            → In locals now
+            → Works (run_body context types on_false locals >>= next) there now =
+          λ there now has now_in.
+            runs_body on_false targets locals other rest next {here = there} {s = now} are below
+              is_other after has now_in in
+        elim (loads_operand context has_words {is_low = is_low} {Goal = Goal whole} types room T0
+          condition locals test refl (known locals are) is_test) [
+            | inl undefined ↦ fails (
+                ap (λ v. chooses on_true on_false locals next v) undefined
+                ∙ ap (λ t. t >>= next) (fault-bind _)
+                ∙ fault-bind next)
+            | inr it ↦
+                it.loads (branch ++ (middle ++ (other ++ rest))) _ _ parts frame
+                  λ there now at_branch kept in_t0 _.
+                    chosen_by it.value it.kind on_true on_false locals next pass middle
+                      (other ++ rest) {condition = condition} it.is it.is_found is_pass at_branch
+                      kept in_t0 when_true when_false
+          ]
+    runs_statement (switch source arms) targets locals code rest next are below is_code after has
+          frame =
+        runs_switch source arms targets locals code rest next are is_code has frame
+          λ own bits others there now short less is_others at_arms kept in_t0.
+            runs_arms arms own bits targets locals others rest next {here = there} {s = now} short
+              less are below is_others after at_arms kept in_t0
+    runs_statement (block body) targets locals code rest next {here = here} {s = s} are below
+          is_code after has frame =
+        subst (λ t. Works t here s)
+          (sym (
+            bind_assoc (run_body context types body locals) (λ flow. pure (after_block flow)) next))
+          (runs_body body (length rest ∷ targets) locals code rest
+            (λ flow. pure (after_block flow) >>= next) are is_below is_code
+            (record {
+              goes_on = λ there now last are has frame.
+                  back (normally last) there now (after.goes_on there now last are has frame);
+              leaves_for = leaves;
+              returns = λ value kind others there now last is has frame in_a0.
+                  back (returning value) there now
+                    (after.returns value kind others there now last is has frame in_a0);
+            })
+            has frame)
+      where
+        back : (flow : Flow) (there : ℕ) (now : Core)
+            → Works (next (after_block flow)) there now
+            → Works (pure (after_block flow) >>= next) there now
+        back flow there now =
+            subst (λ t. Works t there now) (sym (pure-bind (after_block flow) next))
+
+        is_below : AreBelow (length rest ∷ targets) (length rest)
+        is_below zero target is = omega only (some-injective (length rest) target is)
+        is_below (suc depth) target is = below depth target is
+
+        leaves : (depth target there : ℕ) (now : Core) (last : Locals)
+            → get_elem? (length rest ∷ targets) depth ≡ some target
+            → AreTyped context types last
+            → HasCode image there (drop (length rest - target) rest)
+            → In last now
+            → Works (pure (after_block (exiting depth last)) >>= next) there now
+        leaves zero target there now last is are has frame =
+            let none_left : length rest - target ≡ 0 =
+              omega only (some-injective (length rest) target is) in
+            back (exiting zero last) there now (
+              after.goes_on there now last are
+                (subst (λ n. HasCode image there (drop n rest)) none_left has) frame)
+        leaves (suc depth) target there now last is are has frame =
+            back (exiting (suc depth) last) there now
+              (after.leaves_for depth target there now last is are has frame)
+    runs_statement (exit depth) targets locals code rest next {here = here} {s = s} are below
+          is_code after has frame =
+        let (target, is_target, is_jump) =
+          bind_found (get_elem? targets depth) (λ target. jump (length rest - target)) is_code in
+        subst (λ t. Works t here s) (sym (pure-bind (exiting depth locals) next))
+          (jumps image (range low (top - low)) is_low {Goal = Goal (next (exiting depth locals))}
+            (length rest - target) code rest is_jump has
+            λ there more. after.leaves_for depth target there _ locals is_target are more frame)
+    runs_statement (return source) targets locals code rest next {here = here} {s = s} are below
+          is_code after has frame =
+        let (first, is_first, last) =
+          bind_found (load_operand count A0 source) (λ code. some (code ++ leave size)) is_code in
+        let whole : Tree (Op ⊕ Call) Value =
+          run_statement context types (return source) locals >>= next in
+        elim (loads_operand context has_words {is_low = is_low} {Goal = Goal whole} types room A0
+          source locals first refl (known locals are) is_first) [
+            | inl undefined ↦ fails (ap (λ v. ending next v) undefined ∙ fault-bind next)
+            | inr it ↦
+                it.loads (leave size ++ rest) _ _
+                  (subst (λ them. HasCode image here them)
+                    (sym
+                        (ap (λ them. them ++ rest) (some-injective (first ++ leave size) code last))
+                      ∙ append_assoc first (leave size) rest)
+                    has)
+                  frame
+                  λ there now at_leave kept in_a0 _.
+                    subst (λ t. Works t there now)
+                      (sym
+                        (ap (λ v. ending next v) it.is_found ∙ pure-bind (returning it.value) next))
+                      (after.returns it.value it.kind rest there now locals it.is at_leave kept
+                        in_a0)
+          ]
+    runs_statement unreachable _ _ _ _ next _ _ _ _ _ _ = fails (fault-bind next)
+    runs_statement _ _ _ code _ _ _ _ never _ _ _ = absurd (none-ne-some code never)
+
+    pub runs_body :
+        (body : Body) (targets : List ℕ) (locals : Locals) (code rest : List Instruction)
+        (next : Flow → Tree (Op ⊕ Call) Value) {here : ℕ} {s : Core}
+        → AreTyped context types locals
+        → AreBelow targets (length rest)
+        → code_body types size (length rest) targets body ≡ some code
+        → After next targets rest
+        → HasCode image here (code ++ rest)
+        → In locals s
+        → Works (run_body context types body locals >>= next) here s
+    runs_body skip targets locals code rest next {here = here} {s = s} are below is_code after has
+          frame =
+        subst (λ t. Works t here s) (sym (pure-bind (normally locals) next))
+          (after.goes_on _ _ locals are
+            (subst (λ them. HasCode image here (them ++ rest))
+              (sym (some-injective [] code is_code)) has)
+            frame)
+    runs_body (first ⨾ others) targets locals code rest next {s = s} are below is_code after has
+          frame =
+        runs_both first others targets locals code rest next below is_code after has frame
+          (λ code rest next below is_code after has.
+            runs_statement first targets locals code rest next are below is_code after has frame)
+          λ later last there now are is_later has frame.
+            runs_body others targets last later rest next {here = there} {s = now} are below
+              is_later after has frame
+
+    runs_arms :
+        (arms : Arms) (own : IntTy) (bits : ℕ) (targets : List ℕ) (locals : Locals)
+        (code rest : List Instruction) (next : Flow → Tree (Op ⊕ Call) Value) {here : ℕ} {s : Core}
+        → is_short own ≡ true
+        → bits < 2 ^ width own
+        → AreTyped context types locals
+        → AreBelow targets (length rest)
+        → code_arms types size own (length rest) targets arms ≡ some code
+        → After next targets rest
+        → HasCode image here (code ++ rest)
+        → In locals s
+        → read T0 s ≡ wide own bits
+        → Works (run_arms context types arms bits locals >>= next) here s
+    runs_arms (otherwise body) _ _ targets locals code rest next _ _ are below is_code after has
+          frame _ =
+        runs_body body targets locals code rest next are below is_code after has frame
+    runs_arms (arm keys body arms) own bits targets locals code rest next {here = here} {s = s}
+          short less are below is_code after has frame in_t0 =
+        let (others, is_others, a) =
+          bind_found (code_arms types size own (length rest) targets arms)
+            (λ others. bind (jump (length others)) λ finish.
+              bind
+                (code_body types size (length finish + (length others + length rest)) targets body)
+                λ chosen.
+                  bind (code_tests own (length (chosen ++ finish)) keys)
+                    λ tests. some (tests ++ (chosen ++ finish) ++ others))
+            is_code in
+        let (finish, is_finish, b) =
+          bind_found (jump (length others))
+            (λ finish.
+              bind
+                (code_body types size (length finish + (length others + length rest)) targets body)
+                λ chosen.
+                  bind (code_tests own (length (chosen ++ finish)) keys)
+                    λ tests. some (tests ++ (chosen ++ finish) ++ others))
+            a in
+        let (chosen, is_chosen, c) =
+          bind_found
+            (code_body types size (length finish + (length others + length rest)) targets body)
+            (λ chosen.
+              bind (code_tests own (length (chosen ++ finish)) keys)
+                λ tests. some (tests ++ (chosen ++ finish) ++ others))
+            b in
+        let (tests, is_tests, last) =
+          bind_found (code_tests own (length (chosen ++ finish)) keys)
+            (λ tests. some (tests ++ (chosen ++ finish) ++ others)) c in
+        let middle = chosen ++ finish in
+        let picks : Bool → Tree (Op ⊕ Call) Value = λ test.
+          cond test (run_body context types body locals) (run_arms context types arms bits locals)
+          >>= next in
+        runs_tests own bits short less locals keys (length middle) tests
+          (middle ++ (others ++ rest)) is_tests
+          (subst (λ them. HasCode image here them)
+            (sym (ap (λ them. them ++ rest) (some-injective (tests ++ middle ++ others) code last))
+              ∙ append_assoc (tests ++ middle) others rest
+              ∙ append_assoc tests middle (others ++ rest))
+            has)
+          frame in_t0
+          (λ is there now has kept _.
+            subst (λ t. Works t there now) (ap picks (sym is))
+              (runs_body body targets locals chosen (finish ++ (others ++ rest)) next are
+                (still_below finish (still_below others below))
+                (subst (λ n. code_body types size n targets body ≡ some chosen)
+                  (sym (
+                    length-append finish (others ++ rest)
+                    ∙ ap (λ n. length finish + n) (length-append others rest)))
+                  is_chosen)
+                (before_jump finish others is_finish below after)
+                (subst (λ them. HasCode image there them)
+                  (append_assoc chosen finish (others ++ rest)) has)
+                kept))
+          λ is there now has kept still.
+            subst (λ t. Works t there now) (ap picks (sym is))
+              (runs_arms arms own bits targets locals others rest next short less are below
+                is_others after
+                (subst (λ them. HasCode image there them) (drop_left middle (others ++ rest)) has)
+                kept still)

@@ -1,0 +1,206 @@
+//! The code of statements, bodies and switches.
+
+ghost { from Rattle.mir.specs.Bodies use arms_with, body_of, statement_of };
+ghost { from Rattle.mir.specs.Meaning use int_ty_of, operand_of, ty_of };
+ghost { from Rattle.riscv_backend.specs.Emits use Emits, OnSome };
+ghost { from Rattle.riscv_backend.specs.Puts use Puts, before };
+ghost { use Rattle.riscv_refinement.specs.Code };
+ghost { from RattleLanguage.Syntax use skip };
+ghost { from std.List use map };
+
+use crate::emit::{emit, load_constant, store_home};
+use crate::ending::{Ending, emit_jump};
+use crate::statement::{Scalar, compute, load_operand, scalar_of, widen};
+use mir::{Arm, Body, Element, IntTy, List, Operand, Statement, Ty};
+use riscv_assembler::Instruction::{Branch, Jalr, OpImm};
+use riscv_assembler::Register::{A0, Ra, Sp, T0, T1, Zero};
+use riscv_assembler::{BranchOp, ImmOp};
+
+/// Emits the code of a function's body, whose locals have these types, in a frame of `size` bytes.
+pub(crate) fn compile_body(out: &mut Vec<u8>, types: &[Ty], size: u32, body: Body<'_>) -> Option<()>
+    requires { (length types.now ≤ 253) × (size < 2 ^ 11) }
+    ensures {
+        OnSome result (
+            Emits out.old (Code.code_body (map ty_of types.now) size 0 [] (body_of body)) out.new)
+    }
+{
+    let mut ending = Ending::new();
+    put_body(&mut ending, types, size, body)?;
+    ending.append_to(out);
+    Some(())
+}
+
+fn put_body(ending: &mut Ending, types: &[Ty], size: u32, body: Body<'_>) -> Option<()>
+    requires { (length types.now ≤ 253) × (size < 2 ^ 11) }
+    ensures {
+        OnSome result (
+            Puts ending.old
+              (λ below targets.
+                Code.code_body (map ty_of types.now) size below targets (body_of body))
+              ending.new)
+    }
+{
+    let mut statements = statements_of(body);
+    while let Some(statement) = statements.pop() {
+        put_statement(ending, types, size, statement)?;
+    }
+    Some(())
+}
+
+fn put_statement(
+    ending: &mut Ending,
+    types: &[Ty],
+    size: u32,
+    statement: Statement<'_>,
+) -> Option<()>
+    requires { (length types.now ≤ 253) × (size < 2 ^ 11) }
+    ensures {
+        OnSome result (
+            Puts ending.old
+              (λ below targets.
+                Code.code_statement (map ty_of types.now) size below targets
+                  (statement_of statement))
+              ending.new)
+    }
+{
+    let count = types.len() as u32;
+    let mut piece = Vec::new();
+    match statement {
+        Statement::Assign(target, value) => {
+            if target >= count {
+                return None;
+            }
+            compute(&mut piece, count, value)?;
+            store_home(&mut piece, T0, target);
+        }
+        Statement::Cond(condition, on_true, on_false) => {
+            let end = ending.count();
+            put_body(ending, types, size, on_false)?;
+            let middle = ending.count();
+            ending.put_jump(end)?;
+            put_body(ending, types, size, on_true)?;
+            load_operand(&mut piece, count, T0, condition)?;
+            emit(&mut piece, Branch(BranchOp::Bne, T0, Zero, 8));
+            emit_jump(&mut piece, ending.count().saturating_sub(middle))?;
+        }
+        Statement::Switch(source, arms, otherwise) => {
+            let own = integer_of(types, source)?;
+            put_arms(ending, types, size, own, arms, otherwise)?;
+            load_operand(&mut piece, count, T0, source)?;
+        }
+        Statement::Block(body) => {
+            ending.open_block();
+            put_body(ending, types, size, body)?;
+            ending.close_block();
+            return Some(());
+        }
+        Statement::Exit(depth) => {
+            emit_jump(&mut piece, ending.left_to(depth as usize)?)?;
+        }
+        Statement::Return(source) => {
+            load_operand(&mut piece, count, A0, source)?;
+            emit(&mut piece, OpImm(ImmOp::Addi, Sp, Sp, size));
+            emit(&mut piece, Jalr(Zero, Ra, 0));
+        }
+        Statement::Unreachable => return Some(()),
+        _ => return None,
+    }
+    ending.put(piece)
+}
+
+/// Emits the arms of a switch on the integer in `t0`.
+fn put_arms(
+    ending: &mut Ending,
+    types: &[Ty],
+    size: u32,
+    own: IntTy,
+    arms: List<'_, Arm<'_>>,
+    otherwise: Body<'_>,
+) -> Option<()>
+    requires { (length types.now ≤ 253) × (size < 2 ^ 11) }
+    ensures {
+        OnSome result (
+            Puts ending.old
+              (λ below targets.
+                Code.code_arms (map ty_of types.now) size (int_ty_of own) below targets
+                  (arms_with body_of arms otherwise))
+              ending.new)
+    }
+{
+    let end = ending.count();
+    put_body(ending, types, size, otherwise)?;
+    let mut arms = collect(arms);
+    while let Some(arm) = arms.pop() {
+        let middle = ending.count();
+        ending.put_jump(end)?;
+        put_body(ending, types, size, arm.body)?;
+        put_tests(ending, own, middle, arm.keys)?;
+    }
+    Some(())
+}
+
+/// Goes on to the code that is there if `t0` has one of the keys, and else to where `past` are left.
+fn put_tests(ending: &mut Ending, own: IntTy, past: usize, keys: List<'_, u128>) -> Option<()>
+    ensures {
+        OnSome result (
+            Puts ending.old
+              (λ below _. Code.code_tests (int_ty_of own) (below - past) keys)
+              ending.new)
+    }
+{
+    let start = ending.count();
+    ending.put_jump(past)?;
+    let mut keys = collect(keys);
+    while let Some(key) = keys.pop() {
+        if key > u64::MAX as u128 || own.width() < 64 && key >= 1 << own.width() {
+            return None;
+        }
+        let mut piece = Vec::new();
+        load_constant(&mut piece, T1, widen(own, key as u64));
+        emit(&mut piece, Branch(BranchOp::Bne, T0, T1, 8));
+        emit_jump(&mut piece, ending.count().saturating_sub(start))?;
+        ending.put(piece)?;
+    }
+    Some(())
+}
+
+/// The type of an integer that a switch can test.
+fn integer_of(types: &[Ty], source: Operand) -> Option<IntTy>
+    ensures {
+        (own : _)
+        → result ≡ Some own
+        → (size : ℕ)
+        → Code.operand_scalar (map ty_of types.now) size (operand_of source)
+          ≡ Some (Code.an_int (int_ty_of own))
+    }
+{
+    let ty = match source {
+        Operand::Copy(local) => *types.get(local as usize)?,
+        Operand::Constant(ty, _) => ty,
+        Operand::WideConstant(..) => return None,
+    };
+    match scalar_of(ty)? {
+        Scalar::Int(own) => Some(own),
+        Scalar::Bool => None,
+    }
+}
+
+fn statements_of(body: Body<'_>) -> Vec<Statement<'_>>
+    ensures { before result skip ≡ body_of body }
+{
+    let mut all = Vec::new();
+    for statement in body {
+        all.push(statement);
+    }
+    all
+}
+
+pub(crate) fn collect<'a, T: Element<'a>>(list: List<'a, T>) -> Vec<T>
+    ensures { result ≡ list }
+{
+    let mut all = Vec::new();
+    for element in list {
+        all.push(element);
+    }
+    all
+}

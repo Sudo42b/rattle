@@ -1,0 +1,300 @@
+-- How the promises of what puts code before the rest come together.
+
+from Prim use cc, grind, grind_qf, omega, rw
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.base.specs.Text use Bytes
+from Rattle.mir.specs.Bodies use arms_with, body_of, statement_of
+from Rattle.mir.specs.Types.BodyArm use Arm
+from Rattle.mir.specs.Types.BodyStatement use Statement as Mir-Statement
+from Rattle.riscv_assembler.specs.Encoding use encode
+from Rattle.riscv_assembler.specs.Instructions use Bne, Branch, Instruction, T0, T1, Zero
+from Rattle.riscv_backend.specs.Emits use Emits, bytes_of
+from Rattle.riscv_backend.specs.Lemmas.Correct use encode_length
+from Rattle.riscv_backend.specs.Lemmas.Emits use both_supported, bytes_of-append, some-same
+from Rattle.riscv_backend.specs.Puts use Puts, before, joined
+from Rattle.riscv_backend.types use ending-Ending as Ending
+from Rattle.riscv_refinement.specs.Code use
+    Code, an_int, code_arms, code_body, code_statement, code_tests, jump, load_constant,
+    load_operand, operand_scalar
+from Rattle.riscv_refinement.specs.Convention use widened
+from RattleLanguage.Syntax use
+    Arms, Body, IntTy, Operand, Statement, Ty, arm, block, int, otherwise, switch, ◌⨾◌
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use width
+from RattleLemmas.Proofs.Rules use elements
+from native.Bool use ltb
+from native.List use get_elem?, length, length-append, take, take_left
+from std.Bool use true
+from std.List use List, [], append_assoc, map, reverse, reverse-append, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+joined-append :
+    (pieces : List Bytes) (piece : Bytes) → joined (pieces ++ [ piece ]) ≡ piece ++ joined pieces
+joined-append [] piece = sym (append_nil piece)
+  where
+    append_nil : (xs : Bytes) → xs ++ [] ≡ xs
+    append_nil = std.List.append-nil
+joined-append (last ∷ others) piece =
+    ap (λ it. it ++ last) (joined-append others piece) ∙ append_assoc piece (joined others) last
+
+pub joins_last : (pieces : List Bytes) (piece out : Bytes)
+    → out ++ piece ++ joined pieces ≡ out ++ joined (pieces ++ [ piece ])
+joins_last pieces piece out =
+    append_assoc out piece (joined pieces) ∙ ap (λ it. out ++ it) (sym (joined-append pieces piece))
+
+bytes_length : (code : List Instruction) → length (bytes_of code) ≡ 4 * length code
+bytes_length [] = refl
+bytes_length (first ∷ rest) =
+    length-append (encode first) (bytes_of rest)
+    ∙ omega only (encode_length first, bytes_length rest)
+
+pub puts_piece : (old : Ending) (wanted : Code) (piece : Bytes) (count : ℕ)
+    → Emits [] wanted piece
+    → count ≡ old.count + length piece / 4
+    → Puts old
+        (λ _ _. wanted)
+        (record { pieces = old.pieces ++ [ piece ]; count = count; targets = old.targets })
+puts_piece old wanted piece count it is = record {
+  code = it.code;
+  is_code = it.is_code;
+  is_new = joined-append old.pieces piece ∙ ap (λ bytes. bytes ++ joined old.pieces) it.is_new;
+  are_supported = it.are_supported;
+  is_count =
+      let size : length piece ≡ 4 * length it.code = ap length it.is_new ∙ bytes_length it.code in
+      omega only (is, size);
+  same_targets = refl;
+}
+
+abbrev Wanted : Type 0
+Wanted = (below : ℕ) (targets : List ℕ) → Code
+
+pub puts_nothing : (old : Ending) (wanted : Wanted)
+    → wanted old.count (reverse old.targets) ≡ some []
+    → Puts old wanted old
+puts_nothing old wanted is = record {
+  code = [];
+  is_code = is;
+  is_new = refl;
+  are_supported = tt;
+  is_count = omega;
+  same_targets = refl;
+}
+
+-- The same code, wanted for another reason
+pub wants : {old new : Ending} {this : Wanted} (that : Wanted)
+    → Puts old this new
+    → that old.count (reverse old.targets) ≡ this old.count (reverse old.targets)
+    → Puts old that new
+wants that it same = record {
+  code = it.code;
+  is_code = same ∙ it.is_code;
+  is_new = it.is_new;
+  are_supported = it.are_supported;
+  is_count = it.is_count;
+  same_targets = it.same_targets;
+}
+
+mod _ {a b c : Ending} {this that : Wanted} (first : Puts a this b) (second : Puts b that c) where
+  -- What `second` wants, as `a` sees it
+  pub seen : that (length first.code + a.count) (reverse a.targets) ≡ some second.code
+  seen =
+      ap (λ n. that n (reverse a.targets)) (sym first.is_count)
+      ∙ ap (λ them. that b.count (reverse them)) (sym first.same_targets)
+      ∙ second.is_code
+
+  -- `second` went before `first`.
+  abbrev pub in_front : (whole : Wanted)
+      → whole a.count (reverse a.targets) ≡ some (second.code ++ first.code)
+      → Puts a whole c
+  in_front whole is = record {
+    code = second.code ++ first.code;
+    is_code = is;
+    is_new =
+        second.is_new
+        ∙ ap (λ it. bytes_of second.code ++ it) first.is_new
+        ∙ sym (append_assoc (bytes_of second.code) (bytes_of first.code) (joined a.pieces))
+        ∙ ap (λ it. it ++ joined a.pieces) (sym (bytes_of-append second.code first.code));
+    are_supported = both_supported second.code first.code second.are_supported first.are_supported;
+    is_count = second.is_count ∙ omega only (first.is_count, length-append second.code first.code);
+    same_targets = second.same_targets ∙ first.same_targets;
+  }
+
+pub passed :
+    {a b : Ending} {this : Wanted} (it : Puts a this b) → b.count - a.count ≡ length it.code
+passed it = omega only it.is_count
+
+-- A part of a branch goes before a jump past the others.
+mod _ {a b c d : Ending} {others chooses : Wanted} (other : Puts a others b)
+    (finish : Puts b (λ below _. jump (below - a.count)) c) (chosen : Puts c chooses d) where
+  pub finishes : jump (length other.code) ≡ some finish.code
+  finishes = subst (λ n. jump n ≡ some finish.code) omega (seen other finish)
+
+  abbrev ends : Puts a (λ _ _. some (finish.code ++ other.code)) c
+  ends = in_front other finish (λ _ _. some (finish.code ++ other.code)) refl
+
+  pub chooses_so :
+      chooses (length finish.code + (length other.code + a.count)) (reverse a.targets)
+      ≡ some chosen.code
+  chooses_so =
+      subst (λ n. chooses n (reverse a.targets) ≡ some chosen.code)
+        (omega only (length-append finish.code other.code)) (seen ends chosen)
+
+  pub passes : d.count - b.count ≡ length (chosen.code ++ finish.code)
+  passes = omega only (chosen.is_count, finish.is_count, length-append chosen.code finish.code)
+
+  abbrev pub most : Puts a (λ _ _. some ((chosen.code ++ finish.code) ++ other.code)) d
+  most =
+      in_front ends chosen (λ _ _. some ((chosen.code ++ finish.code) ++ other.code))
+        (ap some (append_assoc chosen.code finish.code other.code))
+
+mod _ (types : List Ty) (size : ℕ) where
+  abbrev Body_ : Body → Wanted
+  Body_ body = λ below targets. code_body types size below targets body
+
+  abbrev Statement_ : Statement → Wanted
+  Statement_ statement = λ below targets. code_statement types size below targets statement
+
+  pub puts_both : (first : Statement) (rest : Body) {a b c : Ending}
+      → Puts a (Body_ rest) b
+      → Puts b (Statement_ first) c
+      → Puts a (Body_ (first ⨾ rest)) c
+  puts_both first rest others it =
+      in_front others it (Body_ (first ⨾ rest)) (rw (others.is_code, seen others it) refl)
+
+  pub puts_block : (body : Body) {a b c d : Ending}
+      → b ≡ record { pieces = a.pieces; count = a.count; targets = a.targets ++ [ a.count ] }
+      → Puts b (Body_ body) c
+      → d ≡ record { pieces = c.pieces; count = c.count; targets = a.targets }
+      → Puts a (Statement_ (block body)) d
+  puts_block body {a} {b} {c} {d} is_b it is_d = record {
+    code = it.code;
+    is_code =
+        ap (λ them. code_body types size a.count them body)
+          (sym (reverse-append a.targets [ a.count ]))
+        ∙ sym (ap (λ (e : Ending). code_body types size e.count (reverse e.targets) body) is_b)
+        ∙ it.is_code;
+    is_new =
+        ap (λ (e : Ending). joined e.pieces) is_d
+        ∙ it.is_new
+        ∙ ap (λ (e : Ending). bytes_of it.code ++ joined e.pieces) is_b;
+    are_supported = it.are_supported;
+    is_count =
+        ap (λ (e : Ending). e.count) is_d
+        ∙ it.is_count
+        ∙ ap (λ (e : Ending). length it.code + e.count) is_b;
+    same_targets = ap (λ (e : Ending). e.targets) is_d;
+  }
+
+  pub puts_cond :
+      (condition : Operand) (on_true on_false : Body) {a b c d e : Ending}
+      (other : Puts a (Body_ on_false) b) (finish : Puts b (λ below _. jump (below - a.count)) c)
+      (chosen : Puts c (Body_ on_true) d) {test pass : List Instruction}
+      → load_operand (length types) T0 condition ≡ some test
+      → jump (d.count - b.count) ≡ some pass
+      → Puts d (λ _ _. some (test ++ (Branch Bne T0 Zero 8 ∷ pass))) e
+      → Puts a (Statement_ (Statement.cond condition on_true on_false)) e
+  puts_cond condition on_true on_false {a} {b} {c} {d} other finish chosen {test} {pass} is_test
+        is_pass it =
+      in_front (most other finish chosen) it
+        (Statement_ (Statement.cond condition on_true on_false))
+        (rw (is_test, other.is_code, finishes other finish chosen, chooses_so other finish chosen,
+            subst (λ n. jump n ≡ some pass) (passes other finish chosen) is_pass)
+          (ap some (
+            append_assoc (test ++ (Branch Bne T0 Zero 8 ∷ pass)) (chosen.code ++ finish.code)
+              other.code
+            ∙ ap (λ it. it ++ (chosen.code ++ finish.code ++ other.code)) (some-same it.is_code)
+            ∙ ap (λ them. it.code ++ them) (append_assoc chosen.code finish.code other.code))))
+
+  pub puts_switch :
+      (source : Operand) (arms : Arms) (own : IntTy) {a b c : Ending} {test : List Instruction}
+      → operand_scalar types size source ≡ some (an_int own)
+      → load_operand (length types) T0 source ≡ some test
+      → (rest : Puts a (λ below targets. code_arms types size own below targets arms) b)
+      → Puts b (λ _ _. some test) c
+      → Puts a (Statement_ (switch source arms)) c
+  puts_switch source arms own is is_test rest it =
+      in_front rest it (Statement_ (switch source arms)) (
+        rw (is, is_test, rest.is_code)
+          (ap (λ code. some (code ++ rest.code)) (some-same it.is_code)))
+
+  pub puts_arm : (own : IntTy) (keys : List ℕ) (body : Body) (rest : Arms) {a b c d e : Ending}
+      → Puts a (λ below targets. code_arms types size own below targets rest) b
+      → Puts b (λ below _. jump (below - a.count)) c
+      → Puts c (Body_ body) d
+      → Puts d (λ below _. code_tests own (below - b.count) keys) e
+      → Puts a (λ below targets. code_arms types size own below targets (arm keys body rest)) e
+  puts_arm own keys body rest {a} {b} {c} {d} other finish chosen tests =
+      in_front (most other finish chosen) tests
+        (λ below targets. code_arms types size own below targets (arm keys body rest))
+        (rw (other.is_code, finishes other finish chosen, chooses_so other finish chosen,
+            subst (λ n. code_tests own n keys ≡ some tests.code) (passes other finish chosen)
+              tests.is_code)
+          (ap some (
+            append_assoc tests.code (chosen.code ++ finish.code) other.code
+            ∙ ap (λ them. tests.code ++ them) (append_assoc chosen.code finish.code other.code))))
+
+pub before_last : (statements : List Mir-Statement) (last : Mir-Statement) (body : Body)
+    → before (statements ++ [ last ]) body ≡ before statements (statement_of last ⨾ body)
+before_last [] _ _ = refl
+before_last (first ∷ rest) last body =
+    ap (λ it. statement_of first ⨾ it) (before_last rest last body)
+
+pub fits_if_wide : (own : IntTy) (key : ℕ) → 64 ≤ width own → key < 2 ^ 64 → key < 2 ^ width own
+fits_if_wide own key wide less =
+    native.Nat.lt_of_lt_of_le less (native.Nat.pow-le-pow_right omega wide)
+
+-- One more key, tested before the others
+pub puts_key :
+    (own : IntTy) (past key : ℕ) (keys : List ℕ) {a b c : Ending} {enter : List Instruction}
+    → key < 2 ^ width own
+    → (others : Puts a (λ below _. code_tests own (below - past) keys) b)
+    → jump (b.count - a.count) ≡ some enter
+    → Puts b
+        (λ _ _.
+          some (load_constant T1 (widened (scalar (int own)) key) ++ (Branch Bne T0 T1 8 ∷ enter)))
+        c
+    → Puts a (λ below _. code_tests own (below - past) (key ∷ keys)) c
+puts_key own past key keys {enter = enter} less others is_enter it =
+    let within : ltb key (2 ^ width own) ≡ true = grind_qf only less in
+    in_front others it (λ below _. code_tests own (below - past) (key ∷ keys))
+      (rw (others.is_code, within, subst (λ n. jump n ≡ some enter) (passed others) is_enter)
+        (ap (λ code. some (code ++ others.code)) (some-same it.is_code)))
+
+-- These arms, and then the others
+abbrev pub arms_before : List Arm → Arms → Arms
+arms_before [] rest = rest
+arms_before (first ∷ others) rest = arm first.keys (body_of first.body) (arms_before others rest)
+
+pub arms_before_last : (arms : List Arm) (last : Arm) (rest : Arms)
+    → arms_before (arms ++ [ last ]) rest
+      ≡ arms_before arms (arm last.keys (body_of last.body) rest)
+arms_before_last [] _ _ = refl
+arms_before_last (first ∷ others) last rest =
+    ap (arm first.keys (body_of first.body)) (arms_before_last others last rest)
+
+pub all_arms : (arms : List Arm) (last : _)
+    → arms_before arms (otherwise (body_of last)) ≡ arms_with body_of arms last
+all_arms [] _ = refl
+all_arms (first ∷ others) last = ap (arm first.keys (body_of first.body)) (all_arms others last)
+
+-- ## Lists
+
+pub element_of_map : {A B : Type 0} (f : A → B) (xs : List A) (index : ℕ) (x : A)
+    → get_elem? xs index ≡ some x
+    → get_elem? (map f xs) index ≡ some (f x)
+element_of_map _ [] _ _ never = absurd (cc only never)
+element_of_map f (first ∷ _) zero x is = ap (λ it. some (f it)) (some-same is)
+element_of_map f (_ ∷ rest) (suc index) x is = element_of_map f rest index x is
+
+pub without_last :
+    {A : Type 0} (xs : List A) (x : A) → take (length (xs ++ [ x ]) - 1) (xs ++ [ x ]) ≡ xs
+without_last xs x =
+    let same : length (xs ++ [ x ]) - 1 ≡ length xs = omega only (length-append xs [ x ]) in
+    rw same (take_left xs [ x ])
+
+pub from_end : {A : Type 0} (xs : List A) (depth : ℕ) (x : A)
+    → depth < length xs
+    → get_elem? xs (length xs - 1 - depth) ≡ some x
+    → get_elem? (reverse xs) depth ≡ some x
+from_end xs depth x less is = grind elements

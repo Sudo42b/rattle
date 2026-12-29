@@ -4,7 +4,9 @@
 #![total(derives)]
 #![never_panics]
 
+mod body;
 mod emit;
+mod ending;
 mod function;
 mod statement;
 

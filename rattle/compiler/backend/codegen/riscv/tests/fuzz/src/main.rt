@@ -4,9 +4,9 @@
 //! that the interpreter gives. `check.c` makes the calls on RV64, and `compare.sh` runs it all.
 
 use base::ItemId;
-use interpreter::{Options, Outcome, Program};
+use interpreter::{Fault, Options, Outcome, Program};
 use mir::{
-    BinaryOp, BodyBuf, Entry, Format, Function, Generics, IntTy, List, Mode, Operand,
+    ArmBuf, BinaryOp, BodyBuf, Entry, Format, Function, Generics, IntTy, List, Mode, Operand,
     PackedFunction, Rvalue, Statement, Ty, UnaryOp,
 };
 
@@ -36,6 +36,9 @@ const MODES: [Mode; 8] = [
     Mode::Wrapping,
     Mode::Wrapping,
 ];
+
+/// How many bodies may be inside each other.
+const MOST_DEPTH: u32 = 4;
 
 fn main() {
     let words: Vec<String> = std::env::args().collect();
@@ -111,7 +114,7 @@ fn interpret(function: &PackedFunction, arguments: &[u64]) -> Option<u64> {
     let run = program.run(id, arguments.as_slice(), &Options::new());
     match run.outcome() {
         Outcome::Returned(bits) => Some(bits as u64),
-        Outcome::Faulted(interpreter::Fault::Overflow) => None,
+        Outcome::Faulted(Fault::Overflow | Fault::Unreachable) => None,
         _ => {
             eprintln!("{run}");
             panic!("the run didn't return");
@@ -119,7 +122,6 @@ fn interpret(function: &PackedFunction, arguments: &[u64]) -> Option<u64> {
     }
 }
 
-/// Reads only locals that have a value.
 fn random_function(random: &mut Random) -> PackedFunction {
     let parameter_count = random.below(9);
     let count = if random.one_in(50) {
@@ -131,23 +133,116 @@ fn random_function(random: &mut Random) -> PackedFunction {
     let (parameters, variables) = types.split_at(parameter_count as usize);
     let mut ready: Vec<u32> = (0..parameter_count).collect();
 
+    let result = random.pick(&types);
+    let scope = Scope {
+        types: &types,
+        result,
+        blocks: 0,
+        depth: MOST_DEPTH,
+    };
     let mut body = BodyBuf::new();
-    for _ in 0..random.below(30) + 1 {
-        let target = random.below(count);
+    let length = random.below(30) + 1;
+    push_statements(random, &scope, length, &mut ready, &mut body);
+    body.push(&Statement::Return(random_operand(random, result, &types, &ready)));
+    pack(parameters, result, variables, &body)
+}
+
+/// Where some statements are.
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    types: &'a [Ty],
+    result: Ty,
+    /// How many blocks are around them.
+    blocks: u32,
+    /// How many more bodies may be inside each other here.
+    depth: u32,
+}
+
+/// Reads only locals that have a value, which are `ready`.
+fn push_statements(
+    random: &mut Random,
+    scope: &Scope<'_>,
+    count: u32,
+    ready: &mut Vec<u32>,
+    body: &mut BodyBuf,
+) {
+    let types = scope.types;
+    for _ in 0..count {
+        let rarity = if scope.depth == MOST_DEPTH { 6 } else { 3 };
+        if scope.depth > 0 && random.one_in(rarity) {
+            push_nested(random, scope, ready, body);
+            continue;
+        }
+        let target = random.below(types.len() as u32);
         let ty = types[target as usize];
-        let value = random_value(random, ty, &types, &ready);
-        body.push(&Statement::Assign(target, value));
+        body.push(&Statement::Assign(target, random_value(random, ty, types, ready)));
         if !ready.contains(&target) {
             ready.push(target);
         }
     }
+}
 
-    let result = match random.below(ready.len() as u32 + 1) {
-        0 => random.pick(&TYPES),
-        chosen => types[ready[chosen as usize - 1] as usize],
+fn push_nested(random: &mut Random, scope: &Scope<'_>, ready: &[u32], body: &mut BodyBuf) {
+    let types = scope.types;
+    match random.below(3) {
+        0 => {
+            let inside = Scope {
+                blocks: scope.blocks + 1,
+                ..*scope
+            };
+            body.push_block(&mut random_body(random, &inside, ready));
+        }
+        1 => {
+            let test = random_operand(random, Ty::Bool, types, ready);
+            let mut on_true = random_body(random, scope, ready);
+            let mut on_false = random_body(random, scope, ready);
+            body.push_cond(test, &mut on_true, &mut on_false);
+        }
+        _ => {
+            let ty = random.pick(&TYPES[1..]);
+            let test = random_operand(random, ty, types, ready);
+            let mut arms = ArmBuf::new();
+            for _ in 0..random.below(4) {
+                let mut keys: Vec<u128> = Vec::new();
+                for _ in 0..random.below(4) {
+                    keys.push(random.integer(width(ty)) as u128);
+                }
+                if let Operand::Constant(_, bits) = test
+                    && random.one_in(2)
+                {
+                    keys.push(bits as u128);
+                }
+                arms.push_arm(List::new(&keys), &mut random_body(random, scope, ready));
+            }
+            let mut otherwise = random_body(random, scope, ready);
+            body.push_switch(test, &mut arms, &mut otherwise);
+        }
+    }
+}
+
+/// A body inside another. It may leave, and even have statements after that.
+fn random_body(random: &mut Random, scope: &Scope<'_>, ready: &[u32]) -> BodyBuf {
+    let inside = Scope {
+        depth: scope.depth - 1,
+        ..*scope
     };
-    body.push(&Statement::Return(random_operand(random, result, &types, &ready)));
-    pack(parameters, result, variables, &body)
+    let mut ready = ready.to_vec();
+    let mut body = BodyBuf::new();
+    let length = random.below(5);
+    push_statements(random, &inside, length, &mut ready, &mut body);
+    match random.below(12) {
+        0..=3 if scope.blocks > 0 => body.push(&Statement::Exit(random.below(scope.blocks))),
+        4 => {
+            let source = random_operand(random, scope.result, scope.types, &ready);
+            body.push(&Statement::Return(source));
+        }
+        5 if random.one_in(4) => body.push(&Statement::Unreachable),
+        _ => return body,
+    }
+    if random.one_in(4) {
+        push_statements(random, &inside, 2, &mut ready, &mut body);
+    }
+    body
 }
 
 fn random_value(random: &mut Random, ty: Ty, types: &[Ty], ready: &[u32]) -> Rvalue<'static> {
@@ -240,9 +335,40 @@ fn check_refusals() {
     assert!(is_refused(pack(&[], word, &[word], &assigning(unary))));
     assert!(is_refused(pack(&[], word, &[word], &assigning(missing))));
 
-    let mut nested = BodyBuf::new();
-    nested.push(&Statement::Block(plain.as_body()));
-    assert!(is_refused(pack(&[], word, &[], &nested)));
+    let is_body_refused = |body: &BodyBuf| is_refused(pack(&[word], word, &[Ty::Bool], body));
+    let inside = |statement: &Statement<'_>| {
+        let mut body = BodyBuf::new();
+        body.push(statement);
+        body
+    };
+    assert!(!is_body_refused(&inside(&Statement::Block(plain.as_body()))));
+    assert!(is_body_refused(&inside(&Statement::Loop(plain.as_body()))));
+    assert!(is_body_refused(&inside(&Statement::Exit(0))));
+    let leaving = inside(&Statement::Exit(1));
+    assert!(is_body_refused(&inside(&Statement::Block(leaving.as_body()))));
+
+    let switch = |source: Operand, key: u128| {
+        let mut arms = ArmBuf::new();
+        arms.push_arm(List::new(&[key]), &mut returning(word, 1));
+        let mut body = BodyBuf::new();
+        body.push_switch(source, &mut arms, &mut returning(word, 2));
+        body
+    };
+    let byte = Operand::Constant(Ty::Int(IntTy::U8), 0);
+    assert!(!is_body_refused(&switch(byte, 255)));
+    assert!(is_body_refused(&switch(byte, 256)));
+    assert!(!is_body_refused(&switch(Operand::Copy(0), u64::MAX as u128)));
+    assert!(is_body_refused(&switch(Operand::Copy(0), 1 << 64)));
+    assert!(is_body_refused(&switch(Operand::Copy(1), 0)));
+
+    // The first body has too much code to jump over.
+    let mut long = BodyBuf::new();
+    for _ in 0..90_000 {
+        long.push(&Statement::Assign(0, Rvalue::Binary(BinaryOp::BitOr, word, zero, zero)));
+    }
+    let mut far = BodyBuf::new();
+    far.push_cond(Operand::Copy(1), &mut long, &mut BodyBuf::new());
+    assert!(is_body_refused(&far));
 
     let function = pack(&[], word, &[], &plain);
     let generic = PackedFunction::new(&Function {

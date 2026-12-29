@@ -9,8 +9,9 @@ ghost { from RattleLanguage.Options use all };
 ghost { from std.List use map };
 ghost { from std.Option use some };
 
+use crate::body::{collect, compile_body};
 use crate::emit::{emit, store_home};
-use crate::statement::{compile_body, scalar_of};
+use crate::statement::scalar_of;
 use mir::{Entry, Function, List, Ty};
 use riscv_assembler::Instruction::OpImm;
 use riscv_assembler::Register::{self, Sp};
@@ -48,12 +49,15 @@ pub fn compile(function: &Function<'_>) -> Option<Vec<u8>>
         return None;
     }
 
+    let mut types = collect(function.parameters.clone());
+    types.append(&mut collect(function.variables.clone()));
+
     // `sp` stays a multiple of 16, and the size is never 0.
     let size = (count / 2 + 1) * 16;
     let mut out = Vec::new();
     emit(&mut out, OpImm(ImmOp::Addi, Sp, Sp, (1 << 12) - size));
     store_parameters(&mut out, parameters);
-    compile_body(&mut out, count, size, function.body.clone())?;
+    compile_body(&mut out, &types, size, function.body.clone())?;
     Some(out)
 }
 

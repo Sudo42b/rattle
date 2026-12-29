@@ -5,8 +5,10 @@ pub mod Encodings
 pub mod Functions
 pub mod Operators
 pub mod Placements
+pub mod Jumps
 pub mod Runs
 pub mod Sail
+pub mod Statements
 pub mod Theorem
 pub mod Trees
 pub mod Values

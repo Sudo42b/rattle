@@ -1,53 +1,45 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 
--- A covered body has one of three outcomes, with no effect on the way: it faults, it falls off its
--- end, or it returns a value. For a value, its code puts the word in `a0`.
+-- What operands and expressions leave in their registers.
 
 use Prim.Native.Nat as N
 from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
 from Rattle.riscv_assembler.specs.Encoding use number
-from Rattle.riscv_assembler.specs.Instructions use A0, Instruction, Register, T0, T1
+from Rattle.riscv_assembler.specs.Instructions use Instruction, Register, T0, T1
 from Rattle.riscv_assembler.specs.Machine use Core, read
 from Rattle.riscv_refinement.specs.Code use
-    Scalar, a_bool, a_float, an_int, code_body, code_rvalue, has_code, leave, load_constant,
-    load_home, load_operand, operate, scalar_of, store_home
+    Scalar, a_bool, a_float, an_int, code_rvalue, has_code, leave, load_constant, load_home,
+    load_operand, operate, scalar_of
 from Rattle.riscv_refinement.specs.Convention use widened
 from Rattle.riscv_refinement.specs.Lemmas.Operators use operates
 from Rattle.riscv_refinement.specs.Lemmas.Runs use
-    HasRoom, InFrame, IsScratch, Runs, loads_constant, loads_home, stores_home, with_word
+    HasRoom, InFrame, IsScratch, Runs, loads_constant, loads_home, with_word
 from Rattle.riscv_refinement.specs.Lemmas.Values use
     IsA, carried, constant_word, is_bool, is_int, type_of_scalar, typed, word_fits
 from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, word_of
 from Rattle.riscv_refinement.specs.Processor use HasCode
 from RattleDenotation.Context use Action, Context, concrete, gives, has_type
-from RattleDenotation.Denotation use
-    Flow, and_then, finish_with, normally, or_fault, reserving, returning, run_action, run_body,
-    run_rvalue, write
+from RattleDenotation.Denotation use run_action, run_rvalue
 from RattleDenotation.Expressions use
-    Locals, evaluate, gives_in, read as value_of, read_as, scalar_value, update
-from RattleDenotation.Operations use Call, Op, for_tables
+    Locals, evaluate, gives_in, read as value_of, scalar_value, update
 from RattleDenotation.Tables use late_method
 from RattleFunction.Processor use Image
 from RattleIntegers.Integer use eqb_ℤ, leb_ℤ, ltb_ℤ, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
 from RattleLanguage.Bytes use range
 from RattleLanguage.Operators use binary_mode, binary_value, int_binary, is_shift
-from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Options use bind, only_if
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy, eqb_IntTy_refl, fits-from_bits, to_bits-lt
 from RattleLanguage.Syntax use
-    BinaryOp, Body, IntTy, Local, Operand, Rvalue, Ty, add, assign, binary, bit_and, bit_or,
-    bit_xor, constant, copy, eq, ge, gt, le, lt, mul, ne, operand, return, skip, strict, sub,
-    unreachable, wrapping, ◌⨾◌
+    BinaryOp, IntTy, Local, Operand, Rvalue, Ty, add, assign, binary, bit_and, bit_or, bit_xor,
+    constant, copy, eq, ge, gt, le, lt, mul, ne, operand, strict, sub, wrapping
 from RattleLanguage.Target use Target, bits64
 from RattleLanguage.Types use scalar
 from RattleLanguage.Value use Value, bool, eqb_IntTy, fits, from_bits, int, to_bits, width
-from RattleTrees.Node use fault, ◌⊕◌
-from RattleTrees.Proofs.Tree use fault-bind, pure-bind
-from RattleTrees.Tree use Tree, node, pure, ◌>>=◌
 use native.Bits
 from native.Bool use eqb, ltb
-from native.List use get_elem?, length
+from native.List use length
 use native.Nat
 from std.Bool use Bool, cond, false, not, true, ◌||◌
 from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
@@ -62,18 +54,6 @@ words locals local = elim (locals local) [ some value ↦ some (word_of value) |
 abbrev pub AreKnown : Locals → Type 0
 AreKnown locals =
     (local : Local) (value : Value) → locals local ≡ some value → (kind : Scalar) × IsA kind value
-
-pub known_after : (locals : Locals) (target : Local) (kind : Scalar) (value : Value)
-    → AreKnown locals
-    → IsA kind value
-    → AreKnown (update locals target value)
-known_after locals target kind value known is local other found = either (eqb local target) found
-  where
-    either : (test : Bool)
-        → cond test (some value) (locals local) ≡ some other
-        → (kind : Scalar) × IsA kind other
-    either true same = (kind, subst (IsA kind) (some-injective value other same) is)
-    either false before = known local other before
 
 pub words_after : (locals : Locals) (target : Local) (value : Value) (local : ℕ)
     → words (update locals target value) local
@@ -107,6 +87,15 @@ made_of : (own : IntTy) (bits : ℕ) (value : Value)
 made_of own bits value short less found = (an_int own,
     subst (IsA (an_int own)) (some-injective (int own (from_bits own bits)) value found)
       (is_int (from_bits own bits) short (fits-from_bits own bits less)))
+
+pub run_covered :
+    (count : ℕ) (target : Target) (rvalue : Rvalue) (local : Local) (code : List Instruction)
+    → code_rvalue count rvalue ≡ some code
+    → (late_method (assign local rvalue) ≡ none)
+      × ((action : Option Action) → run_rvalue target rvalue action ≡ run_action action)
+run_covered _ _ (operand _) _ _ _ = (refl, λ _. refl)
+run_covered _ _ (binary _ _ _ _) _ _ _ = (refl, λ _. refl)
+run_covered _ _ _ _ code never = absurd (none-ne-some code never)
 
 mod _ (context : Context) (has_words : context.declarations.target.pointer_size ≡ bits64)
     {image : Image} {is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47}
@@ -542,232 +531,3 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       by_kind (some (a_float _)) _ never = absurd (none-ne-some code never)
       by_kind none _ never = absurd (none-ne-some code never)
   computes_rvalue _ _ code _ never = absurd (none-ne-some code never)
-
-  run_covered : (target : Target) (rvalue : Rvalue) (local : Local) (code : List Instruction)
-      → code_rvalue count rvalue ≡ some code
-      → (late_method (assign local rvalue) ≡ none)
-        × ((action : Option Action) → run_rvalue target rvalue action ≡ run_action action)
-  run_covered _ (operand _) _ _ _ = (refl, λ _. refl)
-  run_covered _ (binary _ _ _ _) _ _ _ = (refl, λ _. refl)
-  run_covered _ _ _ code never = absurd (none-ne-some code never)
-
-  -- What a body does if it returns: the code gets to `leave` with the value's word in `a0`.
-  pub record Returns (size : ℕ) (locals : Locals) (code : List Instruction)
-      (tree : Tree (Op ⊕ Call) Flow) : Type 0 where
-    pub value : Value
-    pub kind : Scalar
-    pub is_tree : tree ≡ pure (returning value)
-    pub is : IsA kind value
-    pub runs : (rest : List Instruction) (here : ℕ) (s : Core)
-        → HasCode image here (code ++ rest)
-        → InFrame start low top (words locals) s
-        → ((there : ℕ) (after : Core) (last : Locals) (others : List Instruction)
-            → HasCode image there (leave size ++ others)
-            → InFrame start low top (words last) after
-            → read A0 after ≡ word_of value
-            → Goes there after)
-        → Goes here s
-
-  abbrev pub Outcome : (size : ℕ) → Locals → List Instruction → Tree (Op ⊕ Call) Flow → Type 0
-  Outcome size locals code tree =
-      (tree ≡ node fault)
-      ⊎ (((last : Locals) × (tree ≡ pure (normally last))) ⊎ Returns size locals code tree)
-
-  pub runs_body : (size : ℕ) (body : Body) (locals : Locals) (code : List Instruction)
-      → AreKnown locals
-      → code_body count size body ≡ some code
-      → Outcome size locals code (run_body context types body locals)
-  runs_body size skip locals code known is_code = inr (inl (locals, refl))
-  runs_body size (unreachable ⨾ rest) locals code known is_code =
-      inl (fault-bind (and_then (run_body context types rest)))
-  runs_body size (return source ⨾ rest) locals code known is_code =
-      by_value (loads_operand A0 source locals first refl known found.1)
-    where
-      found :
-          (code_ : List Instruction) × (load_operand count A0 source ≡ some code_)
-          × (some (code_ ++ leave size) ≡ some code)
-      found = bind_found (load_operand count A0 source) (λ it. some (it ++ leave size)) is_code
-
-      first : List Instruction
-      first = found.0
-
-      after : Option Value → Tree (Op ⊕ Call) Flow
-      after it =
-          or_fault (bind it λ value. some (returning value))
-          >>= and_then (run_body context types rest)
-
-      by_value :
-          (value_of context locals source ≡ none)
-            ⊎ IsLoaded A0 locals first (value_of context locals source)
-          → Outcome size locals code (run_body context types (return source ⨾ rest) locals)
-      by_value (inl undefined) =
-          inl (ap after undefined ∙ fault-bind (and_then (run_body context types rest)))
-      by_value (inr it) = inr (inr (record {
-        value = it.value;
-        kind = it.kind;
-        is_tree =
-            ap after it.is_found
-            ∙ pure-bind (returning it.value) (and_then (run_body context types rest));
-        is = it.is;
-        runs = λ others here s has frame next.
-            it.loads (leave size ++ others) here s
-              (subst (λ them. HasCode image here them)
-                (sym (
-                    ap (λ them. them ++ others) (some-injective (first ++ leave size) code found.2))
-                  ∙ append_assoc first (leave size) others)
-                has)
-              frame λ there last more kept in_a0 _. next there last locals others more kept in_a0;
-      }))
-  runs_body size (assign target rvalue ⨾ rest) locals code known is_code =
-      by_value (computes_rvalue rvalue locals first known split.1)
-        λ next is_known. runs_body size rest next others is_known tail.1
-    where
-      in_range :
-          (it : ℕ) × (only_if (ltb target count) target ≡ some it)
-          × ((bind (code_rvalue count rvalue) λ first.
-                bind
-                  (code_body count size rest)
-                  λ others. some (first ++ store_home T0 target ∷ others))
-              ≡ some code)
-      in_range =
-          bind_found (only_if (ltb target count) target)
-            (λ _. bind (code_rvalue count rvalue) λ first.
-              bind (code_body count size rest)
-                λ others. some (first ++ store_home T0 target ∷ others))
-            is_code
-
-      is_less : target < count
-      is_less = grind_qf only (only_if_found (ltb target count) target in_range.1).0
-
-      split :
-          (first : List Instruction) × (code_rvalue count rvalue ≡ some first)
-          × ((bind
-                (code_body count size rest)
-                λ others. some (first ++ store_home T0 target ∷ others))
-              ≡ some code)
-      split =
-          bind_found (code_rvalue count rvalue)
-            (λ first.
-              bind (code_body count size rest)
-                λ others. some (first ++ store_home T0 target ∷ others))
-            in_range.2
-
-      first : List Instruction
-      first = split.0
-
-      tail :
-          (others : List Instruction) × (code_body count size rest ≡ some others)
-          × (some (first ++ store_home T0 target ∷ others) ≡ some code)
-      tail =
-          bind_found (code_body count size rest)
-            (λ others. some (first ++ store_home T0 target ∷ others)) split.2
-
-      others : List Instruction
-      others = tail.0
-
-      onward : Flow → Tree (Op ⊕ Call) Flow
-      onward = and_then (run_body context types rest)
-
-      whole : Tree (Op ⊕ Call) Flow
-      whole = run_body context types (assign target rvalue ⨾ rest) locals
-
-      after : Option Action → Tree (Op ⊕ Call) Flow
-      after action = run_action action >>= finish_with context types locals target >>= onward
-
-      is_plain : whole ≡ after (evaluate context locals rvalue)
-      is_plain =
-          let (no_table, runs) =
-            run_covered context.declarations.target rvalue target first split.1 in
-          ap
-            (λ it.
-              reserving (is_some it) for_tables (
-                run_rvalue context.declarations.target rvalue (evaluate context locals rvalue)
-                >>= finish_with context types locals target)
-              >>= onward)
-            no_table
-          ∙ ap (λ tree. tree >>= finish_with context types locals target >>= onward)
-              (runs (evaluate context locals rvalue))
-
-      Rest : Type 0
-      Rest =
-          (next : Locals)
-          → AreKnown next
-          → Outcome size next tail.0 (run_body context types rest next)
-
-      by_value :
-          (evaluate context locals rvalue ≡ none)
-            ⊎ IsComputed locals first (evaluate context locals rvalue)
-          → Rest
-          → Outcome size locals code whole
-      by_value (inl undefined) _ = inl (
-          is_plain
-          ∙ ap after undefined
-          ∙ ap (λ tree. tree >>= onward) (fault-bind (finish_with context types locals target))
-          ∙ fault-bind onward)
-      by_value (inr it) again = by_write (write context types locals target it.value) refl
-        where
-          written : Option Locals → Tree (Op ⊕ Call) Flow
-          written it = or_fault (bind it λ changed. some (normally changed)) >>= onward
-
-          is_written : whole ≡ written (write context types locals target it.value)
-          is_written =
-              is_plain
-              ∙ ap after it.is_found
-              ∙ ap (λ tree. tree >>= onward)
-                  (pure-bind it.value (finish_with context types locals target))
-
-          by_write : (found : Option Locals)
-              → write context types locals target it.value ≡ found
-              → Outcome size locals code whole
-          by_write none is = inl (is_written ∙ ap written is ∙ fault-bind onward)
-          by_write (some next) is =
-              elim (again changed (known_after locals target it.kind it.value known it.is)) [
-                | inl faults ↦ inl (goes ∙ faults)
-                | inr (inl (last, falls)) ↦ inr (inl (last, goes ∙ falls))
-                | inr (inr more) ↦ inr (inr (record {
-                  value = more.value;
-                  kind = more.kind;
-                  is_tree = goes ∙ more.is_tree;
-                  is = more.is;
-                  runs = λ after_it here s has frame finish.
-                      it.computes (store_home T0 target ∷ others ++ after_it) here s
-                        (subst (λ them. HasCode image here them)
-                          (sym (
-                              ap (λ them. them ++ after_it)
-                                (some-injective (first ++ store_home T0 target ∷ others) code
-                                  tail.2))
-                            ∙ append_assoc first (store_home T0 target ∷ others) after_it)
-                          has)
-                        frame
-                        λ there loaded has_store kept in_t0.
-                          stores_home {is_low = is_low} room T0 target is_less
-                            (subst (λ n. n < 2 ^ 64) (sym in_t0) (word_fits it.kind it.value it.is))
-                            has_store kept
-                            λ stored has_rest still _.
-                              more.runs after_it (there + 4) stored has_rest
-                                (subst (λ them. InFrame start low top them stored)
-                                  (λ i local.
-                                    (ap (λ n. with_word (words locals) target n local) in_t0
-                                        ∙ sym (words_after locals target it.value local))
-                                      i)
-                                  still)
-                                finish;
-                }))
-              ]
-            where
-              changed : Locals
-              changed = update locals target it.value
-
-              same : changed ≡ next
-              same =
-                  let (ty, _, checked) =
-                    bind_found (get_elem? types target)
-                      (λ ty. only_if (has_type context it.value ty) changed) is in
-                  (only_if_found (has_type context it.value ty) changed checked).1
-
-              goes : whole ≡ run_body context types rest changed
-              goes =
-                  is_written
-                  ∙ ap written (is ∙ ap some (sym same))
-                  ∙ pure-bind (normally changed) onward
-  runs_body size _ locals code known never = absurd (none-ne-some code never)

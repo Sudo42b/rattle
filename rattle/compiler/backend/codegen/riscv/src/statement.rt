@@ -1,6 +1,5 @@
-//! The code of a body.
+//! The code of operands and expressions.
 
-ghost { from Rattle.mir.specs.Bodies use body_of };
 ghost { from Rattle.mir.specs.Meaning use binary_op_of, int_ty_of, operand_of, rvalue_of, ty_of };
 ghost { from Rattle.riscv_assembler.specs.Encoding use IsSupported };
 ghost { from Rattle.riscv_backend.specs.Emits use Emits, IsScalar, OnSome };
@@ -10,10 +9,10 @@ ghost { from RattleLanguage.Syntax use int };
 ghost { from RattleLanguage.Types use scalar };
 ghost { from std.Option use some };
 
-use crate::emit::{emit, load_constant, load_home, store_home};
-use mir::{BinaryOp, Body, IntTy, Mode, Operand, Rvalue, Statement, Ty};
-use riscv_assembler::Instruction::{Addiw, Jalr, Multiply, OpImm, Reg, Shift};
-use riscv_assembler::Register::{A0, Ra, Sp, T0, T1, Zero};
+use crate::emit::{emit, load_constant, load_home};
+use mir::{BinaryOp, IntTy, Mode, Operand, Rvalue, Ty};
+use riscv_assembler::Instruction::{Addiw, Multiply, OpImm, Reg, Shift};
+use riscv_assembler::Register::{T0, T1, Zero};
 use riscv_assembler::{ImmOp, Instruction, MulOp, Op, Register, ShiftOp};
 
 #[derive(Clone, Copy)]
@@ -48,7 +47,7 @@ fn extend(low: u64, half: u64) -> u64
     }
 }
 
-fn widen(own: IntTy, bits: u64) -> u64
+pub(crate) fn widen(own: IntTy, bits: u64) -> u64
     ensures { result ≡ widened (scalar (int (int_ty_of own))) bits }
 {
     match own {
@@ -61,7 +60,12 @@ fn widen(own: IntTy, bits: u64) -> u64
     }
 }
 
-fn load_operand(out: &mut Vec<u8>, count: u32, d: Register, operand: Operand) -> Option<()>
+pub(crate) fn load_operand(
+    out: &mut Vec<u8>,
+    count: u32,
+    d: Register,
+    operand: Operand,
+) -> Option<()>
     requires { count ≤ 253 }
     ensures { OnSome result (Emits out.old (Code.load_operand count d (operand_of operand)) out.new) }
 {
@@ -161,7 +165,7 @@ fn operate(out: &mut Vec<u8>, op: BinaryOp, own: IntTy) -> Option<()>
 }
 
 /// Leaves the value in `t0`.
-fn compute(out: &mut Vec<u8>, count: u32, value: Rvalue<'_>) -> Option<()>
+pub(crate) fn compute(out: &mut Vec<u8>, count: u32, value: Rvalue<'_>) -> Option<()>
     requires { count ≤ 253 }
     ensures { OnSome result (Emits out.old (Code.code_rvalue count (rvalue_of value)) out.new) }
 {
@@ -177,31 +181,4 @@ fn compute(out: &mut Vec<u8>, count: u32, value: Rvalue<'_>) -> Option<()>
         }
         _ => None,
     }
-}
-
-/// Emits the code of a body whose function has `count` locals, in a frame of `size` bytes.
-pub(crate) fn compile_body(out: &mut Vec<u8>, count: u32, size: u32, body: Body<'_>) -> Option<()>
-    requires { (count ≤ 253) × (size < 2 ^ 11) }
-    ensures { OnSome result (Emits out.old (Code.code_body count size (body_of body)) out.new) }
-{
-    for statement in body {
-        match statement {
-            Statement::Assign(target, value) => {
-                if target >= count {
-                    return None;
-                }
-                compute(out, count, value)?;
-                store_home(out, T0, target);
-            }
-            Statement::Return(source) => {
-                load_operand(out, count, A0, source)?;
-                emit(out, OpImm(ImmOp::Addi, Sp, Sp, size));
-                emit(out, Jalr(Zero, Ra, 0));
-                return Some(());
-            }
-            Statement::Unreachable => return Some(()),
-            _ => return None,
-        }
-    }
-    Some(())
 }

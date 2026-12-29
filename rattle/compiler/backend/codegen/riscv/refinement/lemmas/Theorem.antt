@@ -6,25 +6,25 @@
 -- No code meets `code_of` if the function uses a form whose code is `Never`. The backend refuses such
 -- a function.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.riscv_assembler.specs.Encoding use number
-from Rattle.riscv_assembler.specs.Instructions use
-    A0, Addi, Instruction, OpImm, Ra, Register, S11, Sp
+from Rattle.riscv_assembler.specs.Instructions use A0, Addi, Instruction, OpImm, Sp
 from Rattle.riscv_assembler.specs.Machine use Core, read, read_number
 from Rattle.riscv_refinement.specs.Code use
     Plan, Scalar, code_body, code_of, frame_size, has_code, is_covered, is_generic, scalar_of,
     store_parameters
 from Rattle.riscv_refinement.specs.Convention use
-    HasArguments, HasReturned, Holds, IsStart, Passing, Signature, arguments_end, direct_passing,
-    in_word, signature_by, signature_of, type_of, widened, word_bytes, word_passing, word_register
+    HasReturned, Holds, IsStart, Passing, Signature, arguments_end, direct_passing, in_word,
+    signature_by, signature_of, type_of, widened, word_bytes, word_passing, word_register
 from Rattle.riscv_refinement.specs.Lemmas.Arguments use
     PassesWords, after, direct_words, in_registers, indirect_words, passings, short_is_direct,
     takes_no_stack
 from Rattle.riscv_refinement.specs.Lemmas.Bodies use AreKnown
 from Rattle.riscv_refinement.specs.Lemmas.Bridge use runs_reach
 from Rattle.riscv_refinement.specs.Lemmas.Encodings use holds_word
-from Rattle.riscv_refinement.specs.Lemmas.Functions use IsDone, runs_function
-from Rattle.riscv_refinement.specs.Lemmas.Runs use HasRoom, is_scratch
+from Rattle.riscv_refinement.specs.Lemmas.Functions use Finishes, IsDone, runs_function
+from Rattle.riscv_refinement.specs.Lemmas.Runs use HasRoom, Runs, is_scratch
+from Rattle.riscv_refinement.specs.Lemmas.Statements use AreTyped
 from Rattle.riscv_refinement.specs.Lemmas.Trees use
     HaveCode, IsEntered, body_tree, entered, enters, known_arguments, own_context
 from Rattle.riscv_refinement.specs.Lemmas.Values use CanCarry, IsA, is_bool, is_int, type_of_scalar
@@ -32,19 +32,17 @@ from Rattle.riscv_refinement.specs.Lemmas.Words use wide_from_low, word_low, wor
 from Rattle.riscv_refinement.specs.Processor use
     Chip, Follows, HasCode, Interface, Shows, core_of, processor_of
 from RattleDenotation.Context use Context, has_type, have_types
-from RattleDenotation.Denotation use
-    Flow, denotation, normally, or_fault, reserving, returned_value, returning, run_body
+from RattleDenotation.Denotation use Flow, or_fault, reserving, returned_value
 from RattleDenotation.Operations use Call, Op, call, for_frame, for_tables, reserve
 from RattleDenotation.Program use tree_for
 from RattleDenotation.Tables use builds_tables
-from RattleFunction.Agreement use Encodes, IsWellFormed, has_byte, is_private, lies_on
+from RattleFunction.Agreement use Encodes, has_byte, is_private, lies_on
 from RattleFunction.Cache use no_updates
 from RattleFunction.Frames use frames_after
 from RattleFunction.Function use
-    BothMoved, CallSite, CallsThen, HasOwnEntry, ImplementsOwn, IsExit, IsOwnEntry, Simulation,
-    routine_of
+    BothMoved, CallSite, CallsThen, HasOwnEntry, ImplementsOwn, IsExit, IsOwnEntry, routine_of
 from RattleFunction.Operations use HasFaulted, resumed
-from RattleFunction.Processor use Cpu, Processor, Routine, Setting, function, program_in
+from RattleFunction.Processor use Processor, Setting, function, program_in
 from RattleFunction.Proofs.Blocks use any_at
 from RattleFunction.Proofs.Frame use private_unless_owned
 from RattleFunction.Simulation use
@@ -52,22 +50,22 @@ from RattleFunction.Simulation use
 from RattleInstances.Thread use ThreadStep, reserves
 from RattleLanguage.Bytes use Range, end_of, in_range, range
 from RattleLanguage.Options use bind, only_if
-from RattleLanguage.Proofs.Options use bind_found, only_if_found
-from RattleLanguage.Syntax use Function, FunctionId, Ty, local_types
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use FunctionId, Ty, local_types
 from RattleLanguage.Target use bits64, little_endian
 from RattleLanguage.Types use Concrete, Declarations
 from RattleLanguage.Value use BlockId, Callee, Provenance, Value, int
-from RattleMachine.Thread use Caller, Thread, at_node
+from RattleMachine.Thread use Thread, at_node
 from RattleMemory.Memory use Block, Memory
-from RattleTrees.Node use Node, fault, op, ret, ◌⊕◌
-from RattleTrees.Proofs.Tree use fault-bind, pure-bind, root-node
-from RattleTrees.Tree use Tree, node, pure, root, ◌>>=◌
+from RattleTrees.Node use fault, op, ret, ◌⊕◌
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use Tree, node, pure
 from native.Bool use eqb, leb
 from native.List use get_elem?, length
-from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
-from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Option use none, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- What `code_of` says when it gives code
@@ -80,7 +78,7 @@ pub record IsCovered (plan : Plan) (code : List Instruction) : Type 0 where
   pub have : HaveCode (local_types plan.f)
   pub body : List Instruction
   pub is_body :
-      code_body (length (local_types plan.f)) (frame_size (length (local_types plan.f))) plan.f.body
+      code_body (local_types plan.f) (frame_size (length (local_types plan.f))) 0 [] plan.f.body
       ≡ some body
   pub is_code :
       (OpImm Addi Sp Sp (2 ^ 12 - frame_size (length (local_types plan.f)))
@@ -103,15 +101,17 @@ covered plan code is = by_test (is_covered plan) refl is
     by_test : (test : Bool)
         → is_covered plan ≡ test
         → cond test
-            (bind (code_body count (frame_size count) plan.f.body) λ body. some (whole body))
+            (bind
+              (code_body (local_types plan.f) (frame_size count) 0 [] plan.f.body)
+              λ body. some (whole body))
             none
           ≡ some code
         → IsCovered plan code
     by_test false _ never = absurd (none-ne-some code never)
     by_test true passes same =
         let (body, is_body, made) =
-          bind_found (code_body count (frame_size count) plan.f.body) (λ body. some (whole body))
-            same in
+          bind_found (code_body (local_types plan.f) (frame_size count) 0 [] plan.f.body)
+            (λ body. some (whole body)) same in
         record {
           is_plain = grind_qf only passes;
           has_no_table = grind_qf only passes;
@@ -131,6 +131,17 @@ parameters_have :
 parameters_have [] _ _ = refl
 parameters_have (ty ∷ rest) others have =
     let more = parameters_have rest others (grind_qf only have) in grind_qf only (have, more)
+
+typed_arguments : (context : Context) (arguments : List Value) (types others : List Ty)
+    → have_types context arguments types ≡ true
+    → AreTyped context (types ++ others) (get_elem? arguments)
+typed_arguments _ [] _ _ _ _ value never = absurd (none-ne-some value never)
+typed_arguments _ (_ ∷ _) [] _ never _ _ _ = absurd (cc only never)
+typed_arguments context (first ∷ _) (ty ∷ _) _ right zero value found = (ty, refl,
+    subst (λ v. has_type context v ty ≡ true) (some-injective first value found)
+      (grind_qf only right))
+typed_arguments context (_ ∷ arguments) (_ ∷ types) others right (suc local) value found =
+    typed_arguments context arguments types others (grind_qf only right) local value found
 
 same_count : (context : Context) (arguments : List Value) (types : List Ty)
     → have_types context arguments types ≡ true
@@ -406,7 +417,7 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
 
       exits :
           (registers : chip.Registers) (there amount : ℕ) (last : Core)
-          (done : IsDone context has_words plan.f arguments core low top there last)
+          (done : IsDone context has_words plan.f arguments core low top ending tree there last)
           → Shows chip registers there last
           → tree ≡ pure done.value
           → Exit (record base {
@@ -493,23 +504,20 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
                   grind_qf only (private, taken)
 
       finishes : (registers : chip.Registers) (amount there : ℕ) (last : Core)
-          → IsDone context has_words plan.f arguments core low top there last
+          → Finishes context has_words plan.f arguments core low top ending tree there last
           → Shows chip registers there last
           → Reaches processor setting Goal (record base {
             cpu = record { registers = registers; bytes = last.bytes };
             instructions = amount;
           })
-      finishes registers amount there last done shows =
+      finishes registers amount there last (inl faulty) _ = faults (has_faulted faulty)
+      finishes registers amount there last (inr done) shows =
           by_type (has_type context done.value plan.f.result) refl
         where
           ends_with : (test : Bool)
               → has_type context done.value plan.f.result ≡ test
               → tree ≡ or_fault (only_if test done.value)
-          ends_with test same =
-              body_is
-              ∙ ap (λ t. t >>= ending) done.is_tree
-              ∙ pure-bind (returning done.value) ending
-              ∙ ap (λ t. or_fault (only_if t done.value)) same
+          ends_with test same = done.is_tree ∙ ap (λ t. or_fault (only_if t done.value)) same
 
           by_type : (test : Bool)
               → has_type context done.value plan.f.result ≡ test
@@ -523,22 +531,25 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
 
       goes : Reaches processor setting Goal base
       goes =
-          elim (runs_function context has_words plan.f arguments core low top is_low room refl
-            s.can_return (number_is_word 1) valid.0.has_bytes few counts known in_place c.body
-            {here = chip.program_counter start.cpu.registers} c.is_body
-            (subst (HasCode setting.image (chip.program_counter start.cpu.registers))
-              (sym c.is_code)
-              (is_placed site.callee site.result_type site.way
-                (chip.program_counter start.cpu.registers) same_id is_own entry.is_call.is_at))) [
-                  | inl faulty ↦ faults (has_faulted
-                        (body_is ∙ ap (λ t. t >>= ending) faulty ∙ fault-bind ending))
-                  | inr (inl (last, falls)) ↦ faults (has_faulted
-                        (body_is ∙ ap (λ t. t >>= ending) falls ∙ pure-bind (normally last) ending))
-                  | inr (inr run) ↦
-                      runs_reach follows it setting mine (omega only (is_top_low, room.is_size))
-                        base is_ours finishes run start.cpu.registers start.instructions
-                        (record { is_at = refl; register = λ _. refl })
-                ]
+          runs_reach follows it setting mine (omega only (is_top_low, room.is_size)) base is_ours
+            finishes
+            (subst
+              (λ t.
+                Runs setting.image mine
+                  (Finishes context has_words plan.f arguments core low top ending t)
+                  (chip.program_counter start.cpu.registers) core)
+              (sym body_is)
+              (runs_function context has_words plan.f arguments core low top ending is_low room refl
+                s.can_return (number_is_word 1) valid.0.has_bytes few counts known in_place c.body
+                {here = chip.program_counter start.cpu.registers}
+                (typed_arguments context arguments plan.f.parameters plan.f.variables e.are_typed)
+                c.have (λ _. refl) c.is_body
+                (subst (HasCode setting.image (chip.program_counter start.cpu.registers))
+                  (sym c.is_code)
+                  (is_placed site.callee site.result_type site.way
+                    (chip.program_counter start.cpu.registers) same_id is_own
+                    entry.is_call.is_at))))
+            start.cpu.registers start.instructions (record { is_at = refl; register = λ _. refl })
 
     pub reaches : Reaches processor setting Goal start
     reaches =

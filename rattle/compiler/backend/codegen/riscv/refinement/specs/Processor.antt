@@ -30,11 +30,13 @@ pub record HasBytes (image : Image) (address : ℕ) (bytes : List ℕ) : Type 0 
   pub byte : (i : ℕ) → i < length bytes → image.bytes (address + i) ≡ some (get_or bytes i 0)
   pub is_code : (i : ℕ) → i < length bytes → in_range image.code (address + i) ≡ true
 
--- These instructions are at `address`, one after another.
+-- These instructions are at `address`, one after another. Without the C extension, a jump only goes to
+-- a multiple of four.
 abbrev pub HasCode : Image → (address : ℕ) → List Instruction → Type 0
 HasCode _ _ [] = Unit
 HasCode image address (i ∷ rest) =
-    (HasBytes image address (encode i) × IsSupported i) × HasCode image (address + 4) rest
+    (HasBytes image address (encode i) × IsSupported i × (address % 4 ≡ 0))
+    × HasCode image (address + 4) rest
 
 -- ## The processor
 

@@ -1,0 +1,109 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Jumps forward, to what is left of the code.
+
+from Prim use grind, grind_qf, omega, rw
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.riscv_assembler.specs.Encoding use IsSupported
+from Rattle.riscv_assembler.specs.Instructions use Bne, Branch, Instruction, Jal, Register, Zero
+from Rattle.riscv_assembler.specs.Machine use Core, destination, read
+from Rattle.riscv_refinement.specs.Code use jump
+from Rattle.riscv_refinement.specs.Lemmas.Runs use Runs, does
+from Rattle.riscv_refinement.specs.Processor use HasCode
+from RattleFunction.Processor use Image
+from RattleLanguage.Bytes use Range
+from RattleLanguage.Proofs.Options use only_if_found
+from SailRV64.Bits use add_bits, sign_extend
+from SailRV64.Execute use taken
+from native.Bool use eqb, ltb
+from native.List use drop, length, length-append
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What is left of a longer code
+pub drop-past : {A : Type 0} (first rest : List A) (target : ℕ)
+    → target ≤ length rest
+    → drop (length (first ++ rest) - target) (first ++ rest) ≡ drop (length rest - target) rest
+drop-past [] _ _ _ = refl
+drop-past (x ∷ first) rest target fits =
+    let more = length-append first rest in
+    let is_next : length (x ∷ first ++ rest) - target ≡ suc (length (first ++ rest) - target) =
+      omega only (more, fits) in
+    ap (λ n. drop n (x ∷ first ++ rest)) is_next ∙ drop-past first rest target fits
+
+pub skips : (image : Image) (count here : ℕ) (code : List Instruction)
+    → HasCode image here code
+    → HasCode image (here + 4 * count) (drop count code)
+skips image zero here code has = subst (λ a. HasCode image a code) omega has
+skips _ (suc _) _ [] _ = tt
+skips image (suc count) here (_ ∷ rest) has =
+    subst (λ a. HasCode image a (drop count rest)) omega (skips image count (here + 4) rest has.1)
+
+is_long : {i : Instruction} → 0 < length (Rattle.riscv_assembler.specs.Encoding.encode i)
+unfolding Rattle.object.specs.Code.little_endian
+is_long {i} = omega
+
+mod _ (image : Image) (mine : Range)
+    (is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47)
+    {Goal : ℕ → Core → Type 0} where
+  pub jumps : {here : ℕ} {s : Core} (count : ℕ) (code rest : List Instruction)
+      → jump count ≡ some code
+      → HasCode image here (code ++ rest)
+      → ((there : ℕ) → HasCode image there (drop count rest) → Runs image mine Goal there s)
+      → Runs image mine Goal here s
+  unfolding add_bits sign_extend
+  jumps {here} {s} count code rest is_code has next =
+      let it = only_if_found (ltb count (2 ^ 18 - 1)) [ Jal Zero (4 * count + 4) ] is_code in
+      let near : count < 2 ^ 18 - 1 = grind_qf only it.0 in
+      let there : HasCode image here (Jal Zero (4 * count + 4) ∷ rest) =
+        subst (λ them. HasCode image here (them ++ rest)) (sym it.1) has in
+      let less = is_low (here + 0) _ (there.0.0.byte 0 (is_long {i = Jal Zero (4 * count + 4)})) in
+      let goes : destination (Jal Zero (4 * count + 4)) here s ≡ here + 4 + 4 * count =
+        grind only (less, near) in
+      let aligned = there.0.2 in
+      does (Jal Zero (4 * count + 4)) there.0.0 there.0.1
+        (ap (λ n. n % 4) goes ∙ omega only aligned) tt
+        (subst (λ pc. Runs image mine Goal pc s) (sym goes)
+          (next (here + 4 + 4 * count) (skips image count (here + 4) rest there.1)))
+
+  -- A test, and the jump that it passes if the two differ
+  pub passes_unless :
+      {here : ℕ} {s : Core} (a b : Register) (count : ℕ) (code rest : List Instruction)
+      → IsSupported (Branch Bne a b 8)
+      → jump count ≡ some code
+      → HasCode image here ((Branch Bne a b 8 ∷ code) ++ rest)
+      → (eqb (read a s) (read b s) ≡ true
+          → (there : ℕ) → HasCode image there (drop count rest)
+          → Runs image mine Goal there s)
+      → (eqb (read a s) (read b s) ≡ false
+          → (there : ℕ) → HasCode image there rest
+          → Runs image mine Goal there s)
+      → Runs image mine Goal here s
+  unfolding taken add_bits sign_extend
+  passes_unless {here} {s} a b count code rest _ is_code has if_same if_not =
+      by_test (eqb (read a s) (read b s)) refl
+    where
+      less : here < 2 ^ 47
+      less = omega only (is_low (here + 0) _ (has.0.0.byte 0 (is_long {i = Branch Bne a b 8})))
+
+      by_test : (test : Bool) → eqb (read a s) (read b s) ≡ test → Runs image mine Goal here s
+      by_test true same =
+          let goes : destination (Branch Bne a b 8) here s ≡ here + 4 = rw same (omega only less) in
+          does (Branch Bne a b 8) has.0.0 has.0.1 (λ never. absurd (grind_qf only (never, same))) tt
+            (subst (λ pc. Runs image mine Goal pc s) (sym goes)
+              (jumps count code rest is_code has.1 (if_same same)))
+      by_test false differs =
+          let goes : destination (Branch Bne a b 8) here s ≡ here + 8 =
+            rw differs (grind only less) in
+          let one : code ≡ [ Jal Zero (4 * count + 4) ] =
+            sym (only_if_found (ltb count (2 ^ 18 - 1)) [ Jal Zero (4 * count + 4) ] is_code).1 in
+          let after : HasCode image (here + 4) (Jal Zero (4 * count + 4) ∷ rest) =
+            subst (λ them. HasCode image (here + 4) (them ++ rest)) one has.1 in
+          does (Branch Bne a b 8) has.0.0 has.0.1 (λ _. ap (λ n. n % 4) goes ∙ omega only has.0.2)
+            tt
+            (subst (λ pc. Runs image mine Goal pc s) (sym goes)
+              (if_not differs (here + 8) (
+                subst (λ a. HasCode image a rest) {x = here + 4 + 4} {y = here + 8} omega after.1)))

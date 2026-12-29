@@ -15,10 +15,14 @@ Compiles MIR to RV64IM code, one function at a time, for the calling convention 
 | `tests/fuzz/` | random functions, against the interpreter |
 
 `bytes_implement` says that the bytes from `compile`, wherever an image has them as the function's entry, implement the function on
-any chip that meets `Follows`. The target needs 64-bit pointers and little-endian memory.
+any chip that meets `Follows`. The target needs 64-bit pointers and little-endian memory. The entry has to be a multiple of 4, since
+a jump to any other address traps without compressed instructions.
 
 Each instruction has four bytes, so the code is a function of the MIR here, where x86 has a relation. Where `code_of` is `none`,
 `compile` gives `None`.
+
+A jump only goes forward. `compile` makes a body's code from its end, so it knows each distance when it writes the jump, and there are
+no labels to fill in. A branch passes the jump after it, which reaches 1 MiB.
 
 ```sh
 bazel run //compiler/backend/codegen/riscv:riscv_backend.dev                          # open goals
@@ -29,11 +33,12 @@ compiler/backend/codegen/riscv/tests/fuzz/compare.sh bazel-bin/compiler/backend/
 ```
 
 What it takes: functions with no generics, up to 8 parameters and up to 253 locals, all of them `bool`s or integers of up to 64 bits,
-whose body assigns, returns or is unreachable. A value is an operand, or `+`, `-`, `*`, `&`, `|`, `^` or a comparison of two integers.
+whose body has assignments, `cond`, `switch`, `block`, `exit`, `return` and `unreachable`. A value is an operand, or `+`, `-`, `*`, `&`, `|`, `^` or a comparison of two integers.
 
 What is left out:
 
-- Everything else: branches, loops, other operators, casts, memory, calls, 128-bit integers, floats and atomics.
+- Everything else: loops, other operators, casts, memory, calls, 128-bit integers, floats and atomics.
+- A jump past more than 262,142 instructions, which `compile` refuses.
 - A proof that `compile` ends, as on x86.
 - A `Target` for RISC-V. The specs of functions still name x86-64's in places.
 - A contract on what `compile` refuses. The comparison tests some refusals.

@@ -7,31 +7,37 @@
 -- as the convention passes it: widened to the whole word. Each statement loads what it reads into `t0`
 -- and `t1`, and stores its result from `t0`.
 --
+-- A jump only goes forward, to a place that is known by the number of instructions after it. So each
+-- part's code depends on how many follow it in the function: a jump from there to where `target` are
+-- left passes `below - target`. No label is ever filled in later.
+--
 -- It covers functions with no generics, whose locals are integers of up to 64 bits or `bool`s, and
--- whose body only assigns and returns. `Scalar` and `Plan` have the shape that they have for x86-64, so
--- a float and a function's tables have their places here, and `Never` for their code. They call
--- nothing, so their frame lies in the stack that is kept below the limit, and `ra` stays where it is.
+-- whose body only assigns, branches forward and returns. `Scalar` and `Plan` have the shape that they
+-- have for x86-64, so a float and a function's tables have their places here, and `Never` for their
+-- code. The functions call nothing, so their frame lies in the stack that is kept below the limit, and
+-- `ra` stays where it is.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Rattle.riscv_assembler.specs.Instructions use
-    A0, Add, Addi, Addiw, And, Andi, Bits64, Instruction, Jalr, Load, Mul, Multiply, OpImm, Or, Ra,
-    Reg, Register, Shift, Slli, Slt, Sltiu, Sltu, Sp, Srai, Srli, Store, Sub, T0, T1, Xor, Xori,
-    Zero
+    A0, Add, Addi, Addiw, And, Andi, Bits64, Bne, Branch, Instruction, Jal, Jalr, Load, Mul,
+    Multiply, OpImm, Or, Ra, Reg, Register, Shift, Slli, Slt, Sltiu, Sltu, Sp, Srai, Srli, Store,
+    Sub, T0, T1, Xor, Xori, Zero
 from Rattle.riscv_refinement.specs.Convention use widened, word_register
 from RattleDenotation.Tables use builds_tables
 from RattleIeee.Float use Format
 from RattleLanguage.Options use all, bind, only_if
 from RattleLanguage.Syntax use
-    BinaryOp, Body, Function, Generics, IntTy, Local, Operand, Rvalue, Ty, add, assign, binary,
-    bit_and, bit_or, bit_xor, constant, copy, eq, float, ge, gt, i128, i16, i32, i64, i8, int,
-    isize, le, local_types, lt, maybe_nan, mul, ne, operand, return, skip, strict, sub, u128, u16,
-    u32, u64, u8, unreachable, usize, wrapping, ◌⨾◌
+    Arms, BinaryOp, Body, Function, Generics, IntTy, Local, Operand, Rvalue, Statement, Ty, add,
+    arm, assign, binary, bit_and, bit_or, bit_xor, block, constant, copy, eq, exit, float, ge, gt,
+    i128, i16, i32, i64, i8, int, isize, le, local_types, lt, maybe_nan, mul, ne, operand,
+    otherwise, return, skip, strict, sub, switch, u128, u16, u32, u64, u8, unreachable, usize,
+    wrapping, ◌⨾◌
 from RattleLanguage.Types use scalar
-from RattleLanguage.Value use is_signed
+from RattleLanguage.Value use is_signed, width
 from RattleTables.Requests use Needs
 from RattleTables.Table use Item
 from native.Bool use leb, ltb
-from native.List use length
+from native.List use get_elem?, length
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
@@ -145,8 +151,6 @@ mod _ (count : ℕ) where  -- of the locals
     | _ ↦ Never
   ]
 
-  -- ## Statements
-
   abbrev pub code_rvalue : Rvalue → Code
   code_rvalue (operand source) = load_operand T0 source
   code_rvalue (binary op ty left right) = elim (scalar_of ty) [
@@ -157,16 +161,66 @@ mod _ (count : ℕ) where  -- of the locals
   ]
   code_rvalue _ = Never
 
-  -- Nothing runs after a `return`. MIR has undefined behavior if it gets to the end of a body.
-  abbrev pub code_body : (size : ℕ) → Body → Code
-  code_body _ skip = some []
-  code_body _ (unreachable ⨾ _) = some []
-  code_body size (return source ⨾ _) =
-      bind (load_operand A0 source) λ code. some (code ++ leave size)
-  code_body size (assign target rvalue ⨾ rest) = bind (only_if (ltb target count) target) λ _.
-      bind (code_rvalue rvalue)
-        λ first. bind (code_body size rest) λ others. some (first ++ store_home T0 target ∷ others)
-  code_body _ _ = Never
+-- ## Statements
+
+-- Passes this many instructions. It reaches 1 MiB, and a branch only 4 KiB, so each branch just
+-- passes the jump after it.
+abbrev pub jump : (count : ℕ) → Code
+jump count = only_if (ltb count (2 ^ 18 - 1)) [ Jal Zero (4 * count + 4) ]
+
+-- Goes to the code after these tests if `t0` has one of the keys, and else passes that many more.
+abbrev pub code_tests : IntTy → (past : ℕ) (keys : List ℕ) → Code
+code_tests _ past [] = jump past
+code_tests own past (key ∷ keys) = bind (code_tests own past keys) λ others.
+    bind (only_if (ltb key (2 ^ width own)) key) λ _. bind (jump (length others)) λ enter. some (
+      load_constant T1 (widened (scalar (Ty.int own)) key)
+      ++ (Branch Bne T0 T1 8 ∷ enter)
+      ++ others)
+
+mod _ (types : List Ty) (size : ℕ) where  -- of the locals and of the frame
+  abbrev pub operand_scalar : Operand → Option Scalar
+  operand_scalar (copy local) = bind (get_elem? types local) scalar_of
+  operand_scalar (constant ty _) = scalar_of ty
+
+  -- `below` counts the instructions that follow in the function. `targets` has what is left of them
+  -- at the end of each enclosing block, from the innermost.
+  abbrev mutual
+    pub code_statement : (below : ℕ) (targets : List ℕ) → Statement → Code
+    code_statement _ _ (assign target rvalue) =
+        bind (only_if (ltb target (length types)) target) λ _.
+          bind (code_rvalue (length types) rvalue) λ first. some (first ++ [ store_home T0 target ])
+    code_statement below targets (Statement.cond condition on_true on_false) =
+        bind (load_operand (length types) T0 condition) λ test.
+          bind (code_body below targets on_false) λ other. bind (jump (length other)) λ finish.
+            bind (code_body (length finish + (length other + below)) targets on_true) λ chosen.
+              bind (jump (length (chosen ++ finish)))
+                λ pass. some (test ++ (Branch Bne T0 Zero 8 ∷ pass) ++ (chosen ++ finish) ++ other)
+    code_statement below targets (switch source arms) =
+        bind (load_operand (length types) T0 source) λ test. elim (operand_scalar source) [
+          | some (an_int own) ↦ bind (code_arms own below targets arms) λ rest. some (test ++ rest)
+          | _ ↦ Never
+        ]
+    code_statement below targets (block body) = code_body below (below ∷ targets) body
+    code_statement below targets (exit depth) =
+        bind (get_elem? targets depth) λ target. jump (below - target)
+    code_statement _ _ (return source) =
+        bind (load_operand (length types) A0 source) λ code. some (code ++ leave size)
+    -- MIR has undefined behavior if it gets here, or to the end of a function's body.
+    code_statement _ _ unreachable = some []
+    code_statement _ _ _ = Never
+
+    pub code_body : (below : ℕ) (targets : List ℕ) → Body → Code
+    code_body _ _ skip = some []
+    code_body below targets (first ⨾ rest) = bind (code_body below targets rest) λ others.
+        bind (code_statement (length others + below) targets first) λ code. some (code ++ others)
+
+    pub code_arms : IntTy → (below : ℕ) (targets : List ℕ) → Arms → Code
+    code_arms _ below targets (otherwise body) = code_body below targets body
+    code_arms own below targets (arm keys body rest) =
+        bind (code_arms own below targets rest) λ others. bind (jump (length others)) λ finish.
+          bind (code_body (length finish + (length others + below)) targets body) λ chosen.
+            bind (code_tests own (length (chosen ++ finish)) keys)
+              λ tests. some (tests ++ (chosen ++ finish) ++ others)
 
 -- ## Functions
 
@@ -200,6 +254,6 @@ code_of plan =
     let count = length (local_types f) in
     let size = frame_size count in
     cond (is_covered plan)
-      (bind (code_body count size f.body) λ body.
+      (bind (code_body (local_types f) size 0 [] f.body) λ body.
         some (OpImm Addi Sp Sp (2 ^ 12 - size) ∷ store_parameters 0 (length f.parameters) ++ body))
       Never

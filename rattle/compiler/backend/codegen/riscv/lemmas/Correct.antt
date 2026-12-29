@@ -1,7 +1,8 @@
--- The bytes that the generator emits do what their function's MIR does, wherever an image has them.
+-- The bytes that the generator emits do what their function's MIR does, wherever an image has them at
+-- a multiple of 4. Without compressed instructions, a jump to any other address traps.
 
 from Prim use omega
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌
 from Rattle.base.specs.Text use Bytes
 from Rattle.object.specs.Code use little_endian
 from Rattle.riscv_assembler.specs.Encoding use encode
@@ -26,7 +27,7 @@ from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
-encode_length : (i : Instruction) → length (encode i) ≡ 4
+pub encode_length : (i : Instruction) → length (encode i) ≡ 4
 unfolding little_endian
 encode_length _ = refl
 
@@ -45,10 +46,11 @@ mod _ (image : Image) where
   pub has_code : (address : ℕ) (code : List Instruction)
       → HasBytes image address (bytes_of code)
       → AreSupported code
+      → address % 4 ≡ 0
       → HasCode image address code
-  has_code _ [] _ _ = tt
-  has_code address (i ∷ rest) has (can, others) =
-      ((first, can), has_code (address + 4) rest later others)
+  has_code _ [] _ _ _ = tt
+  has_code address (i ∷ rest) has (can, others) aligned =
+      ((first, can, aligned), has_code (address + 4) rest later others (omega only aligned))
     where
       whole : length (bytes_of (i ∷ rest)) ≡ 4 + length (bytes_of rest)
       whole =
@@ -88,7 +90,7 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
       → callee.id ≡ id
       → way < 2
       → setting.image.entry (function callee result way) ≡ some address
-      → HasBytes setting.image address bytes) where
+      → HasBytes setting.image address bytes × (address % 4 ≡ 0)) where
   no_needs : Needs
   no_needs = record {
     generics = record { parameter_count = 0; terms = [] };
@@ -108,5 +110,5 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
         λ callee result way address same less is.
           has_code setting.image address made.code
             (subst (HasBytes setting.image address) made.is_new
-              (is_placed callee result way address same less is))
-            made.are_supported
+              (is_placed callee result way address same less is).0)
+            made.are_supported (is_placed callee result way address same less is).1

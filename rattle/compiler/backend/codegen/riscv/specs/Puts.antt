@@ -1,0 +1,41 @@
+-- What a function that puts code before the rest of its function's code promises.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌
+from Rattle.base.specs.Text use Bytes
+from Rattle.mir.specs.Bodies use statement_of
+from Rattle.mir.specs.Types.BodyStatement use Statement
+from Rattle.riscv_assembler.specs.Instructions use Instruction
+from Rattle.riscv_backend.specs.Emits use AreSupported, bytes_of
+from Rattle.riscv_backend.types use ending-Ending as Ending
+from Rattle.riscv_refinement.specs.Code use Code
+from RattleLanguage.Syntax use Body, ◌⨾◌
+from native.List use get_elem?, length
+from std.List use List, [], reverse, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- The last piece is the first in the list.
+abbrev pub joined : List Bytes → Bytes
+joined [] = []
+joined (last ∷ others) = joined others ++ last
+
+-- The code that is wanted depends on how many instructions follow it, and on how many of those are
+-- left at the end of each enclosing block, from the innermost.
+pub record Puts (old : Ending) (wanted : (below : ℕ) (targets : List ℕ) → Code) (new : Ending)
+    : Type 0 where
+  pub code : List Instruction
+  pub is_code : wanted old.count (reverse old.targets) ≡ some code
+  pub is_new : joined new.pieces ≡ bytes_of code ++ joined old.pieces
+  pub are_supported : AreSupported code
+  pub is_count : new.count ≡ length code + old.count
+  pub same_targets : new.targets ≡ old.targets
+
+abbrev pub Left : Ending → (depth count : ℕ) → Type 0
+Left ending depth count =
+    (target : ℕ) × (get_elem? (reverse ending.targets) depth ≡ some target)
+    × (count ≡ ending.count - target)
+
+-- These statements, and then the body
+abbrev pub before : List Statement → Body → Body
+before [] body = body
+before (first ∷ rest) body = statement_of first ⨾ before rest body

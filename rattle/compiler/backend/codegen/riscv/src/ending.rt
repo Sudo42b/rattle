@@ -1,0 +1,124 @@
+//! Code that is made from its end, so that each jump knows how far it goes.
+
+ghost { from Rattle.riscv_backend.specs.Emits use Emits, OnSome };
+ghost { from Rattle.riscv_backend.specs.Puts use Left, Puts, joined };
+ghost { use Rattle.riscv_refinement.specs.Code };
+ghost { from native.List use get_elem? as slice_get };
+ghost { from std.List use reverse };
+ghost { from std.Option use some };
+
+use crate::emit::emit;
+use riscv_assembler::Instruction::Jal;
+use riscv_assembler::Register::Zero;
+
+/// The end of a function's code, up to its last instruction.
+#[derive(Drop)]
+pub(crate) struct Ending {
+    /// The code's last piece is the first here.
+    pieces: Vec<Vec<u8>>,
+    /// How many instructions it has.
+    count: usize,
+    /// How many of them come after each enclosing block, innermost last.
+    targets: Vec<usize>,
+}
+
+impl Ending {
+    pub(crate) fn new() -> Ending
+        ensures { result ≡ record { pieces = []; count = 0; targets = [] } }
+    {
+        Ending {
+            pieces: Vec::new(),
+            count: 0,
+            targets: Vec::new(),
+        }
+    }
+
+    pub(crate) fn count(&self) -> usize
+        ensures { result ≡ self.now.count }
+    {
+        self.count
+    }
+
+    /// Puts code before what is there.
+    pub(crate) fn put(&mut self, piece: Vec<u8>) -> Option<()>
+        ensures {
+            (code : _)
+            → Emits [] code piece
+            → OnSome result (Puts self.old (λ _ _. code) self.new)
+        }
+    {
+        self.count = self.count.checked_add(piece.len() / 4)?;
+        self.pieces.push(piece);
+        Some(())
+    }
+
+    /// Puts a jump to where `target` instructions are left.
+    pub(crate) fn put_jump(&mut self, target: usize) -> Option<()>
+        ensures {
+            OnSome result (Puts self.old (λ below _. Code.jump (below - target)) self.new)
+        }
+    {
+        let mut piece = Vec::new();
+        emit_jump(&mut piece, self.count.saturating_sub(target))?;
+        self.put(piece)
+    }
+
+    pub(crate) fn open_block(&mut self)
+        ensures {
+            self.new ≡ record {
+              pieces = self.old.pieces;
+              count = self.old.count;
+              targets = self.old.targets ++ [ self.old.count ];
+            }
+        }
+    {
+        self.targets.push(self.count);
+    }
+
+    pub(crate) fn close_block(&mut self)
+        ensures {
+            self.new ≡ record {
+              pieces = self.old.pieces;
+              count = self.old.count;
+              targets = take (length self.old.targets - 1) self.old.targets;
+            }
+        }
+    {
+        self.targets.pop();
+    }
+
+    /// How many instructions there are up to the end of the block with this many others inside it.
+    pub(crate) fn left_to(&self, depth: usize) -> Option<usize>
+        ensures {
+            (count : _)
+            → result ≡ Some count
+            → Left self.now depth count
+        }
+    {
+        if depth >= self.targets.len() {
+            return None;
+        }
+        let target = self.targets[self.targets.len() - 1 - depth];
+        Some(self.count.saturating_sub(target))
+    }
+
+    pub(crate) fn append_to(self, out: &mut Vec<u8>)
+        ensures { out.new ≡ out.old ++ joined self.pieces }
+    {
+        let mut pieces = self.pieces;
+        while let Some(mut piece) = pieces.pop() {
+            out.append(&mut piece);
+        }
+    }
+}
+
+/// Passes this many instructions.
+pub(crate) fn emit_jump(out: &mut Vec<u8>, count: usize) -> Option<()>
+    ensures { OnSome result (Emits out.old (Code.jump count) out.new) }
+{
+    if count >= (1 << 18) - 1 {
+        return None;
+    }
+    emit(out, Jal(Zero, 4 * count as u32 + 4));
+    Some(())
+}
