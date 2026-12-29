@@ -26,6 +26,7 @@ const TYPES: [Ty; 11] = [
     Ty::Int(IntTy::I64),
 ];
 
+/// Those of shifts, and those of arithmetic, which saturates too.
 const MODES: [Mode; 8] = [
     Mode::Strict,
     Mode::Wrapping,
@@ -35,6 +36,17 @@ const MODES: [Mode; 8] = [
     Mode::Wrapping,
     Mode::Wrapping,
     Mode::Wrapping,
+];
+
+const ARITHMETIC_MODES: [Mode; 8] = [
+    Mode::Strict,
+    Mode::Wrapping,
+    Mode::Wrapping,
+    Mode::Wrapping,
+    Mode::Saturating,
+    Mode::Saturating,
+    Mode::Saturating,
+    Mode::Saturating,
 ];
 
 /// How many bodies may be inside each other.
@@ -300,7 +312,7 @@ fn random_value(random: &mut Random, ty: Ty, types: &[Ty], ready: &[u32]) -> Rva
     match random.below(6) {
         0 => return random_cast(random, ty, types, ready),
         1 => {
-            let mode = random.pick(&MODES);
+            let mode = random.pick(&ARITHMETIC_MODES);
             let ops = [UnaryOp::Not, UnaryOp::Neg, UnaryOp::Abs(mode)];
             let op = if is_signed(ty) {
                 random.pick(&ops)
@@ -336,12 +348,13 @@ fn random_value(random: &mut Random, ty: Ty, types: &[Ty], ready: &[u32]) -> Rva
     } else if ty == Ty::Int(IntTy::I8) && random.one_in(3) {
         (BinaryOp::ThreeWay, random.pick(&TYPES[1..]))
     } else {
+        let exact = random.pick(&ARITHMETIC_MODES);
         let others = [
-            BinaryOp::Add(mode),
-            BinaryOp::Sub(mode),
-            BinaryOp::Mul(mode),
-            BinaryOp::Div(mode),
-            BinaryOp::Rem(mode),
+            BinaryOp::Add(exact),
+            BinaryOp::Sub(exact),
+            BinaryOp::Mul(exact),
+            BinaryOp::Div(exact),
+            BinaryOp::Rem(exact),
             BinaryOp::Shl(mode),
             BinaryOp::Shr(mode),
             BinaryOp::Min(Mode::Strict),
@@ -380,6 +393,8 @@ fn random_cast(random: &mut Random, ty: Ty, types: &[Ty], ready: &[u32]) -> Rval
     let fits = width(from) < width(ty) && (is_signed(ty) || !is_signed(from));
     if random.one_in(if fits { 2 } else { 8 }) {
         Rvalue::Cast(from, ty, source)
+    } else if from != Ty::Bool && random.one_in(2) {
+        Rvalue::SaturatingCast(from, ty, source)
     } else {
         Rvalue::TruncatingCast(from, ty, source)
     }
@@ -438,17 +453,21 @@ fn check_refusals() {
     assert!(is_refused(pack(&[], word, &[Ty::NonNull], &plain)));
     assert!(is_refused(pack(&[], float, &[], &returning(float, 0))));
 
-    let saturating = Rvalue::Binary(BinaryOp::Add(Mode::Saturating), word, zero, zero);
+    let saturating = Rvalue::Binary(BinaryOp::Shl(Mode::Saturating), word, zero, zero);
     let rotated = Rvalue::Binary(BinaryOp::RotateLeft, word, zero, zero);
     let counted = Rvalue::Unary(UnaryOp::LeadingZeros, word, zero);
     let widened = Rvalue::Cast(word, wide, zero);
     let to_bool = Rvalue::TruncatingCast(word, Ty::Bool, zero);
+    let kept_bool = Rvalue::SaturatingCast(word, Ty::Bool, zero);
+    let of_bool = Rvalue::SaturatingCast(Ty::Bool, word, Operand::Constant(Ty::Bool, 0));
     let missing = Rvalue::Operand(Operand::Copy(1));
     assert!(is_refused(pack(&[], word, &[word], &assigning(saturating))));
     assert!(is_refused(pack(&[], word, &[word], &assigning(rotated))));
     assert!(is_refused(pack(&[], word, &[word], &assigning(counted))));
     assert!(is_refused(pack(&[], word, &[word], &assigning(widened))));
     assert!(is_refused(pack(&[], word, &[word], &assigning(to_bool))));
+    assert!(is_refused(pack(&[], word, &[word], &assigning(kept_bool))));
+    assert!(is_refused(pack(&[], word, &[word], &assigning(of_bool))));
     assert!(is_refused(pack(&[], word, &[word], &assigning(missing))));
 
     let is_body_refused = |body: &BodyBuf| is_refused(pack(&[word], word, &[Ty::Bool], body));

@@ -15,13 +15,14 @@ from RattleDenotation.Context use gives
 from RattleDenotation.Expressions use gives_in
 from RattleIntegers.Integer use
     eqb_ℤ, floor_div, leb_ℤ, ltb_ℤ, modulo, negsuc, pos, ℤ, ◌%ℤ◌, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌/ℤ◌
-from RattleLanguage.Operators use int_binary, is_shift, ordering, quotient, wrap
+from RattleLanguage.Operators use clamp, int_binary, int_result, is_shift, ordering, quotient, wrap
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLanguage.Proofs.Value use fits-from_bits, to_bits-lt
 from RattleLanguage.Syntax use
-    BinaryOp, IntTy, Mode, add, any_nan, bit_and, bit_nand, bit_or, bit_xor, div, eq, ge, gt, i8,
-    le, lt, max, min, mul, ne, rem, shl, shr, strict, sub, three_way, wrapping
-from RattleLanguage.Value use Value, bool, fits, from_bits, int, to_bits, width
+    BinaryOp, IntTy, Mode, add, any_nan, bit_and, bit_nand, bit_or, bit_xor, div, eq, ge, gt, i128,
+    i8, le, lt, max, min, mul, ne, rem, saturating, shl, shr, strict, sub, three_way, u128, wrapping
+from RattleLanguage.Value use
+    Value, bool, fits, from_bits, int, max_value, min_value, to_bits, width
 use native.Bits
 use native.Nat
 from std.Bool use Bool, cond, false, not, true
@@ -104,6 +105,32 @@ either_fits : (own : IntTy) (test : Bool) (a b : ℤ)
 either_fits _ true _ _ fits_a _ = fits_a
 either_fits _ false _ _ _ fits_b = fits_b
 
+pub clamp_fits : (own : IntTy) (n : ℤ) → is_short own ≡ true → fits own (clamp own n) ≡ true
+clamp_fits own n short = go (fits own n) refl (ltb_ℤ n (pos 0))
+  where
+    ends : (own : IntTy)
+        → is_short own ≡ true
+        → (fits own (min_value own) ≡ true) × (fits own (max_value own) ≡ true)
+    ends u128 never = absurd (cc only never)
+    ends i128 never = absurd (cc only never)
+    ends _ _ = (refl, refl)
+
+    go : (inside : Bool)
+        → fits own n ≡ inside
+        → (below : Bool)
+        → fits own (cond inside n (cond below (min_value own) (max_value own))) ≡ true
+    go true is _ = is
+    go false _ true = (ends own short).0
+    go false _ false = (ends own short).1
+
+clamped_kind : (own : IntTy) (n : ℤ) (value : Value)
+    → is_short own ≡ true
+    → int_result saturating own n ≡ some value
+    → (kind : Scalar) × IsA kind value
+clamped_kind own n value short found = (an_int own,
+    subst (IsA (an_int own)) (some-injective (int own (clamp own n)) value found)
+      (is_int (clamp own n) short (clamp_fits own n short)))
+
 -- What a binary operator on integers gives
 pub result_is : (op : BinaryOp) (own : IntTy) (a b : ℤ) (code : List Instruction) (value : Value)
     → is_short own ≡ true
@@ -139,6 +166,16 @@ result_is (rem strict) own a b _ value short fits_a _ _ found =
     rest_kind own a b strict value short fits_a found
 result_is (rem wrapping) own a b _ value short fits_a _ _ found =
     rest_kind own a b wrapping value short fits_a found
+result_is (add saturating) own a b _ value short _ _ _ found =
+    clamped_kind own (a +ℤ b) value short found
+result_is (sub saturating) own a b _ value short _ _ _ found =
+    clamped_kind own (a -ℤ b) value short found
+result_is (mul saturating) own a b _ value short _ _ _ found =
+    clamped_kind own (a *ℤ b) value short found
+result_is (div saturating) own a b _ value short _ _ _ found =
+    clamped_kind own (a /ℤ b) value short (nonzero_found (eqb_ℤ b (pos 0)) _ value found)
+result_is (rem saturating) own a b _ value short fits_a _ _ found =
+    rest_kind own a b saturating value short fits_a found
 result_is (min strict) own a b _ value short fits_a fits_b _ found = (an_int own,
     subst (IsA (an_int own)) (some-injective (int own (cond (ltb_ℤ b a) b a)) value found)
       (is_int _ short (either_fits own (ltb_ℤ b a) b a (fits_b refl) fits_a)))

@@ -23,7 +23,7 @@ abbrev pub model : ℤ → Z.ℤ
 model (pos n) = of_nat n
 model (negsuc n) = neg_succ n
 
-model_negative : (n : ℕ) → model (negative n) ≡ Z.neg (of_nat n)
+pub model_negative : (n : ℕ) → model (negative n) ≡ Z.neg (of_nat n)
 model_negative zero = omega Z.linear
 model_negative (suc n) = omega Z.linear
 
@@ -63,7 +63,7 @@ size : (a : ℤ) → Z.nat_abs (model a) ≡ magnitude a
 size (pos n) = omega Z.linear
 size (negsuc n) = omega Z.linear
 
-quotient_is : (a b : ℤ) → quot_round_zero (model a) (model b) ≡ model (a /ℤ b)
+pub quotient_is : (a b : ℤ) → quot_round_zero (model a) (model b) ≡ model (a /ℤ b)
 unfolding quot_round_zero
 quotient_is a b =
     ap (λ n. Z.sign (model a) Z.* Z.sign (model b) Z.* of_nat n) (ap₂ ◌/◌ (size a) (size b))
@@ -98,7 +98,7 @@ rest_is a b = ap (λ n. Z.sign (model a) Z.* of_nat n) (ap₂ ◌%◌ (size a) (
     go (pos (suc m)) = rw (sign_more m) (omega Z.linear)
     go (negsuc m) = rw (sign_less m, model_negative (suc m % magnitude b)) (omega Z.linear)
 
-magnitude_negative : (n : ℕ) → magnitude (negative n) ≡ n
+pub magnitude_negative : (n : ℕ) → magnitude (negative n) ≡ n
 magnitude_negative zero = refl
 magnitude_negative (suc n) = refl
 
@@ -122,7 +122,7 @@ most_is :
 most_is (pos n) small most = ap pos (omega (Z.linear, small, most))
 most_is (negsuc n) small most = absurd (omega (Z.linear, most))
 
-smaller : (a b : ℤ) → magnitude (a /ℤ b) ≤ magnitude a
+pub smaller : (a b : ℤ) → magnitude (a /ℤ b) ≤ magnitude a
 smaller (pos m) (pos n) = native.Nat.div-le_self m n
 smaller (pos m) (negsuc n) = rw (magnitude_negative (m / suc n)) (native.Nat.div-le_self m (suc n))
 smaller (negsuc m) (pos n) = rw (magnitude_negative (suc m / n)) (native.Nat.div-le_self (suc m) n)
@@ -133,12 +133,12 @@ smaller_rest (pos m) b = native.Nat.mod-le m (magnitude b)
 smaller_rest (negsuc m) b =
     rw (magnitude_negative (suc m % magnitude b)) (native.Nat.mod-le (suc m) (magnitude b))
 
-is_other : (b : ℤ) → eqb_ℤ b (pos 0) ≡ false → Z.eqb (model b) (of_nat 0) ≡ false
+pub is_other : (b : ℤ) → eqb_ℤ b (pos 0) ≡ false → Z.eqb (model b) (of_nat 0) ≡ false
 is_other (pos n) differs = grind Z.linear
 is_other (negsuc n) differs = grind Z.linear
 
 -- The model takes care of the quotient 2 ^ 63 by itself, and gives the same bits.
-stops : (q : ℤ)
+pub stops : (q : ℤ)
     → magnitude q ≤ 2 ^ 63
     → SailRV64.Bits.to_bits 64
         (cond (Z.leb (of_nat (2 ^ 63)) (model q)) (Z.neg (of_nat (2 ^ 63))) (model q))

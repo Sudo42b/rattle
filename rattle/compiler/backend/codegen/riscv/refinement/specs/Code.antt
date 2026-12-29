@@ -5,7 +5,8 @@
 --
 -- Every local has a home of 8 bytes in the frame, at `8 * local` from `sp`. It holds the local's value
 -- as the convention passes it: widened to the whole word. Each statement loads what it reads into `t0`
--- and `t1`, and stores its result from `t0`. An operator may use `t2` too.
+-- and `t1`, and stores its result from `t0`. An operator may use `t2`, `t3` and
+-- `t4` too.
 --
 -- A jump forward goes to a place that is known by the number of instructions after it. So each
 -- part's code depends on how many follow it in the function: a jump from there to where `target` are
@@ -21,8 +22,9 @@
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Rattle.riscv_assembler.specs.Instructions use
     A0, Add, Addi, Addiw, And, Andi, Bits64, Bne, Branch, Div, Divw, Instruction, Jal, Jalr, Load,
-    Mul, Multiply, OpImm, Or, Ra, Reg, RegWord, Register, Rem, Remw, Shift, Sll, Slli, Slt, Sltiu,
-    Sltu, Sp, Sra, Srai, Srl, Srli, Srlw, Store, Sub, T0, T1, T2, Xor, Xori, Zero
+    Mul, Mulh, Mulhu, Multiply, OpImm, Or, Ra, Reg, RegWord, Register, Rem, Remw, Shift, Sll, Slli,
+    Slt, Sltiu, Sltu, Sp, Sra, Srai, Srl, Srli, Srlw, Store, Sub, T0, T1, T2, T3, T4, Xor, Xori,
+    Zero
 from Rattle.riscv_refinement.specs.Convention use widened, word_register
 from RattleDenotation.Tables use builds_tables
 from RattleIeee.Float use Format
@@ -31,9 +33,9 @@ from RattleLanguage.Syntax use
     Arms, BinaryOp, Body, Function, Generics, IntTy, Local, Operand, Rvalue, Statement, Ty, UnaryOp,
     abs, add, arm, assign, binary, bit_and, bit_nand, bit_or, bit_xor, block, cast, constant, copy,
     div, eq, exit, float, ge, gt, i128, i16, i32, i64, i8, int, isize, le, local_types, loop, lt,
-    max, maybe_nan, min, mul, ne, neg, operand, otherwise, rem, return, shl, shr, skip, strict, sub,
-    switch, three_way, truncating_cast, u128, u16, u32, u64, u8, unary, unreachable, usize,
-    wrapping, ◌⨾◌
+    max, maybe_nan, min, mul, ne, neg, operand, otherwise, rem, return, saturating, saturating_cast,
+    shl, shr, skip, strict, sub, switch, three_way, truncating_cast, u128, u16, u32, u64, u8, unary,
+    unreachable, usize, wrapping, ◌⨾◌
 from RattleLanguage.Types use scalar
 from RattleLanguage.Value use is_signed, width
 from RattleTables.Requests use Needs
@@ -148,7 +150,67 @@ choose = [ Reg Sub T2 Zero T2, Reg Sub T1 T1 T0, Reg And T1 T1 T2, Reg Add T0 T0
 abbrev pub flip : Instruction
 flip = OpImm Xori T0 T0 4095
 
+-- ## Saturation, on the exact result in `t2:t0`
+
+-- The numbers of `t0` and `t1`, for a `u32`
+abbrev pub unextend : IntTy → List Instruction
+unextend u32 =
+    [ Shift Slli T0 T0 32, Shift Srli T0 T0 32, Shift Slli T1 T1 32, Shift Srli T1 T1 32 ]
+unextend _ = []
+
+-- The upper word of a word's number
+abbrev pub extend : (signed : Bool) (d from : Register) → Instruction
+extend true d from = Shift Srai d from 63
+extend false d _ = OpImm Addi d Zero 0
+
+abbrev pub add_exactly : (signed : Bool) → List Instruction
+add_exactly signed = [ extend signed T2 T0, extend signed T3 T1, Reg Add T0 T0 T1,
+    Reg Sltu T1 T0 T1, Reg Add T2 T2 T3, Reg Add T2 T2 T1 ]
+
+abbrev pub sub_exactly : (signed : Bool) → List Instruction
+sub_exactly signed = [ extend signed T2 T0, extend signed T3 T1, Reg Sltu T4 T0 T1,
+    Reg Sub T0 T0 T1, Reg Sub T2 T2 T3, Reg Sub T2 T2 T4 ]
+
+abbrev pub mul_exactly : (signed : Bool) → List Instruction
+mul_exactly signed = [ Multiply (cond signed Mulh Mulhu) T2 T0 T1, Multiply Mul T0 T0 T1 ]
+
+-- A quotient is negative if its word is and the operands have different signs. The word of
+-- -2 ^ 63 / -1 looks negative too.
+abbrev pub div_exactly : (signed : Bool) → List Instruction
+div_exactly true = [ Reg Slt T2 T0 Zero, Reg Slt T3 T1 Zero, Reg Xor T2 T2 T3, Div false T0 T0 T1,
+    Reg Slt T3 T0 Zero, Reg And T2 T2 T3, Reg Sub T2 Zero T2 ]
+div_exactly false = [ Div true T0 T0 T1, OpImm Addi T2 Zero 0 ]
+
+-- The end of the type's range that is on the side of the exact result, to `t1`. A result that is
+-- never negative may have the upper bit of `t2`.
+abbrev pub nearest_end : IntTy → (may_be_negative : Bool) → List Instruction
+nearest_end ty may_be_negative =
+    cond (is_signed ty) [ OpImm Addi T1 Zero 4095, Shift Srli T1 T1 (65 - width ty),
+        Shift Srai T3 T2 63, Reg Xor T1 T1 T3 ]
+      (cond may_be_negative [ OpImm Addi T1 Zero 4095, Shift Srli T1 T1 (64 - width ty),
+          Shift Srai T3 T2 63, OpImm Xori T3 T3 4095, Reg And T1 T1 T3 ]
+        [ OpImm Addi T1 Zero 4095, Shift Srli T1 T1 (64 - width ty) ])
+
+-- Whether the exact result is out of range, to `t2`
+abbrev pub is_outside : IntTy → List Instruction
+is_outside ty = [ Shift Slli T3 T0 (64 - width ty),
+    Shift (cond (is_signed ty) Srai Srli) T3 T3 (64 - width ty), Reg Sub T3 T3 T0,
+    Reg Sltu T3 Zero T3, extend (is_signed ty) T4 T0, Reg Sub T2 T2 T4, Reg Sltu T2 Zero T2,
+    Reg Or T2 T2 T3 ]
+
+abbrev pub clamp : IntTy → (may_be_negative : Bool) → List Instruction
+clamp ty may_be_negative =
+    nearest_end ty may_be_negative ++ (is_outside ty ++ (choose ++ narrow ty))
+
 abbrev pub operate : BinaryOp → IntTy → Code
+operate (add saturating) ty =
+    some (unextend ty ++ (add_exactly (is_signed ty) ++ clamp ty (is_signed ty)))
+operate (sub saturating) ty = some (unextend ty ++ (sub_exactly (is_signed ty) ++ clamp ty true))
+operate (mul saturating) ty =
+    some (unextend ty ++ (mul_exactly (is_signed ty) ++ clamp ty (is_signed ty)))
+operate (div saturating) ty =
+    some (unextend ty ++ (div_exactly (is_signed ty) ++ clamp ty (is_signed ty)))
+operate (rem saturating) ty = some (leave_rest ty ∷ narrow ty)
 operate (add strict) ty = some (Reg Add T0 T0 T1 ∷ narrow ty)
 operate (add wrapping) ty = some (Reg Add T0 T0 T1 ∷ narrow ty)
 operate (sub strict) ty = some (Reg Sub T0 T0 T1 ∷ narrow ty)
@@ -193,6 +255,9 @@ operate_alone (abs strict) (some (an_int ty)) =
     some (Shift Srai T1 T0 63 ∷ Reg Xor T0 T0 T1 ∷ Reg Sub T0 T0 T1 ∷ narrow ty)
 operate_alone (abs wrapping) (some (an_int ty)) =
     some (Shift Srai T1 T0 63 ∷ Reg Xor T0 T0 T1 ∷ Reg Sub T0 T0 T1 ∷ narrow ty)
+operate_alone (abs saturating) (some (an_int ty)) = some (
+    [ Shift Srai T1 T0 63, Reg Xor T0 T0 T1, Reg Sub T0 T0 T1, OpImm Addi T2 Zero 0 ]
+    ++ clamp ty false)
 operate_alone _ _ = Never
 
 -- A wider type needs the number of a `u32`, whose word is sign-extended.
@@ -205,6 +270,11 @@ abbrev pub convert : (from to : Option Scalar) → Code
 convert (some a_bool) (some (an_int _)) = some []
 convert (some (an_int from)) (some (an_int to)) = some (cross from to ++ narrow to)
 convert _ _ = Never
+
+abbrev pub convert_saturating : (from to : Option Scalar) → Code
+convert_saturating (some (an_int from)) (some (an_int to)) =
+    some (unextend from ++ (extend (is_signed from) T2 T0 ∷ clamp to (is_signed from)))
+convert_saturating _ _ = Never
 
 abbrev pub leave : (size : ℕ) → List Instruction
 leave size = [ OpImm Addi Sp Sp size, Jalr Zero Ra 0 ]
@@ -232,6 +302,8 @@ mod _ (count : ℕ) where  -- of the locals
   code_rvalue (truncating_cast from to source) =
       bind (load_operand T0 source)
         λ first. bind (convert (scalar_of from) (scalar_of to)) λ rest. some (first ++ rest)
+  code_rvalue (saturating_cast from to source) = bind (load_operand T0 source) λ first.
+      bind (convert_saturating (scalar_of from) (scalar_of to)) λ rest. some (first ++ rest)
   code_rvalue _ = Never
 
 -- ## Statements

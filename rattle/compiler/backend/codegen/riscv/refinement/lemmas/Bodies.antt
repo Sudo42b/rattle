@@ -6,19 +6,24 @@
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌
 from Rattle.riscv_assembler.specs.Encoding use number
 from Rattle.riscv_assembler.specs.Instructions use
-    Instruction, OpImm, Reg, Register, Shift, Srai, Sub, T0, T1, Xor, Xori, Zero
+    Addi, Instruction, OpImm, Reg, Register, Shift, Srai, Sub, T0, T1, T2, Xor, Xori, Zero
 from Rattle.riscv_assembler.specs.Machine use Core, read
+use Rattle.riscv_refinement.specs.Code
 from Rattle.riscv_refinement.specs.Code use
-    Scalar, a_bool, a_float, an_int, code_rvalue, convert, cross, flip, has_code, load_constant,
-    load_home, load_operand, narrow, operate, operate_alone, operate_on, scalar_of
+    Code, Scalar, a_bool, a_float, an_int, code_rvalue, convert, convert_saturating, cross, extend,
+    flip, has_code, load_constant, load_home, load_operand, narrow, operate, operate_alone,
+    operate_on, scalar_of, unextend
 from Rattle.riscv_refinement.specs.Convention use widened
-from Rattle.riscv_refinement.specs.Lemmas.Kinds use result_is, settled
+from Rattle.riscv_refinement.specs.Lemmas.Kinds use clamp_fits, result_is, settled
 from Rattle.riscv_refinement.specs.Lemmas.Operators use operates, shifts_by
 from Rattle.riscv_refinement.specs.Lemmas.Results use
     bool_number, bool_result, cast_is_plain, cast_result, flipped_result, magnitude_result,
     narrow_is_plain, negated_result, not_result
 from Rattle.riscv_refinement.specs.Lemmas.Runs use
     HasRest, HasRoom, InFrame, IsScratch, Runs, loads_constant, loads_home, with_word
+use Rattle.riscv_refinement.specs.Lemmas.Saturated
+from Rattle.riscv_refinement.specs.Lemmas.Saturated use
+    cast_saturated, clamp_is_plain, magnitude_saturated
 from Rattle.riscv_refinement.specs.Lemmas.Straight use are_plain, finish, runs_straight
 from Rattle.riscv_refinement.specs.Lemmas.Values use
     CanCarry, IsA, carried, constant_word, is_bool, is_int, type_of_scalar, typed, word_fits
@@ -32,15 +37,15 @@ from RattleFunction.Processor use Image
 from RattleIntegers.Integer use magnitude, neg_ℤ, pos, ℤ
 from RattleLanguage.Bytes use range
 from RattleLanguage.Operators use
-    binary_mode, binary_value, bool_binary, cast_value, exact, int_binary, int_result, is_shift,
-    truncated_value, unary_mode, unary_value, wrap
+    binary_mode, binary_value, bool_binary, cast_value, clamp, exact, int_binary, int_result,
+    is_shift, saturated_value, truncated_value, unary_mode, unary_value, wrap
 from RattleLanguage.Options use bind, only_if
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLanguage.Proofs.Value use
     eq_of_eqb_IntTy, eqb_IntTy_refl, fits-from_bits, to_bits-from_bits, to_bits-lt
 from RattleLanguage.Syntax use
     BinaryOp, IntTy, Local, Operand, Rvalue, Ty, UnaryOp, abs, assign, binary, cast, constant, copy,
-    neg, operand, strict, truncating_cast, unary, wrapping
+    neg, operand, saturating, saturating_cast, strict, truncating_cast, unary, wrapping
 from RattleLanguage.Target use Target, bits64
 from RattleLanguage.Types use Concrete, scalar
 from RattleLanguage.Value use
@@ -86,6 +91,7 @@ run_covered _ _ (unary _ _ _) _ _ _ = (refl, λ _. refl)
 run_covered _ _ (binary _ _ _ _) _ _ _ = (refl, λ _. refl)
 run_covered _ _ (cast _ _ _) _ _ _ = (refl, λ _. refl)
 run_covered _ _ (truncating_cast _ _ _) _ _ _ = (refl, λ _. refl)
+run_covered _ _ (saturating_cast _ _ _) _ _ _ = (refl, λ _. refl)
 run_covered _ _ _ _ code never = absurd (none-ne-some code never)
 
 -- Only a type with code has operators.
@@ -106,19 +112,47 @@ operated_alone _ a_bool _ _ = refl
 operated_alone _ (an_int _) _ _ = refl
 operated_alone (abs strict) (a_float _) code never = absurd (none-ne-some code never)
 operated_alone (abs wrapping) (a_float _) code never = absurd (none-ne-some code never)
+operated_alone (abs saturating) (a_float _) code never = absurd (none-ne-some code never)
 operated_alone _ (a_float _) code never = absurd (none-ne-some code never)
 
 never_alone : (op : UnaryOp) (code : List Instruction) → operate_alone op none ≡ some code → ⊥
 never_alone (abs strict) code never = none-ne-some code never
 never_alone (abs wrapping) code never = none-ne-some code never
+never_alone (abs saturating) code never = none-ne-some code never
 never_alone _ code never = none-ne-some code never
 
-converted : (kind : Scalar) (own : IntTy) (code : List Instruction)
-    → convert (some kind) (some (an_int own)) ≡ some code
-    → has_code (some kind) ≡ true
-converted a_bool _ _ _ = refl
-converted (an_int _) _ _ _ = refl
-converted (a_float _) _ code never = absurd (none-ne-some code never)
+-- The scalar kinds that some code casts between
+abbrev Casts : (Option Scalar → Option Scalar → Code) → Type 0
+Casts by =
+    (one two : Option Scalar) (code : List Instruction)
+    → by one two ≡ some code
+    → (kind : Scalar) × (own : IntTy) × (one ≡ some kind)
+      × (two ≡ some (an_int own))
+      × (has_code (some kind) ≡ true)
+
+converts_ints : Casts convert
+converts_ints (some a_bool) (some (an_int own)) _ _ = (a_bool, own, refl, refl, refl)
+converts_ints (some (an_int from)) (some (an_int own)) _ _ = (an_int from, own, refl, refl, refl)
+converts_ints none _ code never = absurd (none-ne-some code never)
+converts_ints (some (a_float _)) _ code never = absurd (none-ne-some code never)
+converts_ints (some a_bool) none code never = absurd (none-ne-some code never)
+converts_ints (some a_bool) (some a_bool) code never = absurd (none-ne-some code never)
+converts_ints (some a_bool) (some (a_float _)) code never = absurd (none-ne-some code never)
+converts_ints (some (an_int _)) none code never = absurd (none-ne-some code never)
+converts_ints (some (an_int _)) (some a_bool) code never = absurd (none-ne-some code never)
+converts_ints (some (an_int _)) (some (a_float _)) code never = absurd (none-ne-some code never)
+
+saturates_ints : Casts convert_saturating
+saturates_ints (some a_bool) (some (an_int _)) code never = absurd (none-ne-some code never)
+saturates_ints (some (an_int from)) (some (an_int own)) _ _ = (an_int from, own, refl, refl, refl)
+saturates_ints none _ code never = absurd (none-ne-some code never)
+saturates_ints (some (a_float _)) _ code never = absurd (none-ne-some code never)
+saturates_ints (some a_bool) none code never = absurd (none-ne-some code never)
+saturates_ints (some a_bool) (some a_bool) code never = absurd (none-ne-some code never)
+saturates_ints (some a_bool) (some (a_float _)) code never = absurd (none-ne-some code never)
+saturates_ints (some (an_int _)) none code never = absurd (none-ne-some code never)
+saturates_ints (some (an_int _)) (some a_bool) code never = absurd (none-ne-some code never)
+saturates_ints (some (an_int _)) (some (a_float _)) code never = absurd (none-ne-some code never)
 
 mod _ (context : Context) (has_words : context.declarations.target.pointer_size ≡ bits64)
     {image : Image} {over : ℕ}
@@ -491,6 +525,25 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
               (Shift Srai T1 T0 63 ∷ Reg Xor T0 T0 T1 ∷ Reg Sub T0 T0 T1 ∷ narrow ty) code short
               (narrow_is_plain ty) is_code
               λ s in_t0. magnitude_result ty short a fits_a s in_t0 is))
+  alone {locals} (abs saturating) _ _ code (is_int {ty} a short fits_a) is_code =
+      by_sign (is_signed ty) refl
+    where
+      Result : Bool → Type 0
+      Result signed =
+          let found =
+            bind (cond signed (int_result saturating ty (pos (magnitude a))) none) gives in
+          (found ≡ none) ⊎ Becomes locals (int ty a) found code
+
+      by_sign : (signed : Bool) → is_signed ty ≡ signed → Result (is_signed ty)
+      by_sign false is = subst Result (sym is) (inl refl)
+      by_sign true is = subst Result (sym is) (
+          inr (
+            becomes (int ty a) (int ty (clamp ty (pos (magnitude a)))) (an_int ty)
+              ([ Shift Srai T1 T0 63, Reg Xor T0 T0 T1, Reg Sub T0 T0 T1, OpImm Addi T2 Zero 0 ]
+                ++ Code.clamp ty false)
+              code _ refl (is_int _ short (clamp_fits ty (pos (magnitude a)) short))
+              (clamp_is_plain ty false) is_code
+              λ s in_t0. magnitude_saturated ty short a fits_a s in_t0 is))
   alone _ _ _ code _ never = absurd (none-ne-some code never)
 
   one_operand :
@@ -553,13 +606,13 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
                   })
                 ])
 
-  -- What either cast makes of a value, whose type is `own` then
-  abbrev Converts : (Ty → Value → Option Value) → Type 0
-  Converts change =
+  -- What a cast makes of a value, whose type is `own` then
+  abbrev Converts : (Option Scalar → Option Scalar → Code) → (Ty → Value → Option Value) → Type 0
+  Converts by change =
       (locals : Locals) (own : IntTy) (kind : Scalar) (v : Value) (code : List Instruction)
       → IsA kind v
       → is_short own ≡ true
-      → convert (some kind) (some (an_int own)) ≡ some code
+      → by (some kind) (some (an_int own)) ≡ some code
       → (bind (change (Ty.int own) v) gives ≡ none)
         ⊎ Becomes locals v (bind (change (Ty.int own) v) gives) code
 
@@ -572,39 +625,60 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       becomes (bool b) (int own (pos (cond b 1 0))) (an_int own) [] code _ refl
         (is_int (pos (cond b 1 0)) short it.0) refl is_code λ s in_t0. in_t0 ∙ it.1
 
-  exactly : Converts cast_value
+  exactly : Converts convert cast_value
   exactly locals own _ _ code (is_bool b) short is_code =
       inr (from_bool locals own b code short is_code)
   exactly locals own _ _ code (is_int {ty} a short_from fits_a) short is_code =
       fitting own a (int ty a) (cross ty own ++ narrow own) code short (cast_is_plain ty own)
         is_code λ s in_t0. cast_result ty own a s short_from short fits_a in_t0
 
-  truncates : Converts truncated_value
+  truncates : Converts convert truncated_value
   truncates locals own _ _ code (is_bool b) short is_code =
       inr (from_bool locals own b code short is_code)
   truncates locals own _ _ code (is_int {ty} a short_from fits_a) short is_code = inr (
       wrapping_to own a (int ty a) (cross ty own ++ narrow own) code short (cast_is_plain ty own)
         is_code λ s in_t0. cast_result ty own a s short_from short fits_a in_t0)
 
-  casts_operand : (change : Ty → Value → Option Value)
-      → Converts change
+  saturates : Converts convert_saturating saturated_value
+  saturates locals own _ _ code (is_bool b) short is_code = inl refl
+  saturates locals own _ _ code (is_int {ty} a short_from fits_a) short is_code = inr (
+      becomes (int ty a) (int own (clamp own a)) (an_int own)
+        (unextend ty ++ (extend (is_signed ty) T2 T0 ∷ Code.clamp own (is_signed ty))) code _ refl
+        (is_int _ short (clamp_fits own a short)) (Saturated.cast_is_plain ty own) is_code
+        λ s in_t0. cast_saturated ty short_from a fits_a s in_t0 own short)
+
+  casts_operand : (by : Option Scalar → Option Scalar → Code) (change : Ty → Value → Option Value)
+      → Casts by
+      → Converts by change
       → (from to : Ty) (source : Operand) (locals : Locals) (code : List Instruction)
       → AreKnown locals
       → bind
           (load_operand count T0 source)
-          (λ first. bind (convert (scalar_of from) (scalar_of to)) λ others. some (first ++ others))
+          (λ first. bind (by (scalar_of from) (scalar_of to)) λ others. some (first ++ others))
         ≡ some code
       → let found = bind (cast_by context locals change from to source) gives in
         (found ≡ none) ⊎ IsComputed locals code found
-  casts_operand change converts from to source locals code known is_code =
+  casts_operand by change covers converts from to source locals code known is_code =
       let (first, is_first, more) =
         bind_found (load_operand count T0 source)
-          (λ first. bind (convert (scalar_of from) (scalar_of to)) λ others. some (first ++ others))
+          (λ first. bind (by (scalar_of from) (scalar_of to)) λ others. some (first ++ others))
           is_code in
       let (others, is_others, last) =
-        bind_found (convert (scalar_of from) (scalar_of to)) (λ others. some (first ++ others))
-          more in
-      by_kinds (scalar_of from) (scalar_of to) refl refl first others is_first is_others last
+        bind_found (by (scalar_of from) (scalar_of to)) (λ others. some (first ++ others)) more in
+      let (kind, own, is_from, is_to, has_it) =
+        covers (scalar_of from) (scalar_of to) others is_others in
+      let (is_type, short) = carried context has_words to (an_int own) is_to refl in
+      let is_by : by (some kind) (some (an_int own)) ≡ some others =
+        subst (λ one. by one (some (an_int own)) ≡ some others) is_from
+          (subst (λ two. by (scalar_of from) two ≡ some others) is_to is_others) in
+      one_operand from source kind locals first others code E refl is_from has_it last known
+        is_first
+        λ v is_a.
+          subst
+            (λ (it : Option Concrete).
+              let found = bind (bind it (elim [ scalar ty ↦ change ty v | _ ↦ none ])) gives in
+              (found ≡ none) ⊎ Becomes locals v found others)
+            (sym is_type) (converts locals own kind v others is_a short is_by)
     where
       E : Option Value → Option Action
       E found =
@@ -612,37 +686,6 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
             (bind found
               λ v. bind (concrete context to) (elim [ scalar ty ↦ change ty v | _ ↦ none ]))
             gives
-
-      by_kinds : (one two : Option Scalar)
-          → scalar_of from ≡ one
-          → scalar_of to ≡ two
-          → (first others : List Instruction) → load_operand count T0 source ≡ some first
-          → convert one two ≡ some others
-          → some (first ++ others) ≡ some code
-          → let found = bind (cast_by context locals change from to source) gives in
-            (found ≡ none) ⊎ IsComputed locals code found
-      by_kinds (some kind) (some (an_int own)) is_from is_to first others is_first is_others last =
-          let (is_type, short) = carried context has_words to (an_int own) is_to refl in
-          one_operand from source kind locals first others code E refl is_from
-            (converted kind own others is_others) last known is_first
-            λ v is_a.
-              subst
-                (λ (it : Option Concrete).
-                  let found = bind (bind it (elim [ scalar ty ↦ change ty v | _ ↦ none ])) gives in
-                  (found ≡ none) ⊎ Becomes locals v found others)
-                (sym is_type) (converts locals own kind v others is_a short is_others)
-      by_kinds none _ _ _ _ others _ never _ = absurd (none-ne-some others never)
-      by_kinds (some a_bool) (some a_bool) _ _ _ others _ never _ =
-          absurd (none-ne-some others never)
-      by_kinds (some a_bool) (some (a_float _)) _ _ _ others _ never _ =
-          absurd (none-ne-some others never)
-      by_kinds (some a_bool) none _ _ _ others _ never _ = absurd (none-ne-some others never)
-      by_kinds (some (an_int _)) (some a_bool) _ _ _ others _ never _ =
-          absurd (none-ne-some others never)
-      by_kinds (some (an_int _)) (some (a_float _)) _ _ _ others _ never _ =
-          absurd (none-ne-some others never)
-      by_kinds (some (an_int _)) none _ _ _ others _ never _ = absurd (none-ne-some others never)
-      by_kinds (some (a_float _)) _ _ _ _ others _ never _ = absurd (none-ne-some others never)
 
   pub computes_rvalue : (rvalue : Rvalue) (locals : Locals) (code : List Instruction)
       → AreKnown locals
@@ -828,7 +871,12 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
             (operated_alone op kind others is_others) last known is_first
             λ v is_a. alone op kind v others is_a is_others
   computes_rvalue (cast from to source) locals code known is_code =
-      casts_operand cast_value exactly from to source locals code known is_code
+      casts_operand convert cast_value converts_ints exactly from to source locals code known
+        is_code
   computes_rvalue (truncating_cast from to source) locals code known is_code =
-      casts_operand truncated_value truncates from to source locals code known is_code
+      casts_operand convert truncated_value converts_ints truncates from to source locals code known
+        is_code
+  computes_rvalue (saturating_cast from to source) locals code known is_code =
+      casts_operand convert_saturating saturated_value saturates_ints saturates from to source
+        locals code known is_code
   computes_rvalue _ _ code _ never = absurd (none-ne-some code never)

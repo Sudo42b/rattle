@@ -87,7 +87,7 @@ complemented own n m short small is =
 
 -- ## Choices
 
-chosen : (test : Bool) (x y : ℕ)
+pub chosen : (test : Bool) (x y : ℕ)
     → x < 2 ^ 64
     → y < 2 ^ 64
     → add_bits 64 x (N.bit_and (sub_bits 64 y x) (sub_bits 64 0 (cond test 1 0))) ≡ cond test y x
@@ -337,7 +337,7 @@ crossing u32 u64 s = refl
 crossing u32 i64 s = refl
 crossing _ _ s = refl
 
-finish_both : (first second : List Instruction) (s : Core)
+pub finish_both : (first second : List Instruction) (s : Core)
     → finish (first ++ second) s ≡ finish second (finish first s)
 finish_both [] second s = refl
 finish_both (i ∷ first) second s = finish_both first second (execute i 0 s)

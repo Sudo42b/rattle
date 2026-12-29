@@ -8,11 +8,14 @@ ghost { from Rattle.riscv_assembler.specs.Encoding use IsSupported };
 ghost { from Rattle.riscv_backend.specs.Emits use Emits, IsScalar, OnSome, kind_of };
 ghost { use Rattle.riscv_refinement.specs.Code };
 ghost { from Rattle.riscv_refinement.specs.Convention use widened };
-ghost { from RattleLanguage.Syntax use cast, int };
+ghost { from RattleLanguage.Syntax use cast, int, saturating_cast };
 ghost { from RattleLanguage.Types use scalar };
 ghost { from std.Option use some };
 
 use crate::emit::{emit, load_constant, load_home};
+use crate::saturation::{
+    add_exactly, clamp, div_exactly, extend as extend_sign, mul_exactly, sub_exactly, unextend,
+};
 use mir::{BinaryOp, IntTy, Mode, Operand, Rvalue, Ty, UnaryOp};
 use riscv_assembler::Instruction::{
     Addiw, Div, Divw, Multiply, OpImm, Reg, RegWord, Rem, Remw, Shift,
@@ -90,7 +93,7 @@ pub(crate) fn load_operand(
     Some(())
 }
 
-fn narrow(out: &mut Vec<u8>, own: IntTy)
+pub(crate) fn narrow(out: &mut Vec<u8>, own: IntTy)
     ensures { Emits out.old (some (Code.narrow (int_ty_of own))) out.new }
 {
     match own {
@@ -171,13 +174,46 @@ fn mask_amount(out: &mut Vec<u8>, own: IntTy)
 }
 
 /// Takes `t1` if `t2` is 1, and `t0` if it is 0.
-fn choose(out: &mut Vec<u8>)
+pub(crate) fn choose(out: &mut Vec<u8>)
     ensures { Emits out.old (some Code.choose) out.new }
 {
     emit(out, Reg(Op::Sub, T2, Zero, T2));
     emit(out, Reg(Op::Sub, T1, T1, T0));
     emit(out, Reg(Op::And, T1, T1, T2));
     emit(out, Reg(Op::Add, T0, T0, T1));
+}
+
+/// The nearest number of the type to the exact result
+fn saturate(out: &mut Vec<u8>, op: BinaryOp, own: IntTy) -> Option<()>
+    ensures {
+        OnSome result (Emits out.old (Code.operate (binary_op_of op) (int_ty_of own)) out.new)
+    }
+{
+    let signed = own.is_signed();
+    match op {
+        BinaryOp::Add(Mode::Saturating) => {
+            unextend(out, own);
+            add_exactly(out, signed);
+            clamp(out, own, signed);
+        }
+        BinaryOp::Sub(Mode::Saturating) => {
+            unextend(out, own);
+            sub_exactly(out, signed);
+            clamp(out, own, true);
+        }
+        BinaryOp::Mul(Mode::Saturating) => {
+            unextend(out, own);
+            mul_exactly(out, signed);
+            clamp(out, own, signed);
+        }
+        BinaryOp::Div(Mode::Saturating) => {
+            unextend(out, own);
+            div_exactly(out, signed);
+            clamp(out, own, signed);
+        }
+        _ => return None,
+    }
+    Some(())
 }
 
 fn operate(out: &mut Vec<u8>, op: BinaryOp, own: IntTy) -> Option<()>
@@ -217,7 +253,7 @@ fn operate(out: &mut Vec<u8>, op: BinaryOp, own: IntTy) -> Option<()>
             emit(out, OpImm(ImmOp::Xori, T0, T0, 1));
         }
         BinaryOp::Div(Mode::Strict | Mode::Wrapping) => divide(out, own),
-        BinaryOp::Rem(Mode::Strict | Mode::Wrapping) => leave_rest(out, own),
+        BinaryOp::Rem(Mode::Strict | Mode::Wrapping | Mode::Saturating) => leave_rest(out, own),
         BinaryOp::Min(Mode::Strict) => {
             less(out, own, T2, T1, T0);
             choose(out);
@@ -243,7 +279,7 @@ fn operate(out: &mut Vec<u8>, op: BinaryOp, own: IntTy) -> Option<()>
             less(out, own, T0, T1, T0);
             emit(out, Reg(Op::Sub, T0, T0, T2));
         }
-        _ => return None,
+        _ => return saturate(out, op, own),
     }
     Some(())
 }
@@ -284,6 +320,13 @@ fn operate_alone(out: &mut Vec<u8>, op: UnaryOp, kind: Scalar) -> Option<()>
             emit(out, Reg(Op::Xor, T0, T0, T1));
             arithmetic(out, own, Reg(Op::Sub, T0, T0, T1));
         }
+        (UnaryOp::Abs(Mode::Saturating), Scalar::Int(own)) => {
+            emit(out, Shift(ShiftOp::Srai, T1, T0, 63));
+            emit(out, Reg(Op::Xor, T0, T0, T1));
+            emit(out, Reg(Op::Sub, T0, T0, T1));
+            emit(out, OpImm(ImmOp::Addi, T2, Zero, 0));
+            clamp(out, own, false);
+        }
         _ => return None,
     }
     Some(())
@@ -322,6 +365,35 @@ fn convert(out: &mut Vec<u8>, count: u32, from: Ty, to: Ty, source: Operand) -> 
     Some(())
 }
 
+fn convert_saturating(
+    out: &mut Vec<u8>,
+    count: u32,
+    from: Ty,
+    to: Ty,
+    source: Operand,
+) -> Option<()>
+    requires { count ≤ 253 }
+    ensures {
+        OnSome result
+          (Emits out.old
+            (Code.code_rvalue count (saturating_cast (ty_of from) (ty_of to) (operand_of source)))
+            out.new)
+    }
+{
+    let Scalar::Int(from) = scalar_of(from)? else {
+        return None;
+    };
+    let Scalar::Int(to) = scalar_of(to)? else {
+        return None;
+    };
+    load_operand(out, count, T0, source)?;
+    let signed = from.is_signed();
+    unextend(out, from);
+    extend_sign(out, signed, T2, T0);
+    clamp(out, to, signed);
+    Some(())
+}
+
 /// Leaves the value in `t0`.
 pub(crate) fn compute(out: &mut Vec<u8>, count: u32, value: Rvalue<'_>) -> Option<()>
     requires { count ≤ 253 }
@@ -342,6 +414,9 @@ pub(crate) fn compute(out: &mut Vec<u8>, count: u32, value: Rvalue<'_>) -> Optio
         }
         Rvalue::Cast(from, to, source) | Rvalue::TruncatingCast(from, to, source) => {
             convert(out, count, from, to, source)
+        }
+        Rvalue::SaturatingCast(from, to, source) => {
+            convert_saturating(out, count, from, to, source)
         }
         _ => None,
     }

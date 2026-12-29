@@ -1,0 +1,487 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Exact results as two words, and the nearest number of a type.
+
+use Prim.Native.Nat as N
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.riscv_refinement.specs.Lemmas.Division use
+    IsLow, divides, is_other, magnitude_negative, model, model_negative, quotient_is, smaller, stops
+from Rattle.riscv_refinement.specs.Lemmas.Shifts use flips
+use Rattle.riscv_refinement.specs.Lemmas.Words
+from Rattle.riscv_refinement.specs.Lemmas.Words use is_short
+from RattleIntegers.Integer use
+    eqb_ℤ, ltb_ℤ, magnitude, modulo, negative, negative_part, negsuc, pos, positive_part, ℤ, ◌*ℤ◌,
+    ◌+ℤ◌, ◌-ℤ◌, ◌/ℤ◌
+from RattleIntegers.Proofs.Modulo use modulo-add, modulo-sub
+from RattleLanguage.Operators use clamp
+from RattleLanguage.Syntax use IntTy, i128, i16, i32, i64, i8, u128, u16, u32, u64, u8
+from RattleLanguage.Value use fits, is_signed, max_value, min_value, width
+from SailRV64.Bits use
+    add_bits, shift_left, shift_right, shift_right_arith, signed, signed_less, sub_bits
+from SailRV64.Execute use div_value, mul_value
+from SailRV64.Syntax use high_signed, high_unsigned, low_signed
+use native.Bits
+from native.Bool use eqb, ltb
+use native.Int as Z
+from native.Int use of_nat
+use native.Nat
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Two words hold an integer of up to 128 bits.
+pub record IsPair (low high : ℕ) (a : ℤ) : Type 0 where
+  pub low_small : low < 2 ^ 64
+  pub high_small : high < 2 ^ 64
+  pub is_bits : low + 2 ^ 64 * high ≡ modulo a (2 ^ 128)
+
+pub low_is : (low high : ℕ) (a : ℤ) → IsPair low high a → low ≡ modulo a (2 ^ 64)
+low_is low high (pos n) p = omega (p.low_small, p.is_bits)
+low_is low high (negsuc n) p = omega (p.low_small, p.is_bits)
+
+-- A signed word's upper word repeats its sign.
+pub extends : (a : ℤ)
+    → positive_part a < 2 ^ 63
+    → negative_part a ≤ 2 ^ 63
+    → IsPair (modulo a (2 ^ 64)) (shift_right_arith 64 (modulo a (2 ^ 64)) 63) a
+extends (pos n) above _ =
+    let sign : shift_right_arith 64 (n % 2 ^ 64) 63 ≡ 0 =
+      Words.arith 63 (n % 2 ^ 64) omega omega ∙ grind only above in
+    record { low_small = omega; high_small = omega sign; is_bits = omega (sign, above) }
+extends (negsuc n) _ below =
+    let sign : shift_right_arith 64 (modulo (negsuc n) (2 ^ 64)) 63 ≡ 2 ^ 64 - 1 =
+      Words.arith 63 (modulo (negsuc n) (2 ^ 64)) omega omega ∙ grind only below in
+    record { low_small = omega; high_small = omega sign; is_bits = omega (sign, below) }
+
+pub extends_zero : (n : ℕ) → n < 2 ^ 64 → IsPair (n % 2 ^ 64) 0 (pos n)
+extends_zero n small = record { low_small = omega; high_small = omega; is_bits = omega small }
+
+carried : (x y : ℕ)
+    → x < 2 ^ 64
+    → y < 2 ^ 64
+    → (x + y) % 2 ^ 64 + 2 ^ 64 * cond (ltb ((x + y) % 2 ^ 64) y) 1 0 ≡ x + y
+carried x y small_x small_y = grind
+
+borrowed : (x y : ℕ)
+    → x < 2 ^ 64
+    → y < 2 ^ 64
+    → (2 ^ 64 + x - y) % 2 ^ 64 + y ≡ x + 2 ^ 64 * cond (ltb x y) 1 0
+borrowed x y small_x small_y = grind
+
+one : (test : Bool) → cond test 1 0 ≤ 1
+one true = omega
+one false = omega
+
+mod _ (a b : ℤ) (x s y t : ℕ) (first : IsPair x s a) (second : IsPair y t b) where
+  pub adds :
+      let low = add_bits 64 x y in
+      IsPair low (add_bits 64 (add_bits 64 s t) (cond (ltb low y) 1 0)) (a +ℤ b)
+  unfolding add_bits
+  adds =
+      let carry = carried x y first.low_small second.low_small in
+      let small = one (ltb ((x + y) % 2 ^ 64) y) in
+      let whole : modulo (a +ℤ b) (2 ^ 128) ≡ (x + 2 ^ 64 * s + (y + 2 ^ 64 * t)) % 2 ^ 128 =
+        modulo-add (2 ^ 128) omega a b
+        ∙ ap₂ (λ p q. (p + q) % 2 ^ 128) (sym first.is_bits) (sym second.is_bits) in
+      record { low_small = omega; high_small = omega; is_bits = omega (carry, small, whole) }
+
+  pub subtracts :
+      IsPair (sub_bits 64 x y) (sub_bits 64 (sub_bits 64 s t) (cond (ltb x y) 1 0)) (a -ℤ b)
+  unfolding sub_bits
+  subtracts =
+      let borrow = borrowed x y first.low_small second.low_small in
+      let small = one (ltb x y) in
+      let whole : modulo (a -ℤ b) (2 ^ 128)
+          ≡ (x + 2 ^ 64 * s + (2 ^ 128 - (y + 2 ^ 64 * t))) % 2 ^ 128 =
+        modulo-sub (2 ^ 128) omega a b
+        ∙ ap₂ (λ p q. (p + (2 ^ 128 - q)) % 2 ^ 128) (sym first.is_bits) (sym second.is_bits) in
+      record {
+        low_small = omega;
+        high_small = omega;
+        is_bits = omega (borrow, small, whole, first.high_small, second.high_small, first.low_small,
+            second.low_small);
+      }
+
+-- ## The nearest number of a type
+
+-- The low bits, read as a number of the type
+abbrev pub read_again : IntTy → ℕ → ℕ
+read_again ty low =
+    let up = shift_left 64 low (64 - width ty) in
+    cond (is_signed ty) (shift_right_arith 64 up (64 - width ty)) (shift_right up (64 - width ty))
+
+-- What the upper word of a number of the type has to be
+abbrev pub top : IntTy → ℕ → ℕ
+top ty low = cond (is_signed ty) (shift_right_arith 64 low 63) 0
+
+-- A signed type's number with these low bits, as a word
+abbrev again : (bits half low : ℕ) → ℕ
+again bits half low = cond (ltb (low % bits) half) (low % bits) (2 ^ 64 - bits + low % bits)
+
+reads_again : (ty : IntTy) (low : ℕ)
+    → is_short ty ≡ true
+    → low < 2 ^ 64
+    → read_again ty low
+      ≡ cond (is_signed ty) (again (2 ^ width ty) (2 ^ (width ty - 1)) low) (low % 2 ^ width ty)
+unfolding shift_left shift_right
+reads_again u8 low _ small = omega
+reads_again u16 low _ small = omega
+reads_again u32 low _ small = omega
+reads_again u64 low _ small = omega
+reads_again i8 low _ small = Words.arith 56 (low * 2 ^ 56 % 2 ^ 64) omega omega ∙ grind
+reads_again i16 low _ small = Words.arith 48 (low * 2 ^ 48 % 2 ^ 64) omega omega ∙ grind
+reads_again i32 low _ small = Words.arith 32 (low * 2 ^ 32 % 2 ^ 64) omega omega ∙ grind
+reads_again i64 low _ small = Words.arith 0 (low * 2 ^ 0 % 2 ^ 64) omega omega ∙ grind
+reads_again u128 _ never _ = absurd (cc only never)
+reads_again i128 _ never _ = absurd (cc only never)
+
+top_is :
+    (low : ℕ) → low < 2 ^ 64 → shift_right_arith 64 low 63 ≡ cond (ltb low (2 ^ 63)) 0 (2 ^ 64 - 1)
+top_is low small = Words.arith 63 low small omega ∙ grind
+
+agrees : (ty : IntTy) (low high : ℕ) (a : ℤ)
+    → is_short ty ≡ true
+    → IsPair low high a
+    → positive_part a < 2 ^ 128
+    → negative_part a ≤ 2 ^ 127
+    → (is_signed ty ≡ true → positive_part a < 2 ^ 127)
+    → eqb
+          (cond (is_signed ty) (again (2 ^ width ty) (2 ^ (width ty - 1)) low) (low % 2 ^ width ty))
+          low
+        && eqb high (cond (is_signed ty) (cond (ltb low (2 ^ 63)) 0 (2 ^ 64 - 1)) 0)
+      ≡ fits ty a
+agrees u8 low high (pos n) _ p above _ _ = grind only (p.is_bits, p.low_small, p.high_small, above)
+agrees u8 low high (negsuc n) _ p _ below _ =
+    grind only (p.is_bits, p.low_small, p.high_small, below)
+agrees u16 low high (pos n) _ p above _ _ = grind only (p.is_bits, p.low_small, p.high_small, above)
+agrees u16 low high (negsuc n) _ p _ below _ =
+    grind only (p.is_bits, p.low_small, p.high_small, below)
+agrees u32 low high (pos n) _ p above _ _ = grind only (p.is_bits, p.low_small, p.high_small, above)
+agrees u32 low high (negsuc n) _ p _ below _ =
+    grind only (p.is_bits, p.low_small, p.high_small, below)
+agrees u64 low high (pos n) _ p above _ _ = grind only (p.is_bits, p.low_small, p.high_small, above)
+agrees u64 low high (negsuc n) _ p _ below _ =
+    grind only (p.is_bits, p.low_small, p.high_small, below)
+agrees i8 low high (pos n) _ p _ _ above =
+    grind only (p.is_bits, p.low_small, p.high_small, above refl)
+agrees i8 low high (negsuc n) _ p _ below _ =
+    grind only (p.is_bits, p.low_small, p.high_small, below)
+agrees i16 low high (pos n) _ p _ _ above =
+    grind only (p.is_bits, p.low_small, p.high_small, above refl)
+agrees i16 low high (negsuc n) _ p _ below _ =
+    grind only (p.is_bits, p.low_small, p.high_small, below)
+agrees i32 low high (pos n) _ p _ _ above =
+    grind only (p.is_bits, p.low_small, p.high_small, above refl)
+agrees i32 low high (negsuc n) _ p _ below _ =
+    grind only (p.is_bits, p.low_small, p.high_small, below)
+agrees i64 low high (pos n) _ p _ _ above =
+    grind only (p.is_bits, p.low_small, p.high_small, above refl)
+agrees i64 low high (negsuc n) _ p _ below _ =
+    grind only (p.is_bits, p.low_small, p.high_small, below)
+agrees u128 _ _ _ never _ _ _ _ = absurd (cc only never)
+agrees i128 _ _ _ never _ _ _ _ = absurd (cc only never)
+
+pub same_if_fits : (ty : IntTy) (low high : ℕ) (a : ℤ)
+    → is_short ty ≡ true
+    → IsPair low high a
+    → positive_part a < 2 ^ 128
+    → negative_part a ≤ 2 ^ 127
+    → (is_signed ty ≡ true → positive_part a < 2 ^ 127)
+    → eqb (read_again ty low) low && eqb high (top ty low) ≡ fits ty a
+same_if_fits ty low high a short p above below signed =
+    ap₂ (λ m n. eqb m low && eqb high (cond (is_signed ty) n 0))
+      (reads_again ty low short p.low_small) (top_is low p.low_small)
+    ∙ agrees ty low high a short p above below signed
+
+-- The end that is near
+abbrev pub near : IntTy → (may_be_negative : Bool) (high : ℕ) → ℕ
+near ty may_be_negative high =
+    cond (is_signed ty)
+      (N.bit_xor (shift_right (2 ^ 64 - 1) (65 - width ty)) (shift_right_arith 64 high 63))
+      (cond may_be_negative
+        (N.bit_and (shift_right (2 ^ 64 - 1) (64 - width ty))
+          (N.bit_xor (shift_right_arith 64 high 63) (2 ^ 64 - 1)))
+        (shift_right (2 ^ 64 - 1) (64 - width ty)))
+
+high_sign : (low high : ℕ) (a : ℤ)
+    → IsPair low high a
+    → positive_part a < 2 ^ 127
+    → negative_part a ≤ 2 ^ 127
+    → shift_right_arith 64 high 63 ≡ cond (ltb_ℤ a (pos 0)) (2 ^ 64 - 1) 0
+high_sign low high (pos n) p above _ =
+    top_is high p.high_small ∙ grind only (p.is_bits, p.low_small, above)
+high_sign low high (negsuc n) p _ below =
+    top_is high p.high_small ∙ grind only (p.is_bits, p.low_small, below)
+
+-- The greatest number's bits, and with a sign those of the least
+greatest : (ty : IntTy)
+    → is_short ty ≡ true
+    → IsLow ty (shift_right (2 ^ 64 - 1) (cond (is_signed ty) 65 64 - width ty)) (max_value ty)
+unfolding shift_right
+greatest u128 never = absurd (cc only never)
+greatest i128 never = absurd (cc only never)
+greatest _ _ = (omega, refl)
+
+least : (ty : IntTy)
+    → is_short ty ≡ true
+    → is_signed ty ≡ true
+    → IsLow ty (2 ^ 64 - 1 - shift_right (2 ^ 64 - 1) (65 - width ty)) (min_value ty)
+unfolding shift_right
+least i8 _ _ = (omega, refl)
+least i16 _ _ = (omega, refl)
+least i32 _ _ = (omega, refl)
+least i64 _ _ = (omega, refl)
+least _ short signs = absurd (cc only (short, signs))
+
+nearest_signed : (ty : IntTy) (low high : ℕ) (a : ℤ)
+    → is_short ty ≡ true
+    → is_signed ty ≡ true
+    → IsPair low high a
+    → positive_part a < 2 ^ 127
+    → negative_part a ≤ 2 ^ 127
+    → IsLow ty
+        (N.bit_xor (shift_right (2 ^ 64 - 1) (65 - width ty)) (shift_right_arith 64 high 63))
+        (cond (ltb_ℤ a (pos 0)) (min_value ty) (max_value ty))
+nearest_signed ty low high a short signs p above below =
+    rw (high_sign low high a p above below) (go (ltb_ℤ a (pos 0)))
+  where
+    top_end : IsLow ty (shift_right (2 ^ 64 - 1) (65 - width ty)) (max_value ty)
+    top_end =
+        subst (λ b. IsLow ty (shift_right (2 ^ 64 - 1) (cond b 65 64 - width ty)) (max_value ty))
+          signs (greatest ty short)
+
+    go : (b : Bool)
+        → IsLow ty
+            (N.bit_xor (shift_right (2 ^ 64 - 1) (65 - width ty)) (cond b (2 ^ 64 - 1) 0))
+            (cond b (min_value ty) (max_value ty))
+    go true = rw (flips (shift_right (2 ^ 64 - 1) (65 - width ty)) top_end.0) (least ty short signs)
+    go false = rw (native.Bits.bit_xor-zero (shift_right (2 ^ 64 - 1) (65 - width ty))) top_end
+
+least_natural : (ty : IntTy) → is_signed ty ≡ false → IsLow ty 0 (min_value ty)
+least_natural ty unsigned =
+    rw unsigned
+      (omega, native.Nat.zero-mod (2 ^ width ty) ∙ sym (native.Nat.zero-mod (2 ^ width ty)))
+
+nearest_natural : (ty : IntTy) (low high : ℕ) (a : ℤ)
+    → is_short ty ≡ true
+    → is_signed ty ≡ false
+    → IsPair low high a
+    → positive_part a < 2 ^ 127
+    → negative_part a ≤ 2 ^ 127
+    → IsLow ty
+        (N.bit_and
+          (shift_right (2 ^ 64 - 1) (64 - width ty))
+          (N.bit_xor (shift_right_arith 64 high 63) (2 ^ 64 - 1)))
+        (cond (ltb_ℤ a (pos 0)) (min_value ty) (max_value ty))
+nearest_natural ty low high a short unsigned p above below =
+    rw (high_sign low high a p above below) (go (ltb_ℤ a (pos 0)))
+  where
+    top_end : IsLow ty (shift_right (2 ^ 64 - 1) (64 - width ty)) (max_value ty)
+    top_end =
+        subst (λ b. IsLow ty (shift_right (2 ^ 64 - 1) (cond b 65 64 - width ty)) (max_value ty))
+          unsigned (greatest ty short)
+
+    go : (b : Bool)
+        → IsLow ty
+            (N.bit_and
+              (shift_right (2 ^ 64 - 1) (64 - width ty))
+              (N.bit_xor (cond b (2 ^ 64 - 1) 0) (2 ^ 64 - 1)))
+            (cond b (min_value ty) (max_value ty))
+    go true =
+        rw (native.Bits.bit_and-zero (shift_right (2 ^ 64 - 1) (64 - width ty)))
+          (least_natural ty unsigned)
+    go false =
+        rw (native.Bits.bit_and-two-pow-sub-one 64 (shift_right (2 ^ 64 - 1) (64 - width ty)),
+            native.Nat.mod-eq_of_lt top_end.0)
+          top_end
+
+pub nearest : (ty : IntTy) (may_be_negative : Bool) (low high : ℕ) (a : ℤ)
+    → is_short ty ≡ true
+    → IsPair low high a
+    → negative_part a ≤ 2 ^ 127
+    → cond (is_signed ty || may_be_negative) (positive_part a < 2 ^ 127) (negative_part a ≡ 0)
+    → fits ty a ≡ false
+    → IsLow ty (near ty may_be_negative high) (clamp ty a)
+nearest ty may low high a short p below above outside =
+    rw outside (go (is_signed ty) may refl above)
+  where
+    go : (signed may : Bool)
+        → is_signed ty ≡ signed
+        → cond (signed || may) (positive_part a < 2 ^ 127) (negative_part a ≡ 0)
+        → IsLow ty
+            (cond signed
+              (N.bit_xor (shift_right (2 ^ 64 - 1) (65 - width ty)) (shift_right_arith 64 high 63))
+              (cond may
+                (N.bit_and
+                  (shift_right (2 ^ 64 - 1) (64 - width ty))
+                  (N.bit_xor (shift_right_arith 64 high 63) (2 ^ 64 - 1)))
+                (shift_right (2 ^ 64 - 1) (64 - width ty))))
+            (cond (ltb_ℤ a (pos 0)) (min_value ty) (max_value ty))
+    go true _ is above = nearest_signed ty low high a short is p above below
+    go false true is above = nearest_natural ty low high a short is p above below
+    go false false is natural =
+        let not_below : ltb_ℤ a (pos 0) ≡ false = grind only natural in
+        rw not_below (
+          subst (λ b. IsLow ty (shift_right (2 ^ 64 - 1) (cond b 65 64 - width ty)) (max_value ty))
+            is (greatest ty short))
+
+-- ## Products and quotients
+
+model_product : (a b : ℤ) → model a Z.* model b ≡ model (a *ℤ b)
+model_product (pos m) (pos n) = sym (Z.of_nat-mul m n)
+model_product (pos m) (negsuc n) = Words.right_negative m n ∙ sym (model_negative (m * suc n))
+model_product (negsuc m) (pos n) = Words.left_negative m n ∙ sym (model_negative (suc m * n))
+model_product (negsuc m) (negsuc n) = Words.negatives m n
+
+double_bits :
+    (a : ℤ) → magnitude a ≤ 2 ^ 127 → SailRV64.Bits.to_bits 128 (model a) ≡ modulo a (2 ^ 128)
+unfolding SailRV64.Bits.to_bits Z.computes
+double_bits (pos n) small = refl
+double_bits (negsuc n) small = grind_qf only small
+
+product_size : (a b : ℤ) → magnitude (a *ℤ b) ≡ magnitude a * magnitude b
+product_size (pos m) (pos n) = refl
+product_size (pos m) (negsuc n) = magnitude_negative (m * suc n)
+product_size (negsuc m) (pos n) = magnitude_negative (suc m * n)
+product_size (negsuc m) (negsuc n) = refl
+
+halves : (whole : ℕ) (a : ℤ)
+    → whole ≡ modulo a (2 ^ 128)
+    → whole < 2 ^ 128
+    → IsPair (whole / 2 ^ 0 % 2 ^ 64) (whole / 2 ^ 64 % 2 ^ 64) a
+halves whole a is small = record {
+  low_small = omega;
+  high_small = omega;
+  is_bits = omega (is, small);
+}
+
+-- The numbers that a signed word holds
+pub record IsSigned (a : ℤ) : Type 0 where
+  pub above : positive_part a < 2 ^ 63
+  pub below : negative_part a ≤ 2 ^ 63
+
+pub signed_modulo : (a : ℤ) → IsSigned a → signed 64 (modulo a (2 ^ 64)) ≡ model a
+unfolding signed
+signed_modulo (pos n) it = grind only (Z.linear, it.above)
+signed_modulo (negsuc n) it = grind only (Z.linear, it.below)
+
+pub size : (a : ℤ) → IsSigned a → magnitude a ≤ 2 ^ 63
+size (pos n) it = omega it.above
+size (negsuc n) it = it.below
+
+pub product_small : (a b : ℤ) → IsSigned a → IsSigned b → magnitude (a *ℤ b) ≤ 2 ^ 126
+product_small a b it other =
+    rw (product_size a b) (native.Nat.mul-le-mul (size a it) (size b other))
+
+pub multiplies_signed : (a b : ℤ)
+    → IsSigned a
+    → IsSigned b
+    → IsPair
+        (mul_value low_signed (modulo a (2 ^ 64)) (modulo b (2 ^ 64)))
+        (mul_value high_signed (modulo a (2 ^ 64)) (modulo b (2 ^ 64)))
+        (a *ℤ b)
+unfolding mul_value
+multiplies_signed a b it other =
+    let is : SailRV64.Bits.to_bits 128
+          (signed 64 (modulo a (2 ^ 64)) Z.* signed 64 (modulo b (2 ^ 64)))
+        ≡ modulo (a *ℤ b) (2 ^ 128) =
+      ap₂ (λ x y. SailRV64.Bits.to_bits 128 (x Z.* y)) (signed_modulo a it) (signed_modulo b other)
+      ∙ ap (SailRV64.Bits.to_bits 128) (model_product a b)
+      ∙ double_bits (a *ℤ b) (omega (product_small a b it other)) in
+    halves _ (a *ℤ b) is (rw is (modulo_small (a *ℤ b)))
+  where
+    modulo_small : (c : ℤ) → modulo c (2 ^ 128) < 2 ^ 128
+    modulo_small (pos n) = omega
+    modulo_small (negsuc n) = omega
+
+upper : (m n : ℕ) → mul_value high_unsigned m n ≡ m * n % 2 ^ 128 / 2 ^ 64 % 2 ^ 64
+unfolding mul_value SailRV64.Bits.to_bits Z.computes
+upper m n = ap (λ z. Z.up (z Z.% of_nat (2 ^ 128)) / 2 ^ 64 % 2 ^ 64) (sym (Z.of_nat-mul m n))
+
+pub multiplies_natural : (m n : ℕ)
+    → m < 2 ^ 64
+    → n < 2 ^ 64
+    → IsPair (mul_value low_signed m n) (mul_value high_unsigned m n) (pos (m * n))
+multiplies_natural m n small_m small_n =
+    let it = halves (m * n % 2 ^ 128) (pos (m * n)) refl omega in
+    subst (λ low. IsPair low (mul_value high_unsigned m n) (pos (m * n)))
+      (omega ∙ sym (Words.mul_is m n small_m small_n))
+      (subst (λ high. IsPair (m * n % 2 ^ 128 / 2 ^ 0 % 2 ^ 64) high (pos (m * n)))
+        (sym (upper m n)) it)
+
+-- The upper word of a quotient
+abbrev pub quotient_sign : (a b : ℤ) → ℕ
+quotient_sign a b =
+    let word = modulo (a /ℤ b) (2 ^ 64) in
+    sub_bits 64 0 (
+      N.bit_and (N.bit_xor (cond (ltb_ℤ a (pos 0)) 1 0) (cond (ltb_ℤ b (pos 0)) 1 0))
+        (cond (ltb word (2 ^ 63)) 0 1))
+
+not_below : (n : ℕ) → ltb_ℤ (pos n) (pos 0) ≡ false
+not_below n = grind
+
+is_below : (n : ℕ) → ltb_ℤ (negsuc n) (pos 0) ≡ true
+is_below n = grind
+
+same_signs : (q : ℕ)
+    → q ≤ 2 ^ 63
+    → (test : Bool) → IsPair (q % 2 ^ 64) (sub_bits 64 0 (N.bit_and 0 (cond test 0 1))) (pos q)
+unfolding sub_bits
+same_signs q small true = record { low_small = omega; high_small = omega; is_bits = omega small }
+same_signs q small false = record { low_small = omega; high_small = omega; is_bits = omega small }
+
+other_signs : (q : ℕ)
+    → q ≤ 2 ^ 63
+    → IsPair
+        (modulo (negative q) (2 ^ 64))
+        (sub_bits 64 0 (N.bit_and 1 (cond (ltb (modulo (negative q) (2 ^ 64)) (2 ^ 63)) 0 1)))
+        (negative q)
+unfolding sub_bits
+other_signs zero _ = record { low_small = omega; high_small = omega; is_bits = refl }
+other_signs (suc q) small =
+    let is : ltb (modulo (negsuc q) (2 ^ 64)) (2 ^ 63) ≡ false = grind only small in
+    rw is record { low_small = omega; high_small = omega; is_bits = omega small }
+
+pub divides_signed :
+    (a b : ℤ) → IsSigned a → IsPair (modulo (a /ℤ b) (2 ^ 64)) (quotient_sign a b) (a /ℤ b)
+divides_signed (pos m) (pos n) it =
+    rw (not_below m, not_below n)
+      (same_signs (m / n) (omega (it.above, native.Nat.div-le_self m n))
+        (ltb (m / n % 2 ^ 64) (2 ^ 63)))
+divides_signed (pos m) (negsuc n) it =
+    rw (not_below m, is_below n)
+      (other_signs (m / suc n) (omega (it.above, native.Nat.div-le_self m (suc n))))
+divides_signed (negsuc m) (pos n) it =
+    rw (is_below m, not_below n)
+      (other_signs (suc m / n) (omega (it.below, native.Nat.div-le_self (suc m) n)))
+divides_signed (negsuc m) (negsuc n) it =
+    rw (is_below m, is_below n)
+      (same_signs (suc m / suc n) (omega (it.below, native.Nat.div-le_self (suc m) (suc n)))
+        (ltb (suc m / suc n % 2 ^ 64) (2 ^ 63)))
+
+-- What the divider makes of two signed words
+pub quotient_word : (a b : ℤ)
+    → IsSigned a
+    → IsSigned b
+    → eqb_ℤ b (pos 0) ≡ false
+    → div_value 64 false (modulo a (2 ^ 64)) (modulo b (2 ^ 64)) ≡ modulo (a /ℤ b) (2 ^ 64)
+unfolding div_value
+quotient_word a b it other nonzero =
+    rw (signed_modulo a it, signed_modulo b other, is_other b nonzero, quotient_is a b)
+      (stops (a /ℤ b) (omega (smaller a b, size a it)))
+
+pub natural_quotient : (m n : ℕ) → m < 2 ^ 64 → eqb n 0 ≡ false → div_value 64 true m n ≡ m / n
+natural_quotient m n small nonzero =
+    divides.naturals 64 m n nonzero
+    ∙ native.Nat.mod-eq_of_lt (omega (small, native.Nat.div-le_self m n))
+
+-- The signs of the operands and of the quotient's word
+pub below_zero : (a : ℤ) → IsSigned a → signed_less 64 (modulo a (2 ^ 64)) 0 ≡ ltb_ℤ a (pos 0)
+unfolding signed
+below_zero (pos n) it = grind only (Z.linear, it.above)
+below_zero (negsuc n) it = grind only (Z.linear, it.below)
+
+pub word_below_zero :
+    (w : ℕ) → w < 2 ^ 64 → cond {A = ℕ} (signed_less 64 w 0) 1 0 ≡ cond (ltb w (2 ^ 63)) 0 1
+unfolding signed
+word_below_zero w small = grind only (Z.linear, small)

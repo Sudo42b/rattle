@@ -11,12 +11,16 @@ from Rattle.riscv_assembler.specs.Instructions use
 from Rattle.riscv_assembler.specs.Machine use
     CanExecute, Core, access_of, destination, execute, read, set
 from Rattle.riscv_refinement.specs.Code use
-    choose, divide, flip, leave_rest, less, mask_amount, narrow, operate, shift_down
+    add_exactly, choose, div_exactly, divide, flip, leave_rest, less, mask_amount, mul_exactly,
+    narrow, operate, shift_down, sub_exactly
 from Rattle.riscv_refinement.specs.Lemmas.Results use
     divide_is_plain, least_result, left_result, most_result, nand_result, narrow_is_plain,
     order_result, quotient_result, rest_is_plain, rest_result, right_is_plain, right_result
 from Rattle.riscv_refinement.specs.Lemmas.Runs use
     HasRest, HasRoom, InFrame, Runs, StaysIn, computes
+from Rattle.riscv_refinement.specs.Lemmas.Saturated use
+    add_is_plain, add_result, div_is_plain, div_result, mul_is_plain, mul_result, sub_is_plain,
+    sub_result, whole, whole_is_plain
 from Rattle.riscv_refinement.specs.Lemmas.Straight use are_plain, finish, runs_straight
 use Rattle.riscv_refinement.specs.Lemmas.Words
 from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, wide, word_of
@@ -25,7 +29,7 @@ from RattleIntegers.Integer use
     eqb_ℤ, floor_div, leb_ℤ, ltb_ℤ, modulo, negsuc, pos, ℤ, ◌%ℤ◌, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌/ℤ◌
 from RattleLanguage.Bytes use range
 from RattleLanguage.Operators use
-    bitwise, int_binary, int_result, is_shift, ordering, quotient, shift, wrap
+    bitwise, clamp, int_binary, int_result, is_shift, ordering, quotient, shift, wrap
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLanguage.Proofs.Value use to_bits-from_bits, to_bits-lt
 from RattleLanguage.Syntax use
@@ -447,6 +451,42 @@ mod _ {image : Image} {over : ℕ}
           frame (rest_result own short a fits_a s loaded.0 b fits_b loaded.1 it.0 ∙ it.1) next
     operates (rem wrapping) value code rest {s = s} is found has frame loaded next =
         let it = rest_defined wrapping value found in
+        straight (leave_rest own ∷ narrow own) rest value (rest_is_plain own) (coded rest is has)
+          frame (rest_result own short a fits_a s loaded.0 b fits_b loaded.1 it.0 ∙ it.1) next
+    operates (add saturating) value code rest {s = s} is found has frame loaded next =
+        straight (whole own (is_signed own) (add_exactly (is_signed own))) rest value
+          (whole_is_plain own (is_signed own) (add_exactly (is_signed own))
+            (add_is_plain (is_signed own)))
+          (coded rest is has) frame
+          (add_result own short a b fits_a fits_b s loaded.0 loaded.1
+            ∙ ap word_of (some-injective (int own (clamp own (a +ℤ b))) value found))
+          next
+    operates (sub saturating) value code rest {s = s} is found has frame loaded next =
+        straight (whole own true (sub_exactly (is_signed own))) rest value
+          (whole_is_plain own true (sub_exactly (is_signed own)) (sub_is_plain (is_signed own)))
+          (coded rest is has) frame
+          (sub_result own short a b fits_a fits_b s loaded.0 loaded.1
+            ∙ ap word_of (some-injective (int own (clamp own (a -ℤ b))) value found))
+          next
+    operates (mul saturating) value code rest {s = s} is found has frame loaded next =
+        straight (whole own (is_signed own) (mul_exactly (is_signed own))) rest value
+          (whole_is_plain own (is_signed own) (mul_exactly (is_signed own))
+            (mul_is_plain (is_signed own)))
+          (coded rest is has) frame
+          (mul_result own short a b fits_a fits_b s loaded.0 loaded.1
+            ∙ ap word_of (some-injective (int own (clamp own (a *ℤ b))) value found))
+          next
+    operates (div saturating) value code rest {s = s} is found has frame loaded next =
+        let it = defined (eqb_ℤ b (pos 0)) (int_result saturating own (a /ℤ b)) value found in
+        straight (whole own (is_signed own) (div_exactly (is_signed own))) rest value
+          (whole_is_plain own (is_signed own) (div_exactly (is_signed own))
+            (div_is_plain (is_signed own)))
+          (coded rest is has) frame
+          (div_result own short a b fits_a fits_b s loaded.0 loaded.1 it.0
+            ∙ ap word_of (some-injective (int own (clamp own (a /ℤ b))) value it.1))
+          next
+    operates (rem saturating) value code rest {s = s} is found has frame loaded next =
+        let it = rest_defined saturating value found in
         straight (leave_rest own ∷ narrow own) rest value (rest_is_plain own) (coded rest is has)
           frame (rest_result own short a fits_a s loaded.0 b fits_b loaded.1 it.0 ∙ it.1) next
     operates (min strict) value code rest {s = s} is found has frame loaded next =

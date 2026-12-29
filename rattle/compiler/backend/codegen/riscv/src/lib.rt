@@ -8,6 +8,7 @@ mod body;
 mod emit;
 mod ending;
 mod function;
+mod saturation;
 mod statement;
 
 pub use function::compile;

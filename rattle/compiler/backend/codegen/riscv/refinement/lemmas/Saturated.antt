@@ -1,0 +1,732 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the code of a saturating operator leaves in `t0`.
+
+use Prim.Native.Nat as N
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.riscv_assembler.specs.Instructions use
+    Addi, And, Instruction, OpImm, Or, Reg, Shift, Slli, Sltu, Srai, Srli, Sub, T0, T1, T2, T3, T4,
+    Xor, Xori, Zero
+from Rattle.riscv_assembler.specs.Machine use Core, execute, read
+use Rattle.riscv_refinement.specs.Code
+from Rattle.riscv_refinement.specs.Code use
+    add_exactly, choose, div_exactly, extend, is_outside, mul_exactly, narrow, nearest_end,
+    sub_exactly, unextend
+from Rattle.riscv_refinement.specs.Lemmas.Division use
+    IsLow, low_of_modulo, magnitude_negative, smaller
+from Rattle.riscv_refinement.specs.Lemmas.Results use
+    chosen, finish_both, narrow_is_plain, narrows_to
+use Rattle.riscv_refinement.specs.Lemmas.Saturation
+from Rattle.riscv_refinement.specs.Lemmas.Saturation use
+    IsPair, IsSigned, near, quotient_sign, read_again, top
+from Rattle.riscv_refinement.specs.Lemmas.Shifts use absolute, signed_word
+from Rattle.riscv_refinement.specs.Lemmas.Straight use are_plain, finish, is_plain
+use Rattle.riscv_refinement.specs.Lemmas.Words
+from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, wide, word_of
+from RattleIntegers.Integer use
+    eqb_ℤ, magnitude, modulo, neg_ℤ, negative_part, negsuc, pos, positive_part, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌,
+    ◌/ℤ◌
+from RattleLanguage.Operators use clamp
+from RattleLanguage.Syntax use IntTy, i128, u128, u16, u32, u64, u8
+from RattleLanguage.Value use fits, int, is_signed, to_bits, width
+from SailRV64.Bits use
+    add_bits, shift_left, shift_right, shift_right_arith, sign_extend, signed_less, sub_bits
+from SailRV64.Execute use div_value, iop_value, mul_value, rop_value, sop_value
+from SailRV64.Syntax use high_signed, high_unsigned, low_signed
+use native.Bits
+from native.Bool use eqb, ltb
+use native.Nat
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- The number of a word, for a `u32`
+abbrev own : IntTy → ℕ → ℕ
+own u32 word = shift_right (shift_left 64 word 32) 32
+own _ word = word
+
+own_is : (ty : IntTy) (a : ℤ)
+    → is_short ty ≡ true
+    → fits ty a ≡ true
+    → own ty (wide ty (to_bits ty a)) ≡ modulo a (2 ^ 64)
+unfolding sign_extend shift_right shift_left
+own_is u128 _ never _ = absurd (cc only never)
+own_is i128 _ never _ = absurd (cc only never)
+own_is _ (pos n) _ x = grind only x
+own_is _ (negsuc n) _ x = grind only x
+
+first : (ty : IntTy) (s : Core) → read T0 (finish (unextend ty) s) ≡ own ty (read T0 s)
+unfolding sop_value
+first u32 s = refl
+first _ s = refl
+
+second : (ty : IntTy) (s : Core) → read T1 (finish (unextend ty) s) ≡ own ty (read T1 s)
+unfolding sop_value
+second u32 s = refl
+second _ s = refl
+
+pub unextended : (ty : IntTy) (a b : ℤ) (s : Core)
+    → is_short ty ≡ true
+    → fits ty a ≡ true
+    → fits ty b ≡ true
+    → read T0 s ≡ wide ty (to_bits ty a)
+    → read T1 s ≡ wide ty (to_bits ty b)
+    → (read T0 (finish (unextend ty) s) ≡ modulo a (2 ^ 64))
+      × (read T1 (finish (unextend ty) s) ≡ modulo b (2 ^ 64))
+unextended ty a b s short fits_a fits_b is_x is_y =
+    (first ty s ∙ ap (own ty) is_x ∙ own_is ty a short fits_a,
+      second ty s ∙ ap (own ty) is_y ∙ own_is ty b short fits_b)
+
+-- ## The clamp
+
+both : (m n p q : ℕ)
+    → m < 2 ^ 64
+    → n < 2 ^ 64
+    → p < 2 ^ 64
+    → q < 2 ^ 64
+    → N.bit_or (cond (ltb 0 (sub_bits 64 p q)) 1 0) (cond (ltb 0 (sub_bits 64 m n)) 1 0)
+      ≡ cond (eqb m n && eqb p q) 0 1
+both m n p q less_m less_n less_p less_q =
+    ap₂ (λ b c. N.bit_or (cond b 1 0) (cond c 1 0)) (Words.is_nonzero p q less_p less_q)
+      (Words.is_nonzero m n less_m less_n)
+    ∙ go (eqb m n) (eqb p q)
+  where
+    go : (b c : Bool) → N.bit_or (cond (not c) 1 0) (cond (not b) 1 0) ≡ cond (b && c) 0 1
+    go true true = refl
+    go true false = refl
+    go false true = refl
+    go false false = refl
+
+arith_small : (a count : ℕ) → a < 2 ^ 64 → shift_right_arith 64 a count < 2 ^ 64
+arith_small a count small =
+    rw (Words.arith count a small (native.Bits.two-pow-pos count)) (go (ltb a (2 ^ 63)))
+  where
+    go : (b : Bool) → cond b (a / 2 ^ count) (2 ^ 64 - 1 - (2 ^ 64 - 1 - a) / 2 ^ count) < 2 ^ 64
+    go true = omega (small, native.Nat.div-le_self a (2 ^ count))
+    go false = omega
+
+right_small : (a count : ℕ) → a < 2 ^ 64 → shift_right a count < 2 ^ 64
+unfolding shift_right
+right_small a count small = omega (small, native.Nat.div-le_self a (2 ^ count))
+
+mod _ (s : Core) where
+  ends : (ty : IntTy) (may : Bool)
+      → is_short ty ≡ true
+      → let after = finish (nearest_end ty may) s in
+        (read T0 after ≡ read T0 s)
+        × (read T1 after ≡ near ty may (read T2 s))
+        × (read T2 after ≡ read T2 s)
+  unfolding iop_value sop_value rop_value sign_extend add_bits
+  ends ty may short = go (is_signed ty) may
+    where
+      go : (signed may : Bool)
+          → let after =
+              finish
+                (cond signed
+                  [ OpImm Addi T1 Zero 4095, Shift Srli T1 T1 (65 - width ty), Shift Srai T3 T2 63,
+                    Reg Xor T1 T1 T3 ]
+                  (cond may
+                    [ OpImm Addi T1 Zero 4095, Shift Srli T1 T1 (64 - width ty),
+                      Shift Srai T3 T2 63, OpImm Xori T3 T3 4095, Reg And T1 T1 T3 ]
+                    [ OpImm Addi T1 Zero 4095, Shift Srli T1 T1 (64 - width ty) ]))
+                s in
+            (read T0 after ≡ read T0 s)
+            × (read T1 after
+                ≡ cond signed
+                    (N.bit_xor
+                      (shift_right (2 ^ 64 - 1) (65 - width ty))
+                      (shift_right_arith 64 (read T2 s) 63))
+                    (cond may
+                      (N.bit_and
+                        (shift_right (2 ^ 64 - 1) (64 - width ty))
+                        (N.bit_xor (shift_right_arith 64 (read T2 s) 63) (2 ^ 64 - 1)))
+                      (shift_right (2 ^ 64 - 1) (64 - width ty))))
+            × (read T2 after ≡ read T2 s)
+      go true _ = (refl, refl, refl)
+      go false true = (refl, refl, refl)
+      go false false = (refl, refl, refl)
+
+  outside : (ty : IntTy)
+      → is_short ty ≡ true
+      → read T0 s < 2 ^ 64
+      → read T2 s < 2 ^ 64
+      → let after = finish (is_outside ty) s in
+        let same =
+          eqb (read_again ty (read T0 s)) (read T0 s) && eqb (read T2 s) (top ty (read T0 s)) in
+        (read T0 after ≡ read T0 s) × (read T1 after ≡ read T1 s) × (read T2 after ≡ cond same 0 1)
+  unfolding iop_value sop_value rop_value sign_extend add_bits shift_left
+  outside ty short small_low small_high = go (is_signed ty)
+    where
+      go : (signed : Bool)
+          → let after =
+              finish
+                [ Shift Slli T3 T0 (64 - width ty),
+                  Shift (cond signed Srai Srli) T3 T3 (64 - width ty), Reg Sub T3 T3 T0,
+                  Reg Sltu T3 Zero T3, extend signed T4 T0, Reg Sub T2 T2 T4, Reg Sltu T2 Zero T2,
+                  Reg Or T2 T2 T3 ]
+                s in
+            let up = shift_left 64 (read T0 s) (64 - width ty) in
+            let same =
+              eqb
+                (cond signed
+                  (shift_right_arith 64 up (64 - width ty))
+                  (shift_right up (64 - width ty)))
+                (read T0 s)
+              && eqb (read T2 s) (cond signed (shift_right_arith 64 (read T0 s) 63) 0) in
+            (read T0 after ≡ read T0 s)
+            × (read T1 after ≡ read T1 s)
+            × (read T2 after ≡ cond same 0 1)
+      go true = (refl, refl,
+          both _ _ _ _ (arith_small _ (64 - width ty) omega) small_low small_high
+            (arith_small _ 63 small_low))
+      go false = (refl, refl,
+          both _ _ _ _ (right_small _ (64 - width ty) omega) small_low small_high omega)
+
+  kept : (x : ℕ) → read T0 s ≡ x → x < 2 ^ 64 → read T2 s ≡ 0 → read T0 (finish choose s) ≡ x
+  unfolding rop_value add_bits sub_bits
+  kept x is small test =
+      ap₂ (λ p n. (p + N.bit_and (sub_bits 64 (read T1 s) p) ((2 ^ 64 + 0 - n) % 2 ^ 64)) % 2 ^ 64)
+        is test
+      ∙ ap (λ n. (x + n) % 2 ^ 64) (native.Bits.bit_and-zero (sub_bits 64 (read T1 s) x))
+      ∙ omega small
+
+  moved : (x y : ℕ)
+      → read T0 s ≡ x
+      → read T1 s ≡ y
+      → x < 2 ^ 64
+      → y < 2 ^ 64
+      → read T2 s ≡ 1
+      → read T0 (finish choose s) ≡ y
+  unfolding rop_value
+  moved x y is_x is_y small_x small_y test = rw (is_x, is_y, test) (chosen true x y small_x small_y)
+
+-- The exact results that the code can clamp
+pub record InRange (ty : IntTy) (may : Bool) (a : ℤ) : Type 0 where
+  pub above : positive_part a < 2 ^ 128
+  pub below : negative_part a ≤ 2 ^ 127
+  pub with_sign : cond (is_signed ty || may) (positive_part a < 2 ^ 127) (negative_part a ≡ 0)
+
+pub clamped : (ty : IntTy) (may : Bool) (a : ℤ) (s : Core)
+    → is_short ty ≡ true
+    → IsPair (read T0 s) (read T2 s) a
+    → InRange ty may a
+    → read T0 (finish (Code.clamp ty may) s) ≡ word_of (int ty (clamp ty a))
+unfolding rop_value
+clamped ty may a s short pair range =
+    let end = nearest_end ty may in
+    let s1 = finish end s in
+    let s2 = finish (is_outside ty) s1 in
+    let at_end = ends s ty may short in
+    let at_test = outside s1 ty short (rw at_end.0 pair.low_small) (rw at_end.2 pair.high_small) in
+    let low : read T0 s2 ≡ read T0 s = at_test.0 ∙ at_end.0 in
+    let near_end : read T1 s2 ≡ near ty may (read T2 s) = at_test.1 ∙ at_end.1 in
+    let test : read T2 s2 ≡ cond (fits ty a) 0 1 =
+      at_test.2
+      ∙ ap₂ (λ m n. cond (eqb (read_again ty m) m && eqb n (top ty m)) 0 1) at_end.0 at_end.2
+      ∙ ap (λ b. cond b 0 1)
+          (Saturation.same_if_fits ty (read T0 s) (read T2 s) a short pair range.above range.below
+            λ signs. above_signed signs range.with_sign) in
+    ap (read T0) (
+      finish_both end (is_outside ty ++ (choose ++ narrow ty)) s
+      ∙ finish_both (is_outside ty) (choose ++ narrow ty) s1)
+    ∙ go (fits ty a) refl s2 low near_end test
+  where
+    above_signed :
+        is_signed ty ≡ true
+        → cond (is_signed ty || may) (positive_part a < 2 ^ 127) (negative_part a ≡ 0)
+        → positive_part a < 2 ^ 127
+    above_signed signs it =
+        subst (λ b. cond (b || may) (positive_part a < 2 ^ 127) (negative_part a ≡ 0)) signs it
+
+    go : (it : Bool)
+        → fits ty a ≡ it
+        → (s2 : Core) → read T0 s2 ≡ read T0 s
+        → read T1 s2 ≡ near ty may (read T2 s)
+        → read T2 s2 ≡ cond it 0 1
+        → read T0 (finish (choose ++ narrow ty) s2) ≡ word_of (int ty (clamp ty a))
+    go true is s2 low near_end test = rw is (
+        narrows_to ty (finish choose s2) (read T0 s) a short
+          (kept s2 (read T0 s) low pair.low_small test)
+          (subst (λ n. IsLow ty n a) (sym (Saturation.low_is _ _ a pair))
+            (low_of_modulo ty a short)))
+    go false is s2 low near_end test =
+        let it =
+          Saturation.nearest ty may (read T0 s) (read T2 s) a short pair range.below range.with_sign
+            is in
+        narrows_to ty (finish choose s2) (near ty may (read T2 s)) (clamp ty a) short
+          (moved s2 _ _ low near_end pair.low_small it.0 test) it
+
+-- ## Each operator
+
+signed_range :
+    (ty : IntTy) (a : ℤ) → is_short ty ≡ true → is_signed ty ≡ true → fits ty a ≡ true → IsSigned a
+signed_range ty a short signs x =
+    let it = signed_word ty a short signs x in record { above = it.1; below = it.2 }
+
+natural_range : (ty : IntTy) (a : ℤ)
+    → is_short ty ≡ true
+    → is_signed ty ≡ false
+    → fits ty a ≡ true
+    → (positive_part a < 2 ^ 64) × (negative_part a ≡ 0)
+natural_range u8 (pos n) _ _ x = (grind_qf only x, refl)
+natural_range u16 (pos n) _ _ x = (grind_qf only x, refl)
+natural_range u32 (pos n) _ _ x = (grind_qf only x, refl)
+natural_range u64 (pos n) _ _ x = (grind_qf only x, refl)
+natural_range u8 (negsuc n) _ _ never = absurd (grind_qf only never)
+natural_range u16 (negsuc n) _ _ never = absurd (grind_qf only never)
+natural_range u32 (negsuc n) _ _ never = absurd (grind_qf only never)
+natural_range u64 (negsuc n) _ _ never = absurd (grind_qf only never)
+natural_range _ _ short unsigned _ = absurd (cc only (short, unsigned))
+
+-- The code depends on the type's sign alone.
+abbrev pub OfSign : (signed : Bool) → ℤ → Type 0
+OfSign true a = IsSigned a
+OfSign false a = (positive_part a < 2 ^ 64) × (negative_part a ≡ 0)
+
+pub of_sign : (ty : IntTy) (a : ℤ) → is_short ty ≡ true → fits ty a ≡ true → OfSign (is_signed ty) a
+of_sign ty a short x = go (is_signed ty) refl
+  where
+    go : (signed : Bool) → is_signed ty ≡ signed → OfSign signed a
+    go true is = signed_range ty a short is x
+    go false is = natural_range ty a short is x
+
+extends :
+    (a : ℤ) (x : ℕ) → IsSigned a → x ≡ modulo a (2 ^ 64) → IsPair x (shift_right_arith 64 x 63) a
+extends a x it is =
+    subst (λ x. IsPair x (shift_right_arith 64 x 63) a) (sym is)
+      (Saturation.extends a it.above it.below)
+
+extends_zero : (n x : ℕ) → n < 2 ^ 64 → x ≡ n % 2 ^ 64 → IsPair x 0 (pos n)
+extends_zero n x small is =
+    subst (λ x. IsPair x 0 (pos n)) (sym is) (Saturation.extends_zero n small)
+
+-- What `div_exactly` makes of two operands and their quotient
+abbrev upper_word : (x y quotient : ℕ) → ℕ
+upper_word x y quotient = sub_bits 64 0 (
+    N.bit_and (N.bit_xor (cond (signed_less 64 x 0) 1 0) (cond (signed_less 64 y 0) 1 0))
+      (cond (signed_less 64 quotient 0) 1 0))
+
+abbrev Exactly : List Instruction → Core → ℤ → Type 0
+Exactly code s n = let after = finish code s in IsPair (read T0 after) (read T2 after) n
+
+mod _ (s : Core) where
+  adds : (signed : Bool) (a b : ℤ)
+      → OfSign signed a
+      → OfSign signed b
+      → read T0 s ≡ modulo a (2 ^ 64)
+      → read T1 s ≡ modulo b (2 ^ 64)
+      → Exactly (add_exactly signed) s (a +ℤ b)
+  unfolding iop_value sop_value rop_value sign_extend add_bits
+  adds true a b it other is_x is_y =
+      Saturation.adds a b (read T0 s) (shift_right_arith 64 (read T0 s) 63) (read T1 s)
+        (shift_right_arith 64 (read T1 s) 63) (extends a (read T0 s) it is_x)
+        (extends b (read T1 s) other is_y)
+  adds false (pos m) (pos n) it other is_x is_y =
+      Saturation.adds (pos m) (pos n) (read T0 s) 0 (read T1 s) 0
+        (extends_zero m (read T0 s) it.0 is_x) (extends_zero n (read T1 s) other.0 is_y)
+  adds false (negsuc _) _ it _ _ _ = absurd (omega it.1)
+  adds false _ (negsuc _) _ it _ _ = absurd (omega it.1)
+
+  subtracts : (signed : Bool) (a b : ℤ)
+      → OfSign signed a
+      → OfSign signed b
+      → read T0 s ≡ modulo a (2 ^ 64)
+      → read T1 s ≡ modulo b (2 ^ 64)
+      → Exactly (sub_exactly signed) s (a -ℤ b)
+  unfolding iop_value sop_value rop_value sign_extend add_bits
+  subtracts true a b it other is_x is_y =
+      Saturation.subtracts a b (read T0 s) (shift_right_arith 64 (read T0 s) 63) (read T1 s)
+        (shift_right_arith 64 (read T1 s) 63) (extends a (read T0 s) it is_x)
+        (extends b (read T1 s) other is_y)
+  subtracts false (pos m) (pos n) it other is_x is_y =
+      Saturation.subtracts (pos m) (pos n) (read T0 s) 0 (read T1 s) 0
+        (extends_zero m (read T0 s) it.0 is_x) (extends_zero n (read T1 s) other.0 is_y)
+  subtracts false (negsuc _) _ it _ _ _ = absurd (omega it.1)
+  subtracts false _ (negsuc _) _ it _ _ = absurd (omega it.1)
+
+  multiplies : (signed : Bool) (a b : ℤ)
+      → OfSign signed a
+      → OfSign signed b
+      → read T0 s ≡ modulo a (2 ^ 64)
+      → read T1 s ≡ modulo b (2 ^ 64)
+      → Exactly (mul_exactly signed) s (a *ℤ b)
+  multiplies true a b it other is_x is_y =
+      subst
+        (λ x.
+          IsPair (mul_value low_signed x (read T1 s)) (mul_value high_signed x (read T1 s))
+            (a *ℤ b))
+        (sym is_x)
+        (subst
+          (λ y.
+            IsPair (mul_value low_signed (modulo a (2 ^ 64)) y)
+              (mul_value high_signed (modulo a (2 ^ 64)) y) (a *ℤ b))
+          (sym is_y) (Saturation.multiplies_signed a b it other))
+  multiplies false (pos m) (pos n) it other is_x is_y =
+      let is_m = is_x ∙ native.Nat.mod-eq_of_lt it.0 in
+      let is_n = is_y ∙ native.Nat.mod-eq_of_lt other.0 in
+      subst
+        (λ x.
+          IsPair (mul_value low_signed x (read T1 s)) (mul_value high_unsigned x (read T1 s))
+            (pos (m * n)))
+        (sym is_m)
+        (subst (λ y. IsPair (mul_value low_signed m y) (mul_value high_unsigned m y) (pos (m * n)))
+          (sym is_n) (Saturation.multiplies_natural m n it.0 other.0))
+  multiplies false (negsuc _) _ it _ _ _ = absurd (omega it.1)
+  multiplies false _ (negsuc _) _ it _ _ = absurd (omega it.1)
+
+  divides : (signed : Bool) (a b : ℤ)
+      → OfSign signed a
+      → OfSign signed b
+      → read T0 s ≡ modulo a (2 ^ 64)
+      → read T1 s ≡ modulo b (2 ^ 64)
+      → eqb_ℤ b (pos 0) ≡ false
+      → Exactly (div_exactly signed) s (a /ℤ b)
+  unfolding iop_value rop_value sign_extend add_bits
+  divides true a b it other is_x is_y nonzero =
+      let word : div_value 64 false (read T0 s) (read T1 s) ≡ modulo (a /ℤ b) (2 ^ 64) =
+        ap₂ (div_value 64 false) is_x is_y ∙ Saturation.quotient_word a b it other nonzero in
+      let high : upper_word (read T0 s) (read T1 s) (div_value 64 false (read T0 s) (read T1 s))
+          ≡ quotient_sign a b =
+        ap₂ (λ m n. sub_bits 64 0 (N.bit_and m n))
+          (ap₂ (λ m n. N.bit_xor (cond m 1 0) (cond n 1 0))
+            (ap (λ x. signed_less 64 x 0) is_x ∙ Saturation.below_zero a it)
+            (ap (λ x. signed_less 64 x 0) is_y ∙ Saturation.below_zero b other))
+          (ap (λ x. cond (signed_less 64 x 0) 1 0) word
+            ∙ Saturation.word_below_zero _ (Saturation.divides_signed a b it).low_small) in
+      subst
+        (λ low.
+          IsPair low
+            (upper_word (read T0 s) (read T1 s) (div_value 64 false (read T0 s) (read T1 s)))
+            (a /ℤ b))
+        (sym word)
+        (subst (λ top. IsPair (modulo (a /ℤ b) (2 ^ 64)) top (a /ℤ b)) (sym high)
+          (Saturation.divides_signed a b it))
+  divides false (pos m) (pos n) it other is_x is_y nonzero =
+      let small : m / n < 2 ^ 64 = omega (it.0, native.Nat.div-le_self m n) in
+      extends_zero (m / n) (div_value 64 true (read T0 s) (read T1 s)) small (
+        ap₂ (div_value 64 true) (is_x ∙ native.Nat.mod-eq_of_lt it.0)
+          (is_y ∙ native.Nat.mod-eq_of_lt other.0)
+        ∙ Saturation.natural_quotient m n it.0 (grind_qf only nonzero)
+        ∙ sym (native.Nat.mod-eq_of_lt small))
+  divides false (negsuc _) _ it _ _ _ _ = absurd (omega it.1)
+  divides false _ (negsuc _) _ it _ _ _ = absurd (omega it.1)
+
+-- ## The whole code
+
+plain_both : (first second : List Instruction)
+    → are_plain first ≡ true
+    → are_plain second ≡ true
+    → are_plain (first ++ second) ≡ true
+plain_both [] _ _ is = is
+plain_both (i ∷ rest) second one two =
+    let it = both_true (is_plain i) (are_plain rest) one in
+    rw it.0 (plain_both rest second it.1 two)
+  where
+    both_true : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+    both_true true _ is = (refl, is)
+    both_true false _ never = absurd (cc only never)
+
+unextend_is_plain : (ty : IntTy) → are_plain (unextend ty) ≡ true
+unextend_is_plain u32 = refl
+unextend_is_plain _ = refl
+
+pub clamp_is_plain : (ty : IntTy) (may : Bool) → are_plain (Code.clamp ty may) ≡ true
+clamp_is_plain ty may =
+    plain_both (nearest_end ty may) (is_outside ty ++ (choose ++ narrow ty))
+      (end (is_signed ty) may) (test (is_signed ty))
+  where
+    end : (signed may : Bool)
+        → are_plain (
+            cond signed
+              [ OpImm Addi T1 Zero 4095, Shift Srli T1 T1 (65 - width ty), Shift Srai T3 T2 63,
+                Reg Xor T1 T1 T3 ]
+              (cond may
+                [ OpImm Addi T1 Zero 4095, Shift Srli T1 T1 (64 - width ty), Shift Srai T3 T2 63,
+                  OpImm Xori T3 T3 4095, Reg And T1 T1 T3 ]
+                [ OpImm Addi T1 Zero 4095, Shift Srli T1 T1 (64 - width ty) ]))
+          ≡ true
+    end true _ = refl
+    end false true = refl
+    end false false = refl
+
+    test : (signed : Bool) → is_plain (extend signed T4 T0) && are_plain (narrow ty) ≡ true
+    test true = narrow_is_plain ty
+    test false = narrow_is_plain ty
+
+mod _ (ty : IntTy) (may : Bool) (short : is_short ty ≡ true) where
+  signed_in_range : (n : ℤ) → magnitude n ≤ 2 ^ 126 → is_signed ty || may ≡ true → InRange ty may n
+  signed_in_range (pos n) small signs = record {
+    above = omega small;
+    below = omega;
+    with_sign = rw signs (omega small);
+  }
+  signed_in_range (negsuc n) small signs = record {
+    above = omega;
+    below = omega small;
+    with_sign = rw signs omega;
+  }
+
+  natural_in_range : (n : ℕ) → n < 2 ^ 128 → is_signed ty || may ≡ false → InRange ty may (pos n)
+  natural_in_range n small unsigned = record {
+    above = small;
+    below = omega;
+    with_sign = rw unsigned refl;
+  }
+
+twice : (b : Bool) → b || b ≡ b
+twice true = refl
+twice false = refl
+
+always : (b : Bool) → b || true ≡ true
+always true = refl
+always false = refl
+
+sum_size : (a b : ℤ) → magnitude (a +ℤ b) ≤ magnitude a + magnitude b
+sum_size (pos m) (pos n) = omega
+sum_size (pos m) (negsuc n) = grind
+sum_size (negsuc m) (pos n) = grind
+sum_size (negsuc m) (negsuc n) = omega
+
+negated_size : (a : ℤ) → magnitude (neg_ℤ a) ≡ magnitude a
+negated_size (pos n) = magnitude_negative n
+negated_size (negsuc n) = refl
+
+sign_size : (signed : Bool) (a : ℤ) → OfSign signed a → magnitude a ≤ 2 ^ 64
+sign_size true a it = omega (Saturation.size a it)
+sign_size false (pos n) it = omega it.0
+sign_size false (negsuc n) it = absurd (omega it.1)
+
+-- Each exact result is in range.
+mod _ (ty : IntTy) (short : is_short ty ≡ true) where
+  by_sign : (n : ℤ)
+      → ((signed : Bool)
+          → is_signed ty ≡ signed
+          → cond signed (magnitude n ≤ 2 ^ 126) ((m : ℕ) × (n ≡ pos m) × (m < 2 ^ 128)))
+      → InRange ty (is_signed ty) n
+  by_sign n each = go (is_signed ty) refl
+    where
+      go : (signed : Bool) → is_signed ty ≡ signed → InRange ty (is_signed ty) n
+      go true is =
+          signed_in_range ty (is_signed ty) short n (each true is) (twice (is_signed ty) ∙ is)
+      go false is =
+          let (m, is_m, small) = each false is in
+          subst (InRange ty (is_signed ty)) (sym is_m)
+            (natural_in_range ty (is_signed ty) short m small (twice (is_signed ty) ∙ is))
+
+  mod _ (a b : ℤ) (all_a : OfSign (is_signed ty) a) (all_b : OfSign (is_signed ty) b) where
+    of : (signed : Bool) → is_signed ty ≡ signed → OfSign signed a × OfSign signed b
+    of signed is = (subst (λ t. OfSign t a) is all_a, subst (λ t. OfSign t b) is all_b)
+
+    add_range : InRange ty (is_signed ty) (a +ℤ b)
+    add_range = by_sign (a +ℤ b) λ signed is. go signed a b (of signed is)
+      where
+        go : (signed : Bool) (a b : ℤ)
+            → OfSign signed a × OfSign signed b
+            → cond signed
+                (magnitude (a +ℤ b) ≤ 2 ^ 126)
+                ((m : ℕ) × (a +ℤ b ≡ pos m) × (m < 2 ^ 128))
+        go true a b it = omega (sum_size a b, Saturation.size a it.0, Saturation.size b it.1)
+        go false (pos m) (pos n) it = (m + n, refl, omega (it.0.0, it.1.0))
+        go false (negsuc _) _ it = absurd (omega it.0.1)
+        go false _ (negsuc _) it = absurd (omega it.1.1)
+
+    sub_range : InRange ty true (a -ℤ b)
+    sub_range =
+        signed_in_range ty true short (a -ℤ b)
+          (omega (sum_size a (neg_ℤ b), negated_size b, sign_size (is_signed ty) a all_a,
+            sign_size (is_signed ty) b all_b))
+          (always (is_signed ty))
+
+    mul_range : InRange ty (is_signed ty) (a *ℤ b)
+    mul_range = by_sign (a *ℤ b) λ signed is. go signed a b (of signed is)
+      where
+        go : (signed : Bool) (a b : ℤ)
+            → OfSign signed a × OfSign signed b
+            → cond signed
+                (magnitude (a *ℤ b) ≤ 2 ^ 126)
+                ((m : ℕ) × (a *ℤ b ≡ pos m) × (m < 2 ^ 128))
+        go true a b it = Saturation.product_small a b it.0 it.1
+        go false (pos m) (pos n) it =
+            let below : m * n ≤ (2 ^ 64 - 1) * (2 ^ 64 - 1) =
+              let one : m ≤ 2 ^ 64 - 1 = omega it.0.0 in
+              let other : n ≤ 2 ^ 64 - 1 = omega it.1.0 in native.Nat.mul-le-mul one other in
+            (m * n, refl, omega below)
+        go false (negsuc _) _ it = absurd (omega it.0.1)
+        go false _ (negsuc _) it = absurd (omega it.1.1)
+
+    div_range : InRange ty (is_signed ty) (a /ℤ b)
+    div_range = by_sign (a /ℤ b) λ signed is. go signed a b (of signed is)
+      where
+        go : (signed : Bool) (a b : ℤ)
+            → OfSign signed a × OfSign signed b
+            → cond signed
+                (magnitude (a /ℤ b) ≤ 2 ^ 126)
+                ((m : ℕ) × (a /ℤ b ≡ pos m) × (m < 2 ^ 128))
+        go true a b it = omega (smaller a b, Saturation.size a it.0)
+        go false (pos m) (pos n) it = (m / n, refl, omega (it.0.0, native.Nat.div-le_self m n))
+        go false (negsuc _) _ it = absurd (omega it.0.1)
+        go false _ (negsuc _) it = absurd (omega it.1.1)
+
+-- A number that is far from the limits, whatever the signs
+small_natural : (ty : IntTy) (may : Bool) (n : ℕ) → n ≤ 2 ^ 64 → InRange ty may (pos n)
+small_natural ty may n small = record {
+  above = omega small;
+  below = omega;
+  with_sign = go (is_signed ty || may);
+}
+  where
+    go : (b : Bool) → cond b (n < 2 ^ 127) (negative_part (pos n) ≡ 0)
+    go true = omega small
+    go false = refl
+
+-- The code of a saturating operator
+abbrev pub whole : (ty : IntTy) (may : Bool) → List Instruction → List Instruction
+whole ty may exactly = unextend ty ++ (exactly ++ Code.clamp ty may)
+
+mod _ (ty : IntTy) (short : is_short ty ≡ true) (a b : ℤ) (fits_a : fits ty a ≡ true)
+    (fits_b : fits ty b ≡ true) (s : Core) (is_x : read T0 s ≡ wide ty (to_bits ty a))
+    (is_y : read T1 s ≡ wide ty (to_bits ty b)) where
+  whole_result : (may : Bool) (code : List Instruction) (n : ℤ)
+      → Exactly code (finish (unextend ty) s) n
+      → InRange ty may n
+      → read T0 (finish (whole ty may code) s) ≡ word_of (int ty (clamp ty n))
+  whole_result may code n pair range =
+      ap (read T0) (
+        finish_both (unextend ty) (code ++ Code.clamp ty may) s
+        ∙ finish_both code (Code.clamp ty may) (finish (unextend ty) s))
+      ∙ clamped ty may n (finish code (finish (unextend ty) s)) short pair range
+
+  loaded :
+      (read T0 (finish (unextend ty) s) ≡ modulo a (2 ^ 64))
+      × (read T1 (finish (unextend ty) s) ≡ modulo b (2 ^ 64))
+  loaded = unextended ty a b s short fits_a fits_b is_x is_y
+
+  pub add_result :
+      read T0 (finish (whole ty (is_signed ty) (add_exactly (is_signed ty))) s)
+      ≡ word_of (int ty (clamp ty (a +ℤ b)))
+  add_result =
+      whole_result (is_signed ty) (add_exactly (is_signed ty)) (a +ℤ b)
+        (adds (finish (unextend ty) s) (is_signed ty) a b (of_sign ty a short fits_a)
+          (of_sign ty b short fits_b) loaded.0 loaded.1)
+        (add_range ty short a b (of_sign ty a short fits_a) (of_sign ty b short fits_b))
+
+  pub sub_result :
+      read T0 (finish (whole ty true (sub_exactly (is_signed ty))) s)
+      ≡ word_of (int ty (clamp ty (a -ℤ b)))
+  sub_result =
+      whole_result true (sub_exactly (is_signed ty)) (a -ℤ b)
+        (subtracts (finish (unextend ty) s) (is_signed ty) a b (of_sign ty a short fits_a)
+          (of_sign ty b short fits_b) loaded.0 loaded.1)
+        (sub_range ty short a b (of_sign ty a short fits_a) (of_sign ty b short fits_b))
+
+  pub mul_result :
+      read T0 (finish (whole ty (is_signed ty) (mul_exactly (is_signed ty))) s)
+      ≡ word_of (int ty (clamp ty (a *ℤ b)))
+  mul_result =
+      whole_result (is_signed ty) (mul_exactly (is_signed ty)) (a *ℤ b)
+        (multiplies (finish (unextend ty) s) (is_signed ty) a b (of_sign ty a short fits_a)
+          (of_sign ty b short fits_b) loaded.0 loaded.1)
+        (mul_range ty short a b (of_sign ty a short fits_a) (of_sign ty b short fits_b))
+
+  pub div_result :
+      eqb_ℤ b (pos 0) ≡ false
+      → read T0 (finish (whole ty (is_signed ty) (div_exactly (is_signed ty))) s)
+        ≡ word_of (int ty (clamp ty (a /ℤ b)))
+  div_result nonzero =
+      whole_result (is_signed ty) (div_exactly (is_signed ty)) (a /ℤ b)
+        (divides (finish (unextend ty) s) (is_signed ty) a b (of_sign ty a short fits_a)
+          (of_sign ty b short fits_b) loaded.0 loaded.1 nonzero)
+        (div_range ty short a b (of_sign ty a short fits_a) (of_sign ty b short fits_b))
+
+pub whole_is_plain : (ty : IntTy) (may : Bool) (code : List Instruction)
+    → are_plain code ≡ true
+    → are_plain (whole ty may code) ≡ true
+whole_is_plain ty may code is =
+    plain_both (unextend ty) (code ++ Code.clamp ty may) (unextend_is_plain ty)
+      (plain_both code (Code.clamp ty may) is (clamp_is_plain ty may))
+
+pub cast_is_plain : (from to : IntTy)
+    → are_plain (unextend from ++ (extend (is_signed from) T2 T0 ∷ Code.clamp to (is_signed from)))
+      ≡ true
+cast_is_plain from to =
+    plain_both (unextend from) (extend (is_signed from) T2 T0 ∷ Code.clamp to (is_signed from))
+      (unextend_is_plain from) (go (is_signed from))
+  where
+    go : (signed : Bool)
+        → is_plain (extend signed T2 T0) && are_plain (Code.clamp to (is_signed from)) ≡ true
+    go true = clamp_is_plain to (is_signed from)
+    go false = clamp_is_plain to (is_signed from)
+
+pub add_is_plain : (signed : Bool) → are_plain (add_exactly signed) ≡ true
+add_is_plain true = refl
+add_is_plain false = refl
+
+pub sub_is_plain : (signed : Bool) → are_plain (sub_exactly signed) ≡ true
+sub_is_plain true = refl
+sub_is_plain false = refl
+
+pub mul_is_plain : (signed : Bool) → are_plain (mul_exactly signed) ≡ true
+mul_is_plain true = refl
+mul_is_plain false = refl
+
+pub div_is_plain : (signed : Bool) → are_plain (div_exactly signed) ≡ true
+div_is_plain true = refl
+div_is_plain false = refl
+
+mod _ (ty : IntTy) (short : is_short ty ≡ true) (a : ℤ) (fits_a : fits ty a ≡ true) (s : Core)
+    (is_x : read T0 s ≡ wide ty (to_bits ty a)) where
+  unfolding iop_value sop_value rop_value sign_extend add_bits sub_bits
+
+  pub cast_saturated : (to : IntTy)
+      → is_short to ≡ true
+      → read T0
+          (finish (unextend ty ++ (extend (is_signed ty) T2 T0 ∷ Code.clamp to (is_signed ty))) s)
+        ≡ word_of (int to (clamp to a))
+  cast_saturated to short_to =
+      ap (read T0)
+        (finish_both (unextend ty) (extend (is_signed ty) T2 T0 ∷ Code.clamp to (is_signed ty)) s)
+      ∙ clamped to (is_signed ty) a
+          (execute (extend (is_signed ty) T2 T0) 0 (finish (unextend ty) s)) short_to
+          (pair (is_signed ty) a (of_sign ty a short fits_a) own_word)
+          (range (is_signed ty) a (of_sign ty a short fits_a))
+    where
+      own_word : read T0 (finish (unextend ty) s) ≡ modulo a (2 ^ 64)
+      own_word = first ty s ∙ ap (own ty) is_x ∙ own_is ty a short fits_a
+
+      pair : (signed : Bool) (n : ℤ)
+          → OfSign signed n
+          → read T0 (finish (unextend ty) s) ≡ modulo n (2 ^ 64)
+          → let after = execute (extend signed T2 T0) 0 (finish (unextend ty) s) in
+            IsPair (read T0 after) (read T2 after) n
+      pair true n it is = extends n (read T0 (finish (unextend ty) s)) it is
+      pair false (pos n) it is = extends_zero n (read T0 (finish (unextend ty) s)) it.0 is
+      pair false (negsuc n) it is = absurd (omega it.1)
+
+      range : (signed : Bool) (n : ℤ) → OfSign signed n → InRange to signed n
+      range true n it =
+          signed_in_range to true short_to n (omega (Saturation.size n it)) (always (is_signed to))
+      range false (pos n) it = small_natural to false n (omega it.0)
+      range false (negsuc n) it = absurd (omega it.1)
+
+  pub magnitude_saturated :
+      is_signed ty ≡ true
+      → read T0 (
+          finish
+            ([ Shift Srai T1 T0 63, Reg Xor T0 T0 T1, Reg Sub T0 T0 T1, OpImm Addi T2 Zero 0 ]
+              ++ Code.clamp ty false)
+            s)
+        ≡ word_of (int ty (clamp ty (pos (magnitude a))))
+  magnitude_saturated signs =
+      let code =
+        [ Shift Srai T1 T0 63, Reg Xor T0 T0 T1, Reg Sub T0 T0 T1, OpImm Addi T2 Zero 0 ] in
+      let it = signed_range ty a short signs fits_a in
+      let word = (signed_word ty a short signs fits_a).0 in
+      let less : magnitude a < 2 ^ 64 = omega (Saturation.size a it) in
+      let is : read T0 (finish code s) ≡ magnitude a % 2 ^ 64 =
+        absolute a (read T0 s) (is_x ∙ word) it.above it.below
+        ∙ sym (native.Nat.mod-eq_of_lt less) in
+      ap (read T0) (finish_both code (Code.clamp ty false) s)
+      ∙ clamped ty false (pos (magnitude a)) (finish code s) short
+          (extends_zero (magnitude a) (read T0 (finish code s)) less is)
+          (small_natural ty false (magnitude a) (omega less))

@@ -187,7 +187,7 @@ mod _ (image : Image) {over : ℕ} (mine : Range)
 
 -- `sp` and the registers that statements compute in
 abbrev pub is_scratch : (number : ℕ) → Bool
-is_scratch n = eqb n 2 || eqb n 5 || eqb n 6 || eqb n 7 || eqb n 10
+is_scratch n = eqb n 2 || eqb n 5 || eqb n 6 || eqb n 7 || eqb n 10 || eqb n 28 || eqb n 29
 
 -- The state inside a function that started at `start`, with a frame from `low` up to `top`
 pub record InFrame (start : Core) (low top : ℕ) (word : (local : ℕ) → Option ℕ) (s : Core)

@@ -276,11 +276,11 @@ product_bits n z c same =
     ap (λ x. Z.up (x Z.% of_nat (2 ^ 128))) same
     ∙ ap Z.up (Z.add-mul-mod_self_left (of_nat n) (of_nat (2 ^ 128)) c)
 
-negatives : (m n : ℕ) → neg_succ m Z.* neg_succ n ≡ of_nat (suc m * suc n)
+pub negatives : (m n : ℕ) → neg_succ m Z.* neg_succ n ≡ of_nat (suc m * suc n)
 unfolding Z.computes
 negatives m n = Z.diff-mul-diff 0 (suc m) 0 (suc n) ∙ Z.diff-eq _ _ (suc m * suc n) 0 omega
 
-left_negative : (m n : ℕ) → neg_succ m Z.* of_nat n ≡ Z.neg_of_nat (suc m * n)
+pub left_negative : (m n : ℕ) → neg_succ m Z.* of_nat n ≡ Z.neg_of_nat (suc m * n)
 unfolding Z.computes
 left_negative m n =
     Z.diff-mul-diff 0 (suc m) n 0
@@ -288,7 +288,7 @@ left_negative m n =
     ∙ Z.diff-eq-sub 0 (suc m * n)
     ∙ Z.zero-add _
 
-right_negative : (m n : ℕ) → of_nat m Z.* neg_succ n ≡ Z.neg_of_nat (m * suc n)
+pub right_negative : (m n : ℕ) → of_nat m Z.* neg_succ n ≡ Z.neg_of_nat (m * suc n)
 unfolding Z.computes
 right_negative m n =
     Z.diff-mul-diff m 0 0 (suc n)

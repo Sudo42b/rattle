@@ -1,0 +1,139 @@
+//! The code of saturating operators: the exact result as two words, `t2` over `t0`, and then the
+//! nearest number of the type.
+
+ghost { from Rattle.mir.specs.Meaning use int_ty_of };
+ghost { from Rattle.riscv_backend.specs.Emits use Emits };
+ghost { use Rattle.riscv_refinement.specs.Code };
+ghost { from std.Option use some };
+
+use crate::emit::emit;
+use crate::statement::{choose, narrow};
+use mir::IntTy;
+use riscv_assembler::Instruction::{Div, Multiply, OpImm, Reg, Shift};
+use riscv_assembler::Register::{T0, T1, T2, T3, T4, Zero};
+use riscv_assembler::{ImmOp, MulOp, Op, Register, ShiftOp};
+
+/// The numbers of `t0` and `t1`, for a `u32`, whose word is sign-extended.
+pub(crate) fn unextend(out: &mut Vec<u8>, own: IntTy)
+    ensures { Emits out.old (some (Code.unextend (int_ty_of own))) out.new }
+{
+    match own {
+        IntTy::U32 => {
+            emit(out, Shift(ShiftOp::Slli, T0, T0, 32));
+            emit(out, Shift(ShiftOp::Srli, T0, T0, 32));
+            emit(out, Shift(ShiftOp::Slli, T1, T1, 32));
+            emit(out, Shift(ShiftOp::Srli, T1, T1, 32));
+        }
+        _ => {}
+    }
+}
+
+/// The upper word of a word's number
+pub(crate) fn extend(out: &mut Vec<u8>, signed: bool, d: Register, from: Register)
+    ensures { Emits out.old (some [ Code.extend signed d from ]) out.new }
+{
+    let instruction = if signed {
+        Shift(ShiftOp::Srai, d, from, 63)
+    } else {
+        OpImm(ImmOp::Addi, d, Zero, 0)
+    };
+    emit(out, instruction);
+}
+
+pub(crate) fn add_exactly(out: &mut Vec<u8>, signed: bool)
+    ensures { Emits out.old (some (Code.add_exactly signed)) out.new }
+{
+    extend(out, signed, T2, T0);
+    extend(out, signed, T3, T1);
+    emit(out, Reg(Op::Add, T0, T0, T1));
+    emit(out, Reg(Op::Sltu, T1, T0, T1));
+    emit(out, Reg(Op::Add, T2, T2, T3));
+    emit(out, Reg(Op::Add, T2, T2, T1));
+}
+
+pub(crate) fn sub_exactly(out: &mut Vec<u8>, signed: bool)
+    ensures { Emits out.old (some (Code.sub_exactly signed)) out.new }
+{
+    extend(out, signed, T2, T0);
+    extend(out, signed, T3, T1);
+    emit(out, Reg(Op::Sltu, T4, T0, T1));
+    emit(out, Reg(Op::Sub, T0, T0, T1));
+    emit(out, Reg(Op::Sub, T2, T2, T3));
+    emit(out, Reg(Op::Sub, T2, T2, T4));
+}
+
+pub(crate) fn mul_exactly(out: &mut Vec<u8>, signed: bool)
+    ensures { Emits out.old (some (Code.mul_exactly signed)) out.new }
+{
+    let high = if signed { MulOp::Mulh } else { MulOp::Mulhu };
+    emit(out, Multiply(high, T2, T0, T1));
+    emit(out, Multiply(MulOp::Mul, T0, T0, T1));
+}
+
+pub(crate) fn div_exactly(out: &mut Vec<u8>, signed: bool)
+    ensures { Emits out.old (some (Code.div_exactly signed)) out.new }
+{
+    if signed {
+        emit(out, Reg(Op::Slt, T2, T0, Zero));
+        emit(out, Reg(Op::Slt, T3, T1, Zero));
+        emit(out, Reg(Op::Xor, T2, T2, T3));
+        emit(out, Div(false, T0, T0, T1));
+        emit(out, Reg(Op::Slt, T3, T0, Zero));
+        emit(out, Reg(Op::And, T2, T2, T3));
+        emit(out, Reg(Op::Sub, T2, Zero, T2));
+    } else {
+        emit(out, Div(true, T0, T0, T1));
+        emit(out, OpImm(ImmOp::Addi, T2, Zero, 0));
+    }
+}
+
+/// The end of the type's range that is on the side of the exact result, to `t1`
+fn nearest_end(out: &mut Vec<u8>, own: IntTy, may_be_negative: bool)
+    ensures { Emits out.old (some (Code.nearest_end (int_ty_of own) may_be_negative)) out.new }
+{
+    emit(out, OpImm(ImmOp::Addi, T1, Zero, 4095));
+    if own.is_signed() {
+        emit(
+            out,
+            Shift(ShiftOp::Srli, T1, T1, 65u32.saturating_sub(own.width())),
+        );
+        emit(out, Shift(ShiftOp::Srai, T3, T2, 63));
+        emit(out, Reg(Op::Xor, T1, T1, T3));
+    } else {
+        emit(
+            out,
+            Shift(ShiftOp::Srli, T1, T1, 64u32.saturating_sub(own.width())),
+        );
+        if may_be_negative {
+            emit(out, Shift(ShiftOp::Srai, T3, T2, 63));
+            emit(out, OpImm(ImmOp::Xori, T3, T3, 4095));
+            emit(out, Reg(Op::And, T1, T1, T3));
+        }
+    }
+}
+
+/// Whether the exact result is out of range, to `t2`
+fn is_outside(out: &mut Vec<u8>, own: IntTy)
+    ensures { Emits out.old (some (Code.is_outside (int_ty_of own))) out.new }
+{
+    let signed = own.is_signed();
+    let unused = 64u32.saturating_sub(own.width());
+    emit(out, Shift(ShiftOp::Slli, T3, T0, unused));
+    let back = if signed { ShiftOp::Srai } else { ShiftOp::Srli };
+    emit(out, Shift(back, T3, T3, unused));
+    emit(out, Reg(Op::Sub, T3, T3, T0));
+    emit(out, Reg(Op::Sltu, T3, Zero, T3));
+    extend(out, signed, T4, T0);
+    emit(out, Reg(Op::Sub, T2, T2, T4));
+    emit(out, Reg(Op::Sltu, T2, Zero, T2));
+    emit(out, Reg(Op::Or, T2, T2, T3));
+}
+
+pub(crate) fn clamp(out: &mut Vec<u8>, own: IntTy, may_be_negative: bool)
+    ensures { Emits out.old (some (Code.clamp (int_ty_of own) may_be_negative)) out.new }
+{
+    nearest_end(out, own, may_be_negative);
+    is_outside(out, own);
+    choose(out);
+    narrow(out, own);
+}

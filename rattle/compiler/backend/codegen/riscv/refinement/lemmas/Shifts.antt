@@ -231,7 +231,7 @@ negates ty a short = (omega,
       ∙ sym (modulo-neg (2 ^ width ty) (native.Bits.two-pow-pos (width ty)) a))
 
 -- A signed word with all its bits flipped if it is negative, less that mask
-absolute : (a : ℤ) (x : ℕ)
+pub absolute : (a : ℤ) (x : ℕ)
     → x ≡ modulo a (2 ^ 64)
     → positive_part a < 2 ^ 63
     → negative_part a ≤ 2 ^ 63
@@ -248,7 +248,7 @@ absolute (negsuc n) x is _ below =
       Words.arith 63 x omega omega ∙ grind only (word, below) in
     rw (mask, flips x omega) omega
 
-signed_word : (ty : IntTy) (a : ℤ)
+pub signed_word : (ty : IntTy) (a : ℤ)
     → is_short ty ≡ true
     → is_signed ty ≡ true
     → fits ty a ≡ true

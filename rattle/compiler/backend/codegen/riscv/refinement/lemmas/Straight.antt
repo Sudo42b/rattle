@@ -7,7 +7,7 @@
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌
 from Rattle.riscv_assembler.specs.Encoding use number
 from Rattle.riscv_assembler.specs.Instructions use
-    Addiw, Div, Divw, Instruction, OpImm, Reg, RegWord, Register, Rem, Remw, Shift
+    Addiw, Div, Divw, Instruction, Multiply, OpImm, Reg, RegWord, Register, Rem, Remw, Shift
 from Rattle.riscv_assembler.specs.Machine use CanExecute, Core, access_of, destination, execute
 from Rattle.riscv_refinement.specs.Lemmas.Runs use
     HasRest, HasRoom, InFrame, Runs, StaysIn, goes_on, is_scratch, sets
@@ -34,6 +34,7 @@ is_plain (Rem _ d _ _) = is_free d
 is_plain (Divw _ d _ _) = is_free d
 is_plain (Remw _ d _ _) = is_free d
 is_plain (Addiw d _ _) = is_free d
+is_plain (Multiply _ d _ _) = is_free d
 is_plain _ = false
 
 abbrev pub are_plain : List Instruction → Bool
@@ -107,6 +108,13 @@ mod _ {start : Core} {low top : ℕ} {word : ℕ → Option ℕ} where
     frame = (sets d _ is frame).0;
   }
   plain mine (Remw _ d _ _) here s is frame = record {
+    can = tt;
+    goes_on = refl;
+    stays = tt;
+    is_same = refl;
+    frame = (sets d _ is frame).0;
+  }
+  plain mine (Multiply _ d _ _) here s is frame = record {
     can = tt;
     goes_on = refl;
     stays = tt;

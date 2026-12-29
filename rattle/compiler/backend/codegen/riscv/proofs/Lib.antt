@@ -14,7 +14,7 @@ use Rattle.riscv_backend.crate.needs {𝓁} as goal
 from Rattle.riscv_backend.specs.Emits use Emits, bytes_of
 from Rattle.riscv_backend.specs.Lemmas.Emits use
     binary_code, both, cast_code, function_code, is_argument, is_number, is_scalar, known_code,
-    no_generics, nothing, on_bool, on_some, one, some-same, store_more, unary_code
+    no_generics, nothing, on_bool, on_some, one, saturating_code, some-same, store_more, unary_code
 from Rattle.riscv_backend.specs.Lemmas.Puts use
     all_arms, arms_before, arms_before_last, before_last, element_of_map, fits_if_wide, from_end,
     joins_last, puts_arm, puts_block, puts_both, puts_cond, puts_key, puts_loop, puts_piece,
@@ -23,7 +23,7 @@ from Rattle.riscv_backend.specs.Puts use Puts, before, joined
 from Rattle.riscv_backend.types use ending-Ending as Ending
 from Rattle.riscv_refinement.specs.Code use
     an_int, code_body, cross, frame_size, has_code, jump, load_operand, scalar_of, store_home,
-    store_parameters
+    store_parameters, unextend
 from RattleLanguage.Options use all
 from RattleLanguage.Syntax use arm, local_types, otherwise, ◌⨾◌
 from RattleLanguage.Value use width
@@ -136,7 +136,8 @@ statement-operate-returns-2 known = elim known.after-match-op.branch [
   | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way))))))))))))) ↦
       elim way.in-Strict-op-4.is [
         | inl it ↦ rw (way.in-Rem.is, it.is) way.leave_rest.ensures.value
-        | inr it ↦ rw (way.in-Rem.is, it.is) way.leave_rest.ensures.value
+        | inr (inl it) ↦ rw (way.in-Rem.is, it.is) way.leave_rest.ensures.value
+        | inr (inr it) ↦ rw (way.in-Rem.is, it.is) way.leave_rest.ensures.value
       ]
   | inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl way)))))))))))))) ↦
       rw (way.in-Min.is, way.in-Strict-op-5.is)
@@ -181,6 +182,154 @@ statement-operate-returns-2 known = elim known.after-match-op.branch [
           way.emit-in-ThreeWay.ensures.value)
 ]
 
+pub saturation-unextend-returns : goal.saturation-unextend-returns-goal
+saturation-unextend-returns known = elim known.match-own.branch [
+  | inl way ↦ rw way.in-U32.is (
+      both
+        (both (both way.emit.ensures.value way.emit-in-U32.ensures.value)
+          way.emit-in-U32-2.ensures.value)
+        way.emit-in-U32-3.ensures.value)
+  | inr way ↦
+      let same : unextend (int_ty_of known.args.own) ≡ [] = grind_qf only way.in_default.is in
+      rw same (nothing _ _ way.end-out)
+]
+
+pub saturation-add_exactly-returns : goal.saturation-add_exactly-returns-goal
+saturation-add_exactly-returns known =
+    both
+      (both
+        (both
+          (both (both known.extend.ensures.value known.extend-2.ensures.value)
+            known.emit.ensures.value)
+          known.emit-2.ensures.value)
+        known.emit-3.ensures.value)
+      known.emit-4.ensures.value
+
+pub saturation-sub_exactly-returns : goal.saturation-sub_exactly-returns-goal
+saturation-sub_exactly-returns known =
+    both
+      (both
+        (both
+          (both (both known.extend.ensures.value known.extend-2.ensures.value)
+            known.emit.ensures.value)
+          known.emit-2.ensures.value)
+        known.emit-3.ensures.value)
+      known.emit-4.ensures.value
+
+pub saturation-mul_exactly-returns : goal.saturation-mul_exactly-returns-goal
+saturation-mul_exactly-returns known =
+    let code = both known.emit.ensures.value known.emit-2.ensures.value in
+    elim known.if-signed.branch [
+      | inl way ↦ rw way.if-signed.is (rw way.high-is at code)
+      | inr way ↦ rw way.if-signed.is (rw way.high-is at code)
+    ]
+
+pub saturation-div_exactly-returns : goal.saturation-div_exactly-returns-goal
+saturation-div_exactly-returns known = elim known.if-signed.branch [
+  | inl way ↦ rw way.if-signed.is (
+      both
+        (both
+          (both
+            (both
+              (both (both way.emit.ensures.value way.emit-then-signed.ensures.value)
+                way.emit-then-signed-2.ensures.value)
+              way.emit-then-signed-3.ensures.value)
+            way.emit-then-signed-4.ensures.value)
+          way.emit-then-signed-5.ensures.value)
+        way.emit-then-signed-6.ensures.value)
+  | inr way ↦
+      rw way.if-signed.is
+        (both way.emit-else-signed.ensures.value way.emit-else-signed-2.ensures.value)
+]
+
+pub saturation-nearest_end-returns : goal.saturation-nearest_end-returns-goal
+saturation-nearest_end-returns known = elim known.if-is_signed.branch [
+  | inl way ↦
+      let is_wide : way.saturating_sub.result ≡ 65 - width (int_ty_of known.args.own) =
+        way.saturating_sub.ensures.value ∙ ap (λ n. 65 - n) way.width.ensures.value in
+      rw (sym known.is_signed.ensures.value ∙ way.if-is_signed.is) (
+        rw is_wide at (
+          both
+            (both (both known.emit.ensures.value way.emit-then-is_signed.ensures.value)
+              way.emit-then-is_signed-2.ensures.value)
+            way.emit-then-is_signed-3.ensures.value))
+  | inr way ↦
+      let is_wide : way.saturating_sub-else-is_signed.result ≡ 64
+            - width (int_ty_of known.args.own) =
+        way.saturating_sub-else-is_signed.ensures.value
+        ∙ ap (λ n. 64 - n) way.width-else-is_signed.ensures.value in
+      let first = both known.emit.ensures.value way.emit-else-is_signed.ensures.value in
+      elim way.if-may_be_negative.branch [
+        | inl it ↦
+            rw (sym known.is_signed.ensures.value ∙ way.if-is_signed.is, it.if-may_be_negative.is)
+              (rw is_wide at (
+                both
+                  (both (both first it.emit-then-may_be_negative.ensures.value)
+                    it.emit-then-may_be_negative-2.ensures.value)
+                  it.emit-then-may_be_negative-3.ensures.value))
+        | inr it ↦
+            rw (sym known.is_signed.ensures.value ∙ way.if-is_signed.is, it.if-may_be_negative.is,
+                it.end-out)
+              (rw is_wide at first)
+      ]
+]
+
+pub saturation-is_outside-returns : goal.saturation-is_outside-returns-goal
+saturation-is_outside-returns known =
+    let is_wide : known.saturating_sub-unused.result ≡ 64 - width (int_ty_of known.args.own) =
+      known.saturating_sub-unused.ensures.value ∙ ap (λ n. 64 - n) known.width.ensures.value in
+    let is_signed_ty = sym known.is_signed-signed.ensures.value in
+    let code =
+      both
+        (both
+          (both
+            (both
+              (both
+                (both (both known.emit.ensures.value known.emit-2.ensures.value)
+                  known.emit-3.ensures.value)
+                known.emit-4.ensures.value)
+              known.extend.ensures.value)
+            known.emit-5.ensures.value)
+          known.emit-6.ensures.value)
+        known.emit-7.ensures.value in
+    elim known.if-signed.branch [
+      | inl way ↦
+          rw (is_signed_ty ∙ way.if-signed.is) (rw (is_wide, way.back-is, way.if-signed.is) at code)
+      | inr way ↦
+          rw (is_signed_ty ∙ way.if-signed.is) (rw (is_wide, way.back-is, way.if-signed.is) at code)
+    ]
+
+pub saturation-clamp-returns : goal.saturation-clamp-returns-goal
+saturation-clamp-returns known = both known.nearest_end.ensures.value (
+    both known.is_outside.ensures.value
+      (both known.choose.ensures.value known.narrow.ensures.value))
+
+pub statement-saturate-returns-2 : goal.statement-saturate-returns-2-goal
+statement-saturate-returns-2 known =
+    let signs = known.is_signed-signed.ensures.value in
+    elim known.after-match-op.branch [
+      | inl way ↦
+          rw (way.in-Add.is, way.in-Saturating.is)
+            (rw signs at (
+              both way.unextend.ensures.value
+                (both way.add_exactly.ensures.value way.clamp.ensures.value)))
+      | inr (inl way) ↦
+          rw (way.in-Sub.is, way.in-Saturating-op.is)
+            (rw signs at (
+              both way.unextend-in-Saturating.ensures.value
+                (both way.sub_exactly.ensures.value way.clamp-in-Saturating.ensures.value)))
+      | inr (inr (inl way)) ↦
+          rw (way.in-Mul.is, way.in-Saturating-op-2.is)
+            (rw signs at (
+              both way.unextend-in-Saturating-2.ensures.value
+                (both way.mul_exactly.ensures.value way.clamp-in-Saturating-2.ensures.value)))
+      | inr (inr (inr way)) ↦
+          rw (way.in-Div.is, way.in-Saturating-op-3.is)
+            (rw signs at (
+              both way.unextend-in-Saturating-3.ensures.value
+                (both way.div_exactly.ensures.value way.clamp-in-Saturating-3.ensures.value)))
+    ]
+
 pub statement-operate_on-returns : goal.statement-operate_on-returns-goal
 statement-operate_on-returns known = elim known.match-kind.branch [
   | inl way ↦ rw (way.value-is, way.in-Int.is) way.operate.ensures.value
@@ -199,7 +348,15 @@ statement-operate_alone-returns-2 known = elim known.after-match.branch [
   | inl way ↦ rw (way.in-Neg.is, way.in-Int.is) way.arithmetic.ensures.value
   | inr (inl way) ↦ rw (way.in-Not.is, way.in-Int-2.is) way.arithmetic-in-Int.ensures.value
   | inr (inr (inl way)) ↦ rw (way.in-Not.is, way.in-Bool-2.is) way.emit.ensures.value
-  | inr (inr (inr way)) ↦
+  | inr (inr (inr (inr way))) ↦
+      rw (way.in-Abs.is, way.in-Saturating.is, way.in-Int-4.is)
+        (both
+          (both
+            (both (both way.emit-in-Int-3.ensures.value way.emit-in-Int-4.ensures.value)
+              way.emit-in-Int-5.ensures.value)
+            way.emit-in-Int-6.ensures.value)
+          way.clamp.ensures.value)
+  | inr (inr (inr (inl way))) ↦
       let code =
         both (both way.emit-in-Int.ensures.value way.emit-in-Int-2.ensures.value)
           way.arithmetic-in-Int-2.ensures.value in
@@ -239,6 +396,17 @@ statement-convert-returns known =
             to_int loads (nothing _ _ way.end-out)
     ]
 
+pub statement-convert_saturating-returns : goal.statement-convert_saturating-returns-goal
+statement-convert_saturating-returns known =
+    saturating_code known.args.count _ _ _
+      (rw (known.in_ok-scalar_of.is, known.in-Int.is) at known.scalar_of.ensures.value)
+      (rw (known.in_ok-scalar_of-2.is, known.in-Int-scalar_of.is) at
+        known.scalar_of-2.ensures.value)
+      (rw known.in_ok-load_operand.is at known.load_operand.ensures.value)
+      (rw known.is_signed-signed.ensures.value at (
+        both known.unextend.ensures.value
+          (both known.extend.ensures.value known.clamp.ensures.value)))
+
 pub statement-compute-returns : goal.statement-compute-returns-goal
 statement-compute-returns known = elim known.after-match-value.branch [
   | inl way ↦ rw (way.value-is, way.in-Operand.is) way.load_operand.ensures.value
@@ -267,7 +435,9 @@ statement-compute-returns known = elim known.after-match-value.branch [
             rw (way.value-is, this.in-TruncatingCast.is)
               (rw (this.from-is, this.to-is, this.source-is) at way.convert.ensures.value)
       ]
-  | inr (inr (inr (inr way))) ↦ rw way.value-is tt
+  | inr (inr (inr (inr (inl way)))) ↦
+      rw (way.value-is, way.in-SaturatingCast.is) way.convert_saturating.ensures.value
+  | inr (inr (inr (inr (inr way)))) ↦ rw way.value-is tt
 ]
 
 pub function-store_parameters-loop-index-preserved :

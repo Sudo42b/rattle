@@ -12,13 +12,14 @@ from Rattle.riscv_backend.specs.Compiled use plan_of
 from Rattle.riscv_backend.specs.Emits use AreSupported, Emits, IsScalar, OnSome, bytes_of
 from Rattle.riscv_backend.types use statement-Scalar as Scalar
 from Rattle.riscv_refinement.specs.Code use
-    Code, Nest, Scalar as Kind, a_bool, code_body, code_of, code_rvalue, convert, frame_size,
-    has_code, load_operand, operate, operate_alone, operate_on, scalar_of, store_home,
-    store_parameters
+    Code, Nest, Scalar as Kind, a_bool, code_body, code_of, code_rvalue, convert,
+    convert_saturating, frame_size, has_code, load_operand, operate, operate_alone, operate_on,
+    scalar_of, store_home, store_parameters
 from Rattle.riscv_refinement.specs.Convention use word_register
 from RattleLanguage.Options use all
 from RattleLanguage.Syntax use
-    BinaryOp, Function, Generics, Operand, Term, Ty, UnaryOp, binary, cast, local_types, u8, unary
+    BinaryOp, Function, Generics, Operand, Term, Ty, UnaryOp, binary, cast, local_types,
+    saturating_cast, u8, unary
 from RattleTables.Requests use Needs
 from native.Bool use is_le, leb
 from native.List use get_elem?, length
@@ -123,6 +124,16 @@ mod _ (count : ℕ) where
       → Emits b (convert (some one) (some two)) c
       → Emits a (code_rvalue count (cast from to source)) c
   cast_code from to source is_from is_to first second =
+      rw (is_from, is_to, first.is_code, second.is_code)
+        (both (known_code first) (known_code second))
+
+  pub saturating_code : (from to : Ty) (source : Operand) {one two : Kind} {a b c : Bytes}
+      → scalar_of from ≡ some one
+      → scalar_of to ≡ some two
+      → Emits a (load_operand count T0 source) b
+      → Emits b (convert_saturating (some one) (some two)) c
+      → Emits a (code_rvalue count (saturating_cast from to source)) c
+  saturating_code from to source is_from is_to first second =
       rw (is_from, is_to, first.is_code, second.is_code)
         (both (known_code first) (known_code second))
 
