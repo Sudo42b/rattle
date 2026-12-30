@@ -34,9 +34,9 @@ from RattleLanguage.Syntax use
     abs, add, arm, assign, binary, bit_and, bit_nand, bit_or, bit_xor, block, cast, constant, copy,
     count_ones, div, eq, exit, float, ge, gt, i128, i16, i32, i64, i8, int, isize, le,
     leading_zeros, local_types, loop, lt, max, maybe_nan, min, mul, ne, neg, operand, otherwise,
-    rem, return, rotate_left, rotate_right, saturating, saturating_cast, shl, shr, skip, strict,
-    sub, switch, three_way, trailing_zeros, truncating_cast, u128, u16, u32, u64, u8, unary,
-    unreachable, usize, wrapping, ◌⨾◌
+    rem, return, reverse_bits, rotate_left, rotate_right, saturating, saturating_cast, shl, shr,
+    skip, strict, sub, swap_bytes, switch, three_way, trailing_zeros, truncating_cast, u128, u16,
+    u32, u64, u8, unary, unreachable, usize, wrapping, ◌⨾◌
 from RattleLanguage.Types use scalar
 from RattleLanguage.Value use is_signed, width
 from RattleTables.Requests use Needs
@@ -307,6 +307,21 @@ abbrev pub count_trailing : IntTy → List Instruction
 count_trailing ty =
     [ OpImm Addi T1 T0 4095, OpImm Xori T0 T0 4095, Reg And T0 T0 T1 ] ++ (clear ty ++ add_ones)
 
+-- Swaps the digits of `size` bits in pairs.
+abbrev pub swap_halves : (size : ℕ) → List Instruction
+swap_halves size = load_mask size ++ [ Shift Srli T2 T0 size, Reg And T0 T0 T1, Reg And T2 T2 T1,
+    Shift Slli T0 T0 size, Reg Or T0 T0 T2 ]
+
+abbrev pub swap_bytes_of_word : List Instruction
+swap_bytes_of_word = swap_halves 8 ++ (swap_halves 16 ++ swap_halves 32)
+
+abbrev pub reverse_word : List Instruction
+reverse_word = swap_halves 1 ++ (swap_halves 2 ++ (swap_halves 4 ++ swap_bytes_of_word))
+
+-- What was at the bottom of the word is at the top now.
+abbrev pub take_top : IntTy → List Instruction
+take_top ty = Shift Srli T0 T0 (64 - width ty) ∷ narrow ty
+
 abbrev pub operate_alone : UnaryOp → Option Scalar → Code
 operate_alone neg (some (an_int ty)) = some (Reg Sub T0 Zero T0 ∷ narrow ty)
 operate_alone UnaryOp.not (some (an_int ty)) = some (flip ∷ narrow ty)
@@ -321,6 +336,8 @@ operate_alone (abs saturating) (some (an_int ty)) = some (
 operate_alone count_ones (some (an_int ty)) = some (clear ty ++ add_ones)
 operate_alone leading_zeros (some (an_int ty)) = some (count_leading ty)
 operate_alone trailing_zeros (some (an_int ty)) = some (count_trailing ty)
+operate_alone swap_bytes (some (an_int ty)) = some (swap_bytes_of_word ++ take_top ty)
+operate_alone reverse_bits (some (an_int ty)) = some (reverse_word ++ take_top ty)
 operate_alone _ _ = Never
 
 -- A wider type needs the number of a `u32`, whose word is sign-extended.

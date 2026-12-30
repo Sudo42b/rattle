@@ -1,0 +1,63 @@
+//! The code that reverses the bytes or the bits of an integer. It swaps the digits of a word in
+//! pairs, and takes the type's part down from the top.
+
+ghost { from Rattle.mir.specs.Meaning use int_ty_of, unary_op_of };
+ghost { from Rattle.riscv_backend.specs.Emits use Emits, OnSome };
+ghost { use Rattle.riscv_refinement.specs.Code };
+ghost { from std.Option use some };
+
+use crate::counting::load_mask;
+use crate::emit::emit;
+use crate::statement::narrow;
+use mir::{IntTy, UnaryOp};
+use riscv_assembler::Instruction::{Reg, Shift};
+use riscv_assembler::Register::{T0, T1, T2};
+use riscv_assembler::{Op, ShiftOp};
+
+/// Swaps the digits of `size` bits in pairs.
+fn swap_halves(out: &mut Vec<u8>, size: u32)
+    requires { size < 64 }
+    ensures { Emits out.old (some (Code.swap_halves size)) out.new }
+{
+    load_mask(out, size);
+    emit(out, Shift(ShiftOp::Srli, T2, T0, size));
+    emit(out, Reg(Op::And, T0, T0, T1));
+    emit(out, Reg(Op::And, T2, T2, T1));
+    emit(out, Shift(ShiftOp::Slli, T0, T0, size));
+    emit(out, Reg(Op::Or, T0, T0, T2));
+}
+
+fn swap_bytes_of_word(out: &mut Vec<u8>)
+    ensures { Emits out.old (some Code.swap_bytes_of_word) out.new }
+{
+    swap_halves(out, 8);
+    swap_halves(out, 16);
+    swap_halves(out, 32);
+}
+
+fn reverse_word(out: &mut Vec<u8>)
+    ensures { Emits out.old (some Code.reverse_word) out.new }
+{
+    swap_halves(out, 1);
+    swap_halves(out, 2);
+    swap_halves(out, 4);
+    swap_bytes_of_word(out);
+}
+
+pub(crate) fn reverse(out: &mut Vec<u8>, op: UnaryOp, own: IntTy) -> Option<()>
+    ensures {
+        OnSome result
+          (Emits out.old (Code.operate_alone (unary_op_of op) (some (Code.an_int (int_ty_of own))))
+            out.new)
+    }
+{
+    match op {
+        UnaryOp::SwapBytes => swap_bytes_of_word(out),
+        UnaryOp::ReverseBits => reverse_word(out),
+        _ => return None,
+    }
+    let unused = 64u32.saturating_sub(own.width());
+    emit(out, Shift(ShiftOp::Srli, T0, T0, unused));
+    narrow(out, own);
+    Some(())
+}

@@ -12,7 +12,8 @@ use Rattle.riscv_refinement.specs.Code
 from Rattle.riscv_refinement.specs.Code use
     Code, Scalar, a_bool, a_float, add_ones, an_int, clear, code_rvalue, convert,
     convert_saturating, count_leading, count_trailing, cross, extend, flip, has_code, load_constant,
-    load_home, load_operand, narrow, operate, operate_alone, operate_on, scalar_of, unextend
+    load_home, load_operand, narrow, operate, operate_alone, operate_on, reverse_word, scalar_of,
+    swap_bytes_of_word, take_top, unextend
 from Rattle.riscv_refinement.specs.Convention use widened
 from Rattle.riscv_refinement.specs.Lemmas.Counting use
     count_fits, is_above, leading_is_plain, leading_result, ones_are_plain, ones_result,
@@ -22,6 +23,8 @@ from Rattle.riscv_refinement.specs.Lemmas.Operators use operates, shifts_by
 from Rattle.riscv_refinement.specs.Lemmas.Results use
     bool_number, bool_result, cast_is_plain, cast_result, flipped_result, magnitude_result,
     narrow_is_plain, negated_result, not_result
+from Rattle.riscv_refinement.specs.Lemmas.Reversing use
+    bits_are_plain, bits_result, bytes_are_plain, bytes_result, fits_places
 from Rattle.riscv_refinement.specs.Lemmas.Runs use
     HasRest, HasRoom, InFrame, IsScratch, Runs, loads_constant, loads_home, with_word
 use Rattle.riscv_refinement.specs.Lemmas.Saturated
@@ -38,7 +41,7 @@ from RattleDenotation.Expressions use
 from RattleDenotation.Tables use late_method
 from RattleFunction.Processor use Image
 from RattleIntegers.Integer use magnitude, neg_ℤ, pos, ℤ
-from RattleLanguage.Bits use bit_at, count_places
+from RattleLanguage.Bits use bit_at, bits_reversed, bytes_swapped, count_places
 from RattleLanguage.Bytes use range
 from RattleLanguage.Operators use
     binary_mode, binary_value, bool_binary, cast_value, clamp, exact, int_binary, int_result,
@@ -49,8 +52,8 @@ from RattleLanguage.Proofs.Value use
     eq_of_eqb_IntTy, eqb_IntTy_refl, fits-from_bits, to_bits-from_bits, to_bits-lt
 from RattleLanguage.Syntax use
     BinaryOp, IntTy, Local, Operand, Rvalue, Ty, UnaryOp, abs, assign, binary, cast, constant, copy,
-    count_ones, leading_zeros, neg, operand, saturating, saturating_cast, strict, trailing_zeros,
-    truncating_cast, unary, wrapping
+    count_ones, leading_zeros, neg, operand, reverse_bits, saturating, saturating_cast, strict,
+    swap_bytes, trailing_zeros, truncating_cast, unary, wrapping
 from RattleLanguage.Target use Target, bits64
 from RattleLanguage.Types use Concrete, scalar
 from RattleLanguage.Value use
@@ -520,6 +523,15 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
           (count_trailing ty) code _ refl
           (is_int _ short (count_fits ty (width ty) test short refl)) (trailing_is_plain ty) is_code
           λ s in_t0. trailing_result ty short a s in_t0)
+  alone swap_bytes _ _ code (is_int {ty} a short fits_a) is_code = inr (
+      becomes (int ty a) (int ty (from_bits ty (bytes_swapped (width ty) (to_bits ty a))))
+        (an_int ty) (swap_bytes_of_word ++ take_top ty) code _ refl
+        (is_int _ short (fits_places ty _)) (bytes_are_plain ty) is_code
+        λ s in_t0. bytes_result ty short a s in_t0)
+  alone reverse_bits _ _ code (is_int {ty} a short fits_a) is_code = inr (
+      becomes (int ty a) (int ty (from_bits ty (bits_reversed (width ty) (to_bits ty a))))
+        (an_int ty) (reverse_word ++ take_top ty) code _ refl (is_int _ short (fits_places ty _))
+        (bits_are_plain ty) is_code λ s in_t0. bits_result ty short a s in_t0)
   alone {locals} (abs strict) _ _ code (is_int {ty} a short fits_a) is_code =
       by_sign (is_signed ty) refl
     where

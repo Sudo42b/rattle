@@ -1,0 +1,315 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The bytes or the bits of a word are reversed by swapping its digits in pairs.
+
+use Prim.Native.Nat as N
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.riscv_assembler.specs.Instructions use Instruction, Shift, Srli, T0
+from Rattle.riscv_assembler.specs.Machine use Core, execute, read
+from Rattle.riscv_refinement.specs.Code use
+    narrow, reverse_word, swap_bytes_of_word, swap_halves, take_top
+from Rattle.riscv_refinement.specs.Lemmas.Counting use Makes, both_make, mask_of
+from Rattle.riscv_refinement.specs.Lemmas.Results use finish_both, narrows_to
+from Rattle.riscv_refinement.specs.Lemmas.Rotations use from_own_bits
+from Rattle.riscv_refinement.specs.Lemmas.Shifts use width_small
+from Rattle.riscv_refinement.specs.Lemmas.Straight use are_plain, finish
+use Rattle.riscv_refinement.specs.Lemmas.Words
+from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, wide, word_of
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bits use bit_at, bits_reversed, bytes_swapped, from_places
+from RattleLanguage.Proofs.Value use fits-from_bits, to_bits-from_bits
+from RattleLanguage.Syntax use IntTy, i128, u128, u8
+from RattleLanguage.Value use fits, from_bits, int, to_bits, width
+from SailRV64.Bits use add_bits, shift_left, shift_right, sign_extend
+from SailRV64.Execute use iop_value, rop_value, sop_value
+use native.Bits
+from native.Bits use test_bit, test_bit_def, two-pow-pos
+from native.Bool use eqb, ltb
+from native.Decide use dec_lt
+use native.Nat
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, ◌++◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Places
+
+-- Whether a test holds for all places below one. It decides what is true of the few places of a word.
+abbrev below : (count : ℕ) (test : ℕ → Bool) → Bool
+below zero _ = true
+below (suc count) test = test count && below count test
+
+holds : (count : ℕ) (test : ℕ → Bool) (place : ℕ)
+    → below count test ≡ true
+    → place < count
+    → test place ≡ true
+holds zero _ _ _ never = absurd (omega only never)
+holds (suc count) test place all inside = elim (dec_lt place count) [
+  | yes less ↦ holds count test place (grind_qf only all) less
+  | no more ↦
+      let last : place ≡ count = omega only (more, inside) in ap test last ∙ grind_qf only all
+]
+
+-- Where the bit comes from that a swap leaves at a place
+abbrev source : (size place : ℕ) → ℕ
+source size place = cond (bit_at (mask_of size) place) (place + size) (place - size)
+
+abbrev swapped : (size x : ℕ) → ℕ
+swapped size x =
+    N.bit_or (shift_left 64 (N.bit_and x (mask_of size)) size)
+      (N.bit_and (shift_right x size) (mask_of size))
+
+-- The mask has one place of each pair.
+abbrev is_paired : (size place : ℕ) → Bool
+is_paired size place =
+    beq (bit_at (mask_of size) place) (ltb place size || not (bit_at (mask_of size) (place - size)))
+
+moved : (y size place : ℕ)
+    → test_bit (y * 2 ^ size) place ≡ (not (ltb place size) && test_bit y (place - size))
+moved y size place = native.Bits.test_bit-mul-two-pow size y place ∙ grind_qf only
+
+chosen : (here before low near up down : Bool)
+    → here ≡ (low || not before)
+    → near ≡ true
+    → ((near && (not low && (down && before))) || (up && here)) ≡ cond here up down
+chosen true true true near up down _ _ = grind_qf only
+chosen true false true near up down _ _ = grind_qf only
+chosen true false false near up down _ _ = grind_qf only
+chosen true true false _ _ _ never _ = absurd (cc only never)
+chosen false true false near up down _ is = grind_qf only is
+chosen false _ true _ _ _ never _ = absurd (cc only never)
+chosen false false false _ _ _ never _ = absurd (cc only never)
+
+chosen_place : (here : Bool) (x : ℕ → Bool) (size place : ℕ)
+    → cond here (x (size + place)) (x (place - size)) ≡ x (cond here (place + size) (place - size))
+chosen_place true x size place = ap x (omega only)
+chosen_place false x size place = refl
+
+same_when : (a b : Bool) → beq a b ≡ true → a ≡ b
+same_when true true _ = refl
+same_when false false _ = refl
+same_when true false never = absurd (cc only never)
+same_when false true never = absurd (cc only never)
+
+swaps : (size x place : ℕ)
+    → below 64 (is_paired size) ≡ true
+    → place < 64
+    → test_bit (swapped size x) place ≡ test_bit x (source size place)
+unfolding shift_left shift_right
+swaps size x place pairs inside =
+    let m = mask_of size in
+    let pair = holds 64 (is_paired size) place pairs inside in
+    native.Bits.test_bit-bit_or _ _ place
+    ∙ ap₂ (λ p q. p || q)
+        (native.Bits.test_bit-mod-two-pow 64 (N.bit_and x m * 2 ^ size) place
+          ∙ ap (λ b. ltb place 64 && b)
+              (moved (N.bit_and x m) size place
+                ∙ ap (λ b. not (ltb place size) && b)
+                    (native.Bits.test_bit-bit_and x m (place - size))))
+        (native.Bits.test_bit-bit_and (x / 2 ^ size) m place
+          ∙ ap (λ b. b && test_bit m place) (native.Bits.test_bit-div-two-pow size x place))
+    ∙ chosen (test_bit m place) (test_bit m (place - size)) (ltb place size) (ltb place 64)
+        (test_bit x (size + place)) (test_bit x (place - size))
+        (test_bit_def m place
+          ∙ same_when _ _ pair
+          ∙ ap (λ b. ltb place size || not b) (sym (test_bit_def m (place - size))))
+        (grind_qf only inside)
+    ∙ chosen_place (test_bit m place) (test_bit x) size place
+    ∙ ap (λ here. test_bit x (cond here (place + size) (place - size))) (test_bit_def m place)
+
+pairs_bits : below 64 (is_paired 1) ≡ true
+pairs_bits = refl
+
+-- Where the bits of a word come from when all pairs are swapped
+abbrev in_bytes : (place : ℕ) → ℕ
+in_bytes place = source 8 (source 16 (source 32 place))
+
+abbrev in_bits : (place : ℕ) → ℕ
+in_bits place = source 1 (source 2 (source 4 (in_bytes place)))
+
+checked_bytes : below 64 (λ place. eqb (in_bytes place) (56 - place / 8 * 8 + place % 8)) ≡ true
+checked_bytes = refl
+
+checked_bits : below 64 (λ place. eqb (in_bits place) (63 - place)) ≡ true
+checked_bits = refl
+
+inside_swap : (size place : ℕ)
+    → below 64 (λ it. ltb (source size it) 64) ≡ true
+    → place < 64
+    → source size place < 64
+inside_swap size place all inside =
+    let is = holds 64 (λ it. ltb (source size it) 64) place all inside in grind_qf only is
+
+abbrev byte_word : ℕ → ℕ
+byte_word x = swapped 32 (swapped 16 (swapped 8 x))
+
+abbrev bit_word : ℕ → ℕ
+bit_word x = byte_word (swapped 4 (swapped 2 (swapped 1 x)))
+
+bytes_from : (x place : ℕ) → place < 64 → test_bit (byte_word x) place ≡ test_bit x (in_bytes place)
+bytes_from x place inside =
+    let after = inside_swap 32 place refl inside in
+    let last = inside_swap 16 (source 32 place) refl after in
+    swaps 32 (swapped 16 (swapped 8 x)) place refl inside
+    ∙ swaps 16 (swapped 8 x) (source 32 place) refl after
+    ∙ swaps 8 x (source 16 (source 32 place)) refl last
+
+bits_from : (x place : ℕ) → place < 64 → test_bit (bit_word x) place ≡ test_bit x (in_bits place)
+bits_from x place inside =
+    let after = inside_swap 32 place refl inside in
+    let last = inside_swap 16 (source 32 place) refl after in
+    let start = inside_swap 8 (source 16 (source 32 place)) refl last in
+    let fourth = inside_swap 4 (in_bytes place) refl start in
+    let second = inside_swap 2 (source 4 (in_bytes place)) refl fourth in
+    bytes_from (swapped 4 (swapped 2 (swapped 1 x))) place inside
+    ∙ swaps 4 (swapped 2 (swapped 1 x)) (in_bytes place) refl start
+    ∙ swaps 2 (swapped 1 x) (source 4 (in_bytes place)) refl fourth
+    ∙ swaps 1 x (source 2 (source 4 (in_bytes place))) refl second
+
+small_bytes : (x : ℕ) → byte_word x < 2 ^ 64
+unfolding shift_left
+small_bytes x =
+    let y = swapped 16 (swapped 8 x) in
+    let m = mask_of 32 in
+    native.Bits.bit_or-lt-two-pow 64 _ (N.bit_and (shift_right y 32) m)
+      (native.Nat.mod-lt (N.bit_and y m * 2 ^ 32) (two-pow-pos 64))
+      (omega only (native.Bits.bit_and-le_right (shift_right y 32) m))
+
+-- A narrow type's bytes are at the top of the word.
+aligned : (own : IntTy) (place : ℕ)
+    → is_short own ≡ true
+    → place < width own
+    → let up = 64 - width own + place in
+      (width own - 8 - place / 8 * 8 + place % 8 < width own)
+      × (56 - up / 8 * 8 + up % 8 ≡ width own - 8 - place / 8 * 8 + place % 8)
+aligned u128 _ never _ = absurd (cc only never)
+aligned i128 _ never _ = absurd (cc only never)
+aligned _ place _ inside = (omega, omega)
+
+-- ## Code
+
+swap_steps : (s : Core)
+    → (read T0 (finish (swap_halves 1) s) ≡ swapped 1 (read T0 s))
+      × (read T0 (finish (swap_halves 2) s) ≡ swapped 2 (read T0 s))
+      × (read T0 (finish (swap_halves 4) s) ≡ swapped 4 (read T0 s))
+      × (read T0 (finish (swap_halves 8) s) ≡ swapped 8 (read T0 s))
+      × (read T0 (finish (swap_halves 16) s) ≡ swapped 16 (read T0 s))
+      × (read T0 (finish (swap_halves 32) s) ≡ swapped 32 (read T0 s))
+unfolding rop_value sop_value iop_value sign_extend add_bits shift_right shift_left
+swap_steps s = (refl, refl, refl, refl, refl, refl)
+
+swaps_bytes : Makes swap_bytes_of_word byte_word
+swaps_bytes =
+    both_make (swap_halves 8) (swap_halves 16 ++ swap_halves 32) (swapped 8)
+      (λ n. swapped 32 (swapped 16 n)) (λ s. (swap_steps s).3)
+      (both_make (swap_halves 16) (swap_halves 32) (swapped 16) (swapped 32) (λ s. (swap_steps s).4)
+        λ s. (swap_steps s).5)
+
+reverses : Makes reverse_word bit_word
+reverses =
+    let from_4 =
+      both_make (swap_halves 4) swap_bytes_of_word (swapped 4) byte_word (λ s. (swap_steps s).2)
+        swaps_bytes in
+    let from_2 =
+      both_make (swap_halves 2) (swap_halves 4 ++ swap_bytes_of_word) (swapped 2)
+        (λ n. byte_word (swapped 4 n)) (λ s. (swap_steps s).1) from_4 in
+    both_make (swap_halves 1) (swap_halves 2 ++ (swap_halves 4 ++ swap_bytes_of_word)) (swapped 1)
+      (λ n. byte_word (swapped 4 (swapped 2 n))) (λ s. (swap_steps s).0) from_2
+
+pub bytes_are_plain : (own : IntTy) → are_plain (swap_bytes_of_word ++ take_top own) ≡ true
+bytes_are_plain u8 = refl
+bytes_are_plain _ = refl
+
+pub bits_are_plain : (own : IntTy) → are_plain (reverse_word ++ take_top own) ≡ true
+bits_are_plain u8 = refl
+bits_are_plain _ = refl
+
+small_places : (count : ℕ) (is_set : ℕ → Bool) → from_places count is_set < 2 ^ count
+small_places zero _ = omega
+small_places (suc count) is_set =
+    grind_qf only (small_places count is_set, native.Nat.pow-suc 2 count)
+
+pub fits_places : (own : IntTy) (is_set : ℕ → Bool)
+    → fits own (from_bits own (from_places (width own) is_set)) ≡ true
+fits_places own is_set = fits-from_bits own _ (small_places (width own) is_set)
+
+mod _ (own : IntTy) (short : is_short own ≡ true) (a : ℤ) (s : Core)
+    (is_x : read T0 s ≡ wide own (to_bits own a)) where
+  few_bits : width own ≤ 64
+  few_bits = width_small own short
+
+  bits : ℕ
+  bits = to_bits own a
+
+  is_word : read T0 s < 2 ^ 64
+  is_word = subst (λ n. n < 2 ^ 64) (sym is_x) (Words.word_small own short a a a)
+
+  low_place : (place : ℕ) → place < width own → test_bit (read T0 s) place ≡ bit_at bits place
+  unfolding bits
+  low_place place inside =
+      sym (native.Bits.test_bit-mod-two-pow (width own) (read T0 s) place ∙ grind_qf only inside)
+      ∙ ap (λ n. test_bit n place)
+          (ap (λ n. n % 2 ^ width own) is_x ∙ Words.word_low own short a a a)
+      ∙ test_bit_def (to_bits own a) place
+
+  -- The top of the word, taken down
+  tops : (code : List Instruction) (f from : ℕ → ℕ)
+      → Makes code f
+      → f (read T0 s) < 2 ^ 64
+      → ((place : ℕ)
+          → place < width own
+          → (from place < width own)
+            × (test_bit (f (read T0 s)) (64 - width own + place)
+                ≡ test_bit (read T0 s) (from place)))
+      → read T0 (finish (code ++ take_top own) s)
+        ≡ word_of
+            (int own (from_bits own (from_places (width own) λ place. bit_at bits (from place))))
+  unfolding sop_value shift_right
+  tops code f from makes small same =
+      let w = width own in
+      let y = f (read T0 s) in
+      let n = y / 2 ^ (64 - w) in
+      let is_set = λ (place : ℕ). bit_at bits (from place) in
+      let all = from_places w is_set in
+      let is_all : all ≡ n % 2 ^ w = from_own_bits w n is_set λ place inside.
+        let (less, comes) = same place inside in
+        sym (low_place (from place) less)
+        ∙ sym comes
+        ∙ sym (native.Bits.test_bit-div-two-pow (64 - w) y place)
+        ∙ test_bit_def n place in
+      ap (read T0) (finish_both code (take_top own) s)
+      ∙ narrows_to own (execute (Shift Srli T0 T0 (64 - w)) 0 (finish code s)) n (from_bits own all)
+          short (ap (λ q. q / 2 ^ (64 - w)) (makes s))
+          (omega only (small, native.Nat.div-le_self y (2 ^ (64 - w))),
+            sym is_all ∙ sym (to_bits-from_bits own all (small_places w is_set)))
+
+  pub bytes_result :
+      read T0 (finish (swap_bytes_of_word ++ take_top own) s)
+      ≡ word_of (int own (from_bits own (bytes_swapped (width own) (to_bits own a))))
+  unfolding bits
+  bytes_result =
+      tops swap_bytes_of_word byte_word (λ place. width own - 8 - place / 8 * 8 + place % 8)
+        swaps_bytes (small_bytes (read T0 s))
+        λ place inside.
+          let up = 64 - width own + place in
+          let near : up < 64 = omega only (few_bits, inside) in
+          let is = holds 64 (λ it. eqb (in_bytes it) (56 - it / 8 * 8 + it % 8)) up refl near in
+          let (less, same) = aligned own place short inside in
+          (less,
+            bytes_from (read T0 s) up near ∙ ap (test_bit (read T0 s)) ((grind_qf only is) ∙ same))
+
+  pub bits_result :
+      read T0 (finish (reverse_word ++ take_top own) s)
+      ≡ word_of (int own (from_bits own (bits_reversed (width own) (to_bits own a))))
+  unfolding bits
+  bits_result =
+      tops reverse_word bit_word (λ place. width own - 1 - place) reverses
+        (small_bytes (swapped 4 (swapped 2 (swapped 1 (read T0 s)))))
+        λ place inside.
+          let up = 64 - width own + place in
+          let near : up < 64 = omega only (few_bits, inside) in
+          let is = holds 64 (λ it. eqb (in_bits it) (63 - it)) up refl near in
+          let mirrored : in_bits up ≡ 63 - up = grind_qf only is in
+          (omega only inside,
+            bits_from (read T0 s) up near
+              ∙ ap (test_bit (read T0 s)) (mirrored ∙ omega only (few_bits, inside)))

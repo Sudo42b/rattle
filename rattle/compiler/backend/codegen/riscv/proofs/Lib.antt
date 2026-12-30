@@ -417,6 +417,38 @@ counting-count-returns known = elim known.match-op.branch [
   | inr (inr way) ↦ rw way.in-TrailingZeros.is way.count_trailing.ensures.value
 ]
 
+pub reversing-swap_halves-returns : goal.reversing-swap_halves-returns-goal
+reversing-swap_halves-returns known = both known.load_mask.ensures.value (
+    both
+      (both
+        (both (both known.emit.ensures.value known.emit-2.ensures.value) known.emit-3.ensures.value)
+        known.emit-4.ensures.value)
+      known.emit-5.ensures.value)
+
+pub reversing-swap_bytes_of_word-returns : goal.reversing-swap_bytes_of_word-returns-goal
+reversing-swap_bytes_of_word-returns known =
+    both known.swap_halves.ensures.value
+      (both known.swap_halves-2.ensures.value known.swap_halves-3.ensures.value)
+
+pub reversing-reverse_word-returns : goal.reversing-reverse_word-returns-goal
+reversing-reverse_word-returns known = both known.swap_halves.ensures.value (
+    both known.swap_halves-2.ensures.value
+      (both known.swap_halves-3.ensures.value known.swap_bytes_of_word.ensures.value))
+
+pub reversing-reverse-returns : goal.reversing-reverse-returns-goal
+reversing-reverse-returns known =
+    let is_unused : known.saturating_sub-unused.result ≡ 64 - width (int_ty_of known.args.own) =
+      known.saturating_sub-unused.ensures.value ∙ ap (λ n. 64 - n) known.width.ensures.value in
+    let taken = both known.emit.ensures.value known.narrow.ensures.value in
+    elim known.match-op.branch [
+      | inl way ↦
+          rw way.in-SwapBytes.is
+            (both way.swap_bytes_of_word.ensures.value (rw (is_unused, way.out-is) at taken))
+      | inr way ↦
+          rw way.in-ReverseBits.is
+            (both way.reverse_word.ensures.value (rw (is_unused, way.out-is) at taken))
+    ]
+
 pub statement-saturate-returns-2 : goal.statement-saturate-returns-2-goal
 statement-saturate-returns-2 known =
     let signs = known.is_signed-signed.ensures.value in

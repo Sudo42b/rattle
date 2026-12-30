@@ -473,10 +473,10 @@ steps : (s : Core)
 unfolding rop_value sop_value iop_value sign_extend add_bits shift_right shift_left
 steps s = (refl, refl, refl, refl, refl, refl)
 
-abbrev Makes : (code : List Instruction) (f : ℕ → ℕ) → Type 0
+abbrev pub Makes : (code : List Instruction) (f : ℕ → ℕ) → Type 0
 Makes code f = (s : Core) → read T0 (finish code s) ≡ f (read T0 s)
 
-both_make : (first second : List Instruction) (f g : ℕ → ℕ)
+pub both_make : (first second : List Instruction) (f g : ℕ → ℕ)
     → Makes first f
     → Makes second g
     → Makes (first ++ second) λ n. g (f n)

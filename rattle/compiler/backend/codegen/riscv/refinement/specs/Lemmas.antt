@@ -10,6 +10,7 @@ pub mod Placements
 pub mod Places
 pub mod Jumps
 pub mod Results
+pub mod Reversing
 pub mod Runs
 pub mod Sail
 pub mod Shifts

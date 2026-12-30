@@ -318,6 +318,8 @@ fn random_value(random: &mut Random, ty: Ty, types: &[Ty], ready: &[u32]) -> Rva
                 UnaryOp::LeadingZeros,
                 UnaryOp::TrailingZeros,
                 UnaryOp::CountOnes,
+                UnaryOp::SwapBytes,
+                UnaryOp::ReverseBits,
                 UnaryOp::Neg,
                 UnaryOp::Abs(mode),
             ];
@@ -326,7 +328,7 @@ fn random_value(random: &mut Random, ty: Ty, types: &[Ty], ready: &[u32]) -> Rva
             } else if ty == Ty::Bool {
                 UnaryOp::Not
             } else {
-                random.pick(&ops[..4])
+                random.pick(&ops[..6])
             };
             return Rvalue::Unary(op, ty, random_operand(random, ty, types, ready));
         }
@@ -466,7 +468,7 @@ fn check_refusals() {
 
     let saturating = Rvalue::Binary(BinaryOp::Shl(Mode::Saturating), word, zero, zero);
     let deposited = Rvalue::Binary(BinaryOp::BitDeposit, word, zero, zero);
-    let reversed = Rvalue::Unary(UnaryOp::ReverseBits, word, zero);
+    let tested = Rvalue::Unary(UnaryOp::IsNan, word, zero);
     let widened = Rvalue::Cast(word, wide, zero);
     let to_bool = Rvalue::TruncatingCast(word, Ty::Bool, zero);
     let kept_bool = Rvalue::SaturatingCast(word, Ty::Bool, zero);
@@ -474,7 +476,7 @@ fn check_refusals() {
     let missing = Rvalue::Operand(Operand::Copy(1));
     assert!(is_refused(pack(&[], word, &[word], &assigning(saturating))));
     assert!(is_refused(pack(&[], word, &[word], &assigning(deposited))));
-    assert!(is_refused(pack(&[], word, &[word], &assigning(reversed))));
+    assert!(is_refused(pack(&[], word, &[word], &assigning(tested))));
     assert!(is_refused(pack(&[], word, &[word], &assigning(widened))));
     assert!(is_refused(pack(&[], word, &[word], &assigning(to_bool))));
     assert!(is_refused(pack(&[], word, &[word], &assigning(kept_bool))));

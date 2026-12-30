@@ -11,6 +11,7 @@ ghost { from std.List use [] };
 ghost { from std.Option use some };
 
 use crate::emit::emit;
+use crate::reversing::reverse;
 use mir::{IntTy, UnaryOp};
 use riscv_assembler::Instruction::{OpImm, Reg, Shift};
 use riscv_assembler::Register::{T0, T1, T2, Zero};
@@ -57,7 +58,7 @@ fn start_mask(out: &mut Vec<u8>, size: u32)
 }
 
 /// The lower `size` bits of every `2 * size`, to `t1`
-fn load_mask(out: &mut Vec<u8>, size: u32)
+pub(crate) fn load_mask(out: &mut Vec<u8>, size: u32)
     ensures { Emits out.old (some (Code.load_mask size)) out.new }
 {
     start_mask(out, size);
@@ -143,7 +144,7 @@ pub(crate) fn count(out: &mut Vec<u8>, op: UnaryOp, own: IntTy) -> Option<()>
         }
         UnaryOp::LeadingZeros => count_leading(out, own),
         UnaryOp::TrailingZeros => count_trailing(out, own),
-        _ => return None,
+        _ => return reverse(out, op, own),
     }
     Some(())
 }
