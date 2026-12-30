@@ -7,7 +7,8 @@
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
 from Rattle.riscv_refinement.specs.Code use Scalar, has_code, is_generic, scalar_of
 from Rattle.riscv_refinement.specs.Lemmas.Bodies use AreKnown
-from Rattle.riscv_refinement.specs.Lemmas.Values use CanCarry, IsA, carried, type_of_scalar, typed
+from Rattle.riscv_refinement.specs.Lemmas.Values use
+    CanCarry, HasPublic, IsA, carried, type_of_scalar, typed
 from RattleDenotation.Context use Context, concrete, has_type, have_types, type_layout
 from RattleDenotation.Denotation use
     aborting, can_start, check_result, context_of, denotation, goes_on, or_fault, prologue,
@@ -19,7 +20,7 @@ from RattleLanguage.Options use all, bind, is_some, only_if
 from RattleLanguage.Syntax use Function, Generics, Ty, local_types, type_overflow
 from RattleLanguage.Target use bits64
 from RattleLanguage.Types use Concrete, Declarations, compare_concrete, instantiate, same_type
-from RattleLanguage.Value use Value
+from RattleLanguage.Value use Provenance, Value
 from RattleTrees.Node use fault, ◌⊕◌
 from RattleTrees.Proofs.Tree use fault-bind, pure-bind
 from RattleTrees.Tree use Tree, node, pure, ◌>>=◌
@@ -57,14 +58,15 @@ scalar_for ty has = by_kind (scalar_of ty) refl has
     by_kind none _ never = absurd (cc only never)
 
 mod _ (context : Context) (has_words : context.declarations.target.pointer_size ≡ bits64) where
-  pub is_a : (ty : Ty) (value : Value)
+  pub is_a : {Public : Provenance → Type 0} (ty : Ty) (value : Value)
       → has_code (scalar_of ty) ≡ true
       → has_type context value ty ≡ true
-      → (kind : Scalar) × (concrete context ty ≡ some (type_of_scalar kind)) × IsA kind value
-  is_a ty value has right =
+      → HasPublic Public value
+      → (kind : Scalar) × (concrete context ty ≡ some (type_of_scalar kind)) × IsA Public kind value
+  is_a ty value has right is_public =
       let (kind, is, code) = scalar_for ty has in
       let (is_type, can) = carried context has_words ty kind is code in
-      (kind, is_type, typed context has_words kind ty value is_type can right)
+      (kind, is_type, typed context has_words kind ty value is_type can right is_public)
 
   has_layout : (ty : Ty) → has_code (scalar_of ty) ≡ true → is_some (type_layout context ty) ≡ true
   has_layout ty has =
@@ -78,6 +80,8 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
           → is_some (layout_of context.declarations (type_of_scalar kind)) ≡ true
       by_kind Scalar.a_bool _ = refl
       by_kind (Scalar.an_int _) _ = refl
+      by_kind (Scalar.a_pointer false) _ = refl
+      by_kind (Scalar.a_pointer true) _ = refl
       by_kind (Scalar.a_float _) never = absurd (cc only never)
 
   have_layouts :
@@ -88,18 +92,23 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       let others = have_layouts rest (grind_qf only have) in grind_qf only (here, others)
 
   -- Each argument is of its parameter's type.
-  pub known_arguments : (arguments : List Value) (types : List Ty)
+  pub known_arguments : {Public : Provenance → Type 0} (arguments : List Value) (types : List Ty)
       → HaveCode types
       → have_types context arguments types ≡ true
-      → AreKnown (get_elem? arguments)
-  known_arguments [] [] _ _ local value never = absurd (none-ne-some value never)
-  known_arguments (first ∷ arguments) (ty ∷ types) have right zero value found =
-      let (kind, _, is) = is_a ty first (grind_qf only have) (grind_qf only right) in
-      (kind, subst (IsA kind) (some-injective first value found) is)
-  known_arguments (first ∷ arguments) (ty ∷ types) have right (suc local) value found =
-      known_arguments arguments types (grind_qf only have) (grind_qf only right) local value found
-  known_arguments [] (_ ∷ _) _ never _ _ _ = absurd (cc only never)
-  known_arguments (_ ∷ _) [] _ never _ _ _ = absurd (cc only never)
+      → ((local : ℕ) (value : Value)
+          → get_elem? arguments local ≡ some value
+          → HasPublic Public value)
+      → AreKnown Public (get_elem? arguments)
+  known_arguments [] [] _ _ _ local value never = absurd (none-ne-some value never)
+  known_arguments (first ∷ arguments) (ty ∷ types) have right are zero value found =
+      let (kind, _, is) =
+        is_a ty first (grind_qf only have) (grind_qf only right) (are 0 first refl) in
+      (kind, subst (IsA _ kind) (some-injective first value found) is)
+  known_arguments (first ∷ arguments) (ty ∷ types) have right are (suc local) value found =
+      known_arguments arguments types (grind_qf only have) (grind_qf only right) (λ i. are (suc i))
+        local value found
+  known_arguments [] (_ ∷ _) _ never _ _ _ _ = absurd (cc only never)
+  known_arguments (_ ∷ _) [] _ never _ _ _ _ = absurd (cc only never)
 
 -- ## The tree
 

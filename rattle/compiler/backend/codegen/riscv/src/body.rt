@@ -189,7 +189,7 @@ fn integer_of(types: &[Ty], source: Operand) -> Option<IntTy>
     };
     match scalar_of(ty)? {
         Scalar::Int(own) => Some(own),
-        Scalar::Bool => None,
+        Scalar::Bool | Scalar::Pointer(_) => None,
     }
 }
 

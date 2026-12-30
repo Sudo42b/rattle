@@ -17,8 +17,8 @@ from Rattle.riscv_refinement.specs.Convention use
     HasReturned, Holds, IsStart, Passing, Signature, arguments_end, direct_passing, in_word,
     signature_by, signature_of, type_of, widened, word_bytes, word_passing, word_register
 from Rattle.riscv_refinement.specs.Lemmas.Arguments use
-    PassesWords, after, direct_words, in_registers, indirect_words, passings, short_is_direct,
-    takes_no_stack
+    PassesWords, after, direct_words, in_registers, indirect_words, passings, pointer_is_direct,
+    short_is_direct, takes_no_stack
 from Rattle.riscv_refinement.specs.Lemmas.Bodies use AreKnown
 from Rattle.riscv_refinement.specs.Lemmas.Bridge use runs_on_reach
 from Rattle.riscv_refinement.specs.Lemmas.Encodings use holds_word
@@ -28,7 +28,8 @@ from Rattle.riscv_refinement.specs.Lemmas.Places use AreTyped, IsHead
 from Rattle.riscv_refinement.specs.Lemmas.Runs use HasRoom, RunsOn, is_scratch, with_end
 from Rattle.riscv_refinement.specs.Lemmas.Trees use
     HaveCode, IsEntered, body_tree, entered, enters, known_arguments, own_context
-from Rattle.riscv_refinement.specs.Lemmas.Values use CanCarry, IsA, is_bool, is_int, type_of_scalar
+from Rattle.riscv_refinement.specs.Lemmas.Values use
+    AnyProvenance, CanCarry, HasPublic, IsA, any_public, is_bool, is_int, is_ptr, type_of_scalar
 from Rattle.riscv_refinement.specs.Lemmas.Words use wide_from_low, word_low, word_of, word_small
 from Rattle.riscv_refinement.specs.Processor use
     Chip, Follows, HasCode, Interface, Shows, core_of, processor_of
@@ -37,7 +38,7 @@ from RattleDenotation.Denotation use Flow, or_fault, reserving, returned_value
 from RattleDenotation.Operations use Call, Op, call, for_frame, for_tables, reserve
 from RattleDenotation.Program use tree_for
 from RattleDenotation.Tables use builds_tables
-from RattleFunction.Agreement use Encodes, has_byte, is_private, lies_on
+from RattleFunction.Agreement use Encodes, IsPublic, has_byte, is_private, lies_on
 from RattleFunction.Cache use no_updates
 from RattleFunction.Frames use frames_after
 from RattleFunction.Function use
@@ -133,16 +134,23 @@ parameters_have [] _ _ = refl
 parameters_have (ty ∷ rest) others have =
     let more = parameters_have rest others (grind_qf only have) in grind_qf only (have, more)
 
-typed_arguments : (context : Context) (arguments : List Value) (types others : List Ty)
+typed_arguments :
+    {Public : Provenance → Type 0} (context : Context) (arguments : List Value)
+    (types others : List Ty)
     → have_types context arguments types ≡ true
-    → AreTyped context (types ++ others) (get_elem? arguments)
-typed_arguments _ [] _ _ _ _ value never = absurd (none-ne-some value never)
-typed_arguments _ (_ ∷ _) [] _ never _ _ _ = absurd (cc only never)
-typed_arguments context (first ∷ _) (ty ∷ _) _ right zero value found = (ty, refl,
+    → ((local : ℕ) (value : Value)
+        → get_elem? arguments local ≡ some value
+        → HasPublic Public value)
+    → AreTyped Public context (types ++ others) (get_elem? arguments)
+typed_arguments _ [] _ _ _ _ _ value never = absurd (none-ne-some value never)
+typed_arguments _ (_ ∷ _) [] _ never _ _ _ _ = absurd (cc only never)
+typed_arguments context (first ∷ _) (ty ∷ _) _ right are zero value found = (ty, refl,
     subst (λ v. has_type context v ty ≡ true) (some-injective first value found)
-      (grind_qf only right))
-typed_arguments context (_ ∷ arguments) (_ ∷ types) others right (suc local) value found =
-    typed_arguments context arguments types others (grind_qf only right) local value found
+      (grind_qf only right),
+    are 0 value found)
+typed_arguments context (_ ∷ arguments) (_ ∷ types) others right are (suc local) value found =
+    typed_arguments context arguments types others (grind_qf only right) (λ i. are (suc i)) local
+      value found
 
 same_count : (context : Context) (arguments : List Value) (types : List Ty)
     → have_types context arguments types ≡ true
@@ -154,17 +162,21 @@ same_count _ [] (_ ∷ _) never = absurd (cc only never)
 same_count _ (_ ∷ _) [] never = absurd (cc only never)
 
 result_in_word : (declarations : Declarations) (kind : Scalar)
+    → declarations.target.pointer_size ≡ bits64
     → CanCarry kind
     → direct_passing declarations (type_of_scalar kind) ≡ in_word
-result_in_word _ Scalar.a_bool _ = refl
-result_in_word declarations (Scalar.an_int ty) short = short_is_direct declarations ty short
-result_in_word _ (Scalar.a_float _) never = absurd never
+result_in_word _ Scalar.a_bool _ _ = refl
+result_in_word declarations (Scalar.a_pointer is_non_null) has_words _ =
+    pointer_is_direct declarations is_non_null has_words
+result_in_word declarations (Scalar.an_int ty) _ short = short_is_direct declarations ty short
+result_in_word _ (Scalar.a_float _) _ never = absurd never
 
-word_is_wide : (kind : Scalar) (value : Value)
-    → IsA kind value
+word_is_wide : {Public : Provenance → Type 0} (kind : Scalar) (value : Value)
+    → IsA Public kind value
     → word_of value ≡ widened (type_of value) (word_of value)
 word_is_wide _ _ (is_bool true) = refl
 word_is_wide _ _ (is_bool false) = refl
+word_is_wide _ _ (is_ptr _ _ _ _) = refl
 word_is_wide _ _ (is_int {ty} n short _) = sym (
     wide_from_low ty (word_of (int ty n)) n short (word_small ty short n n n)
       (word_low ty short n n n))
@@ -178,16 +190,17 @@ pub record InWords (setting : Setting) (it : Interface) (site : CallSite) : Type
       ≡ record { parameters = passings passing site.arguments; result = in_word }
 
 in_words : (setting : Setting) (it : Interface) (site : CallSite) (kind : Scalar)
+    → setting.program.declarations.target.pointer_size ≡ bits64
     → site.callee.generic_args ≡ []
     → site.result_type ≡ type_of_scalar kind
     → CanCarry kind
     → InWords setting it site
 in_words setting it
       record { callee = callee; arguments = arguments; result_type = result_type; way = zero; .. }
-      kind none_given is can =
+      kind has_words none_given is can =
     record {
       passing = direct_passing setting.program.declarations;
-      passes = direct_words setting.program.declarations;
+      passes = direct_words setting.program.declarations has_words;
       is_signature =
           ap
             (λ (given : List Concrete).
@@ -202,18 +215,18 @@ in_words setting it
                 result = passing;
               })
               (ap (direct_passing setting.program.declarations) is
-                ∙ result_in_word setting.program.declarations kind can);
+                ∙ result_in_word setting.program.declarations kind has_words can);
     }
 in_words setting it
       record { callee = callee; arguments = arguments; result_type = result_type; way = suc _; .. }
-      kind _ is can =
+      kind has_words _ is can =
     record {
       passing = word_passing;
       passes = indirect_words;
       is_signature =
           ap (λ passing. record { parameters = passings word_passing arguments; result = passing })
             (ap (direct_passing setting.program.declarations) is
-              ∙ result_in_word setting.program.declarations kind can);
+              ∙ result_in_word setting.program.declarations kind has_words can);
     }
 
 -- ## The theorem
@@ -299,6 +312,15 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
       instructions = instructions;
     }
 
+    abbrev memory : Memory
+    memory = start.memory
+
+    abbrev Describes : Provenance → Type 0
+    Describes = (it.cache setting.program setting.image).Describes start.tables
+
+    abbrev Public : Provenance → Type 0
+    Public = IsPublic Describes memory
+
     -- Both sides are at the end of a loop's body.
     record AtHead (now : State processor) : Type 0 where
       pub is_entered : Entered
@@ -315,7 +337,7 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
           IsHead context
             (local_types plan.f)
             (frame_size count)
-            setting.image over ending core low top left here last
+            setting.image over ending Public core low top left here last
 
     abbrev Invariant : State processor → Type 0
     Invariant now = (now ≡ start) ⊎ AtHead now
@@ -361,16 +383,11 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
       abbrev arguments : List Value
       arguments = site.arguments
 
-      abbrev memory : Memory
-      memory = start.memory
-
-      abbrev Describes : Provenance → Type 0
-      Describes = (it.cache setting.program setting.image).Describes start.tables
-
-      known : AreKnown (get_elem? arguments)
+      known : AreKnown AnyProvenance (get_elem? arguments)
       known =
           known_arguments context has_words arguments plan.f.parameters
             (parameters_have plan.f.parameters plan.f.variables c.have) e.are_typed
+            λ _ value _. any_public value
 
       counts : length plan.f.parameters ≡ length arguments
       counts = same_count context arguments plan.f.parameters e.are_typed
@@ -379,7 +396,7 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
       few = omega only (counts, c.are_few)
 
       w : InWords setting it site
-      w = in_words setting it site e.kind e.has_none e.is_result e.can
+      w = in_words setting it site e.kind has_words e.has_none e.is_result e.can
 
       abbrev signature : Signature
       signature = record { parameters = passings w.passing arguments; result = in_word }
@@ -446,15 +463,29 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
       number_is_word zero = omega
       number_is_word (suc n) = follows.are_words start.cpu.registers (suc n)
 
+      passed : (local : ℕ) (value : Value)
+          → get_elem? arguments local ≡ some value
+          → (read (word_register (0 + local)) core ≡ word_of value) × HasPublic Public value
+      passed =
+          in_registers w.passing w.passes setting is_little has_words (passings w.passing arguments)
+            in_word core (λ r _. number_is_word (number (word_register r))) Describes memory
+            (is_private setting memory) arguments 0 known (omega only few) s.has_arguments
+
       in_place : (local : ℕ) (value : Value)
           → get_elem? arguments local ≡ some value
           → read (word_register local) core ≡ word_of value
       in_place local value found =
-          ap (λ r. read (word_register r) core) omega
-          ∙ in_registers w.passing w.passes setting is_little (passings w.passing arguments) in_word
-              core (λ r _. number_is_word (number (word_register r))) Describes memory
-              (is_private setting memory) arguments 0 known (omega only few) s.has_arguments local
-              value found
+          ap (λ r. read (word_register r) core) omega ∙ (passed local value found).0
+
+      are_public : (local : ℕ) (value : Value)
+          → get_elem? arguments local ≡ some value
+          → HasPublic Public value
+      are_public local value found = (passed local value found).1
+
+      known_here : AreKnown Public (get_elem? arguments)
+      known_here =
+          known_arguments context has_words arguments plan.f.parameters
+            (parameters_have plan.f.parameters plan.f.variables c.have) e.are_typed are_public
 
       -- ## The end
 
@@ -466,7 +497,8 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
       exits :
           {left : Tree (Op ⊕ Call) Value} (steps : ℕ) (registers : chip.Registers)
           (there amount : ℕ) (last : Core)
-          (done : IsDone context has_words plan.f arguments core low top ending left there last)
+          (done : IsDone context has_words {Public = Public} tt plan.f arguments core low top ending
+            left there last)
           → Shows chip registers there last
           → left ≡ pure done.value
           → Exit (standing left steps registers last.bytes amount)
@@ -493,8 +525,8 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
                           Holds setting.program.declarations (Encodes Describes memory) done.value
                             (word_bytes word))
                         (sym in_a0)
-                        (holds_word setting.program.declarations is_little Describes memory
-                          done.kind done.value done.is);
+                        (holds_word setting.program.declarations is_little has_words Describes
+                          memory done.kind done.value done.is);
                   is_widened = λ _.
                       in_a0
                       ∙ word_is_wide done.kind done.value done.is
@@ -554,8 +586,8 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
           (registers : chip.Registers) (amount there : ℕ) (last : Core)
           → from.steps < steps
           → from.instructions < amount
-          → Finishes context has_words plan.f arguments core low top ending setting.image over left
-              there last
+          → Finishes context has_words {Public = Public} tt plan.f arguments core low top ending
+              setting.image over left there last
           → Shows chip registers there last
           → Reaches processor setting (Goal from) (standing left steps registers last.bytes amount)
       finishes _ _ _ _ _ _ _ _ _ (inl faulty) _ = faults (has_faulted faulty)
@@ -593,9 +625,9 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
               }))))
 
       abbrev Goes : Tree (Op ⊕ Call) Value → ℕ → Core → Type 0
-      Goes left =
-          RunsOn setting.image mine (
-            Finishes context has_words plan.f arguments core low top ending setting.image over left)
+      Goes left = RunsOn setting.image mine (
+          Finishes context has_words {Public = Public} tt plan.f arguments core low top ending
+            setting.image over left)
 
       goes_on :
           (from : State processor) (left : Tree (Op ⊕ Call) Value) (steps : ℕ)
@@ -618,10 +650,11 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
           goes_on start tree (suc start.steps) start.cpu.registers start.instructions
             (chip.program_counter start.cpu.registers) core omega omega
             (subst (λ t. Goes t (chip.program_counter start.cpu.registers) core) (sym body_is)
-              (runs_function context has_words plan.f arguments core low top ending is_low room refl
-                s.can_return (number_is_word 1) valid.0.has_bytes few counts known in_place c.body
-                {here = chip.program_counter start.cpu.registers}
-                (typed_arguments context arguments plan.f.parameters plan.f.variables e.are_typed)
+              (runs_function context has_words {Public = Public} tt plan.f arguments core low top
+                ending is_low room refl s.can_return (number_is_word 1) valid.0.has_bytes few counts
+                known_here in_place c.body {here = chip.program_counter start.cpu.registers}
+                (typed_arguments context arguments plan.f.parameters plan.f.variables e.are_typed
+                  are_public)
                 c.have (λ _. refl) c.is_body
                 (with_end setting.image (chip.program_counter start.cpu.registers)
                   (OpImm Addi Sp Sp (2 ^ 12 - frame_size count)
@@ -642,14 +675,14 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
           → IsHead context
               (local_types plan.f)
               (frame_size count)
-              setting.image over ending core low top left here now
+              setting.image over ending Public core low top left here now
           → Shows chip registers here now
           → Reaches processor setting (Goal from) (standing left steps registers now.bytes amount)
       goes_again from left steps registers amount here now more_steps more at shows =
           let (next, is_step, run) =
-            runs_from_head context has_words plan.f arguments core low top ending is_low room refl
-              s.can_return (number_is_word 1) valid.0.has_bytes few counts known in_place c.have
-              (λ _. refl) at in
+            runs_from_head context has_words {Public = Public} tt plan.f arguments core low top
+              ending is_low room refl s.can_return (number_is_word 1) valid.0.has_bytes few counts
+              known_here in_place c.have (λ _. refl) at in
           let is_root : root left ≡ choose (fin 0) (λ _. next) =
             ap root is_step ∙ root-node (choose (fin 0) λ _. next) in
           by_step

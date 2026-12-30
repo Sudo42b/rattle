@@ -10,7 +10,7 @@ from Rattle.riscv_assembler.specs.Instructions use
 from Rattle.riscv_assembler.specs.Machine use Core, read
 use Rattle.riscv_refinement.specs.Code
 from Rattle.riscv_refinement.specs.Code use
-    Code, Scalar, a_bool, a_float, add_ones, an_int, clear, code_rvalue, convert,
+    Code, Scalar, a_bool, a_float, a_pointer, add_ones, an_int, clear, code_rvalue, convert,
     convert_saturating, count_leading, count_trailing, cross, extend, flip, has_code, load_constant,
     load_home, load_operand, narrow, operate, operate_alone, operate_on, reverse_word, scalar_of,
     swap_bytes_of_word, take_top, unextend
@@ -32,7 +32,8 @@ from Rattle.riscv_refinement.specs.Lemmas.Saturated use
     cast_saturated, clamp_is_plain, magnitude_saturated
 from Rattle.riscv_refinement.specs.Lemmas.Straight use are_plain, finish, runs_straight
 from Rattle.riscv_refinement.specs.Lemmas.Values use
-    CanCarry, IsA, carried, constant_word, is_bool, is_int, type_of_scalar, typed, word_fits
+    CanCarry, IsA, carried, constant_word, is_bool, is_int, is_ptr, plain_is_a, public_of,
+    type_of_scalar, typed, word_fits
 from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, wide, word_of
 from RattleDenotation.Context use Action, Context, concrete, gives, has_type
 from RattleDenotation.Denotation use run_action, run_rvalue
@@ -57,7 +58,8 @@ from RattleLanguage.Syntax use
 from RattleLanguage.Target use Target, bits64
 from RattleLanguage.Types use Concrete, scalar
 from RattleLanguage.Value use
-    Value, bool, eqb_IntTy, fits, from_bits, int, is_signed, to_bits, width
+    Provenance, Value, bool, eqb_IntTy, fits, from_bits, int, is_signed, no_provenance, to_bits,
+    width
 use native.Bits
 from native.Bool use eqb, ltb
 from native.List use length
@@ -71,9 +73,11 @@ abbrev pub words : Locals → (local : ℕ) → Option ℕ
 words locals local = elim (locals local) [ some value ↦ some (word_of value) | none ↦ none ]
 
 -- Each local's value is one that a word holds.
-abbrev pub AreKnown : Locals → Type 0
-AreKnown locals =
-    (local : Local) (value : Value) → locals local ≡ some value → (kind : Scalar) × IsA kind value
+abbrev pub AreKnown : (Public : Provenance → Type 0) → Locals → Type 0
+AreKnown Public locals =
+    (local : Local) (value : Value)
+    → locals local ≡ some value
+    → (kind : Scalar) × IsA Public kind value
 
 pub words_after : (locals : Locals) (target : Local) (value : Value) (local : ℕ)
     → words (update locals target value) local
@@ -109,6 +113,7 @@ operated : (op : BinaryOp) (kind : Scalar) (code : List Instruction)
 operated _ a_bool _ _ = refl
 operated _ (an_int _) _ _ = refl
 operated _ (a_float _) code never = absurd (none-ne-some code never)
+operated _ (a_pointer _) code never = absurd (none-ne-some code never)
 
 never_none : (op : BinaryOp) (code : List Instruction) → operate_on op none ≡ some code → ⊥
 never_none _ code never = none-ne-some code never
@@ -119,9 +124,13 @@ operated_alone : (op : UnaryOp) (kind : Scalar) (code : List Instruction)
 operated_alone _ a_bool _ _ = refl
 operated_alone _ (an_int _) _ _ = refl
 operated_alone (abs strict) (a_float _) code never = absurd (none-ne-some code never)
+operated_alone (abs strict) (a_pointer _) code never = absurd (none-ne-some code never)
 operated_alone (abs wrapping) (a_float _) code never = absurd (none-ne-some code never)
+operated_alone (abs wrapping) (a_pointer _) code never = absurd (none-ne-some code never)
 operated_alone (abs saturating) (a_float _) code never = absurd (none-ne-some code never)
+operated_alone (abs saturating) (a_pointer _) code never = absurd (none-ne-some code never)
 operated_alone _ (a_float _) code never = absurd (none-ne-some code never)
+operated_alone _ (a_pointer _) code never = absurd (none-ne-some code never)
 
 never_alone : (op : UnaryOp) (code : List Instruction) → operate_alone op none ≡ some code → ⊥
 never_alone (abs strict) code never = none-ne-some code never
@@ -143,27 +152,33 @@ converts_ints (some a_bool) (some (an_int own)) _ _ = (a_bool, own, refl, refl, 
 converts_ints (some (an_int from)) (some (an_int own)) _ _ = (an_int from, own, refl, refl, refl)
 converts_ints none _ code never = absurd (none-ne-some code never)
 converts_ints (some (a_float _)) _ code never = absurd (none-ne-some code never)
+converts_ints (some (a_pointer _)) _ code never = absurd (none-ne-some code never)
 converts_ints (some a_bool) none code never = absurd (none-ne-some code never)
 converts_ints (some a_bool) (some a_bool) code never = absurd (none-ne-some code never)
 converts_ints (some a_bool) (some (a_float _)) code never = absurd (none-ne-some code never)
+converts_ints (some a_bool) (some (a_pointer _)) code never = absurd (none-ne-some code never)
 converts_ints (some (an_int _)) none code never = absurd (none-ne-some code never)
 converts_ints (some (an_int _)) (some a_bool) code never = absurd (none-ne-some code never)
 converts_ints (some (an_int _)) (some (a_float _)) code never = absurd (none-ne-some code never)
+converts_ints (some (an_int _)) (some (a_pointer _)) code never = absurd (none-ne-some code never)
 
 saturates_ints : Casts convert_saturating
 saturates_ints (some a_bool) (some (an_int _)) code never = absurd (none-ne-some code never)
 saturates_ints (some (an_int from)) (some (an_int own)) _ _ = (an_int from, own, refl, refl, refl)
 saturates_ints none _ code never = absurd (none-ne-some code never)
 saturates_ints (some (a_float _)) _ code never = absurd (none-ne-some code never)
+saturates_ints (some (a_pointer _)) _ code never = absurd (none-ne-some code never)
 saturates_ints (some a_bool) none code never = absurd (none-ne-some code never)
 saturates_ints (some a_bool) (some a_bool) code never = absurd (none-ne-some code never)
 saturates_ints (some a_bool) (some (a_float _)) code never = absurd (none-ne-some code never)
+saturates_ints (some a_bool) (some (a_pointer _)) code never = absurd (none-ne-some code never)
 saturates_ints (some (an_int _)) none code never = absurd (none-ne-some code never)
 saturates_ints (some (an_int _)) (some a_bool) code never = absurd (none-ne-some code never)
 saturates_ints (some (an_int _)) (some (a_float _)) code never = absurd (none-ne-some code never)
+saturates_ints (some (an_int _)) (some (a_pointer _)) code never = absurd (none-ne-some code never)
 
 mod _ (context : Context) (has_words : context.declarations.target.pointer_size ≡ bits64)
-    {image : Image} {over : ℕ}
+    {Public : Provenance → Type 0} (none_is : Public no_provenance) {image : Image} {over : ℕ}
     {is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47}
     {Goal : ℕ → Core → Type 0} {start : Core} {low top : ℕ} (types : List Ty)
     (room : HasRoom (length types) low top) where
@@ -195,12 +210,12 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
     pub value : Value
     pub kind : Scalar
     pub is_found : found ≡ some value
-    pub is : IsA kind value
+    pub is : IsA Public kind value
     pub loads : Loads d locals code value
 
   pub loads_operand : (d : Register) (source : Operand) (locals : Locals) (code : List Instruction)
       → IsScratch d
-      → AreKnown locals
+      → AreKnown Public locals
       → load_operand count d source ≡ some code
       → (value_of context locals source ≡ none)
         ⊎ IsLoaded d locals code (value_of context locals source)
@@ -248,7 +263,8 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       by_value _ none _ _ _ is = inl is
       by_value kind (some value) is_kind has_it same is =
           let (is_type, can) = carried context has_words ty kind is_kind has_it in
-          let (is_a, is_word) = constant_word context has_words kind ty bits value is_type can is in
+          let (is_a, is_word) =
+            constant_word context has_words none_is kind ty bits value is_type can is in
           let word = widened (type_of_scalar kind) bits in
           inr (record {
             value = value;
@@ -265,12 +281,21 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
                     next there after more kept (is_loaded ∙ is_word);
           })
 
+      -- Either pointer's word is as it is.
+      either : (is_non_null : Bool)
+          → some (load_constant d bits) ≡ some code
+          → some (load_constant d (widened (type_of_scalar (a_pointer is_non_null)) bits))
+            ≡ some code
+      either true same = same
+      either false same = same
+
       by_kind : (found : Option Scalar)
           → scalar_of ty ≡ found
           → (elim found as (λ _. Option (List Instruction)) [
             | some a_bool ↦ some (load_constant d (widened (type_of_scalar a_bool) bits))
             | some (an_int own) ↦
                 some (load_constant d (widened (type_of_scalar (an_int own)) bits))
+            | some (a_pointer _) ↦ some (load_constant d bits)
             | _ ↦ none
           ])
             ≡ some code
@@ -280,6 +305,9 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       by_kind (some (an_int own)) is same =
           by_value (an_int own) (scalar_value context ty bits) is refl same refl
       by_kind (some (a_float _)) _ never = absurd (none-ne-some code never)
+      by_kind (some (a_pointer is_non_null)) is same =
+          by_value (a_pointer is_non_null) (scalar_value context ty bits) is refl
+            (either is_non_null same) refl
       by_kind none _ never = absurd (none-ne-some code never)
 
   -- What an expression is, if it isn't undefined behavior
@@ -288,7 +316,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
     pub value : Value
     pub kind : Scalar
     pub is_found : found ≡ gives value
-    pub is : IsA kind value
+    pub is : IsA Public kind value
     pub computes : (rest : List Instruction) (here : ℕ) (s : Core)
         → HasRest image over here (code ++ rest)
         → InFrame start low top (words locals) s
@@ -304,7 +332,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       (locals : Locals) (op : BinaryOp) (left right : Value) (code : List Instruction) → Type 0
   Combines locals op left right code =
       (value : Value) × (kind : Scalar) × (binary_value op left right ≡ some value)
-      × IsA kind value
+      × IsA Public kind value
       × ((rest : List Instruction) (here : ℕ) (s : Core)
           → HasRest image over here (code ++ rest)
           → InFrame start low top (words locals) s
@@ -320,11 +348,12 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
   combines_ints :
       (locals : Locals) (op : BinaryOp) (own : IntTy) (left right : Value) (kind : Scalar)
       (code : List Instruction)
-      → IsA (an_int own) left
-      → IsA kind right
+      → IsA Public (an_int own) left
+      → IsA Public kind right
       → operate op own ≡ some code
       → (binary_value op left right ≡ none) ⊎ Combines locals op left right code
   combines_ints locals op own _ _ _ code (is_int a _ _) (is_bool b) is_code = inl refl
+  combines_ints locals op own _ _ _ code (is_int a _ _) (is_ptr _ _ _ _) is_code = inl refl
   combines_ints locals op own _ _ _ code (is_int a short fits_a) (is_int {ty} b short_b fits_b)
         is_code =
       by_shift (is_shift op) refl
@@ -356,7 +385,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       by_value it none is same _ _ = inl (same ∙ is)
       by_value it (some value) is same fits_own run =
           let (kind, is_a) = result_is op own a b code value short fits_a fits_own is_code is in
-          inr (value, kind, same ∙ is, is_a, run value is)
+          inr (value, kind, same ∙ is, plain_is_a is_a, run value is)
 
       by_type : is_shift op ≡ false → (test : Bool) → eqb_IntTy own ty ≡ test → Result ty
       by_type no_shift true same =
@@ -387,11 +416,12 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
   combines_bools :
       (locals : Locals) (op : BinaryOp) (left right : Value) (kind : Scalar)
       (code : List Instruction)
-      → IsA a_bool left
-      → IsA kind right
+      → IsA Public a_bool left
+      → IsA Public kind right
       → operate_on op (some a_bool) ≡ some code
       → (binary_value op left right ≡ none) ⊎ Combines locals op left right code
   combines_bools locals op _ _ _ code (is_bool a) (is_int b _ _) is_code = inl refl
+  combines_bools locals op _ _ _ code (is_bool a) (is_ptr _ _ _ _) is_code = inl refl
   combines_bools locals op _ _ _ code (is_bool a) (is_bool b) is_code =
       by_value (bind (bool_binary op a b) λ c. some (bool c)) refl
     where
@@ -402,7 +432,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       by_value (some value) is =
           let (c, _, is_c) = bind_found (bool_binary op a b) (λ c. some (bool c)) is in
           inr (value, a_bool, is,
-            subst (IsA a_bool) (some-injective (bool c) value is_c) (is_bool c),
+            subst (IsA Public a_bool) (some-injective (bool c) value is_c) (is_bool c),
             λ rest here s has frame in_t0 in_t1 next.
               let it = bool_result a b value code s in_t0 in_t1 op is_code is in
               runs_straight {is_low = is_low} room code rest it.0 has frame
@@ -411,8 +441,8 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
   combines :
       (locals : Locals) (op : BinaryOp) (first second : Scalar) (left right : Value)
       (code : List Instruction)
-      → IsA first left
-      → IsA second right
+      → IsA Public first left
+      → IsA Public second right
       → operate_on op (some first) ≡ some code
       → (binary_value op left right ≡ none) ⊎ Combines locals op left right code
   combines locals op (an_int own) second left right code is_left is_right is_code =
@@ -420,12 +450,13 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
   combines locals op a_bool second left right code is_left is_right is_code =
       combines_bools locals op left right second code is_left is_right is_code
   combines _ _ (a_float _) _ _ _ code _ _ never = absurd (none-ne-some code never)
+  combines _ _ (a_pointer _) _ _ _ code _ _ never = absurd (none-ne-some code never)
 
   -- What some code makes of the operand in `t0`
   abbrev Becomes : Locals → Value → (found : Option Action) (code : List Instruction) → Type 0
   Becomes locals v found code =
       (value : Value) × (kind : Scalar) × (found ≡ gives value)
-      × IsA kind value
+      × IsA Public kind value
       × ((rest : List Instruction) (here : ℕ) (s : Core)
           → HasRest image over here (code ++ rest)
           → InFrame start low top (words locals) s
@@ -441,7 +472,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       {locals : Locals} (v value : Value) (kind : Scalar) (mine code : List Instruction)
       (found : Option Action)
       → found ≡ gives value
-      → IsA kind value
+      → IsA Public kind value
       → are_plain mine ≡ true
       → some mine ≡ some code
       → ((s : Core) → read T0 s ≡ word_of v → read T0 (finish mine s) ≡ word_of value)
@@ -486,7 +517,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
           ∙ ap (wide own) (sym (to_bits-from_bits own (to_bits own n) (to_bits-lt own n)))
 
   alone : {locals : Locals} (op : UnaryOp) (kind : Scalar) (v : Value) (code : List Instruction)
-      → IsA kind v
+      → IsA Public kind v
       → operate_alone op (some kind) ≡ some code
       → (bind (unary_value op v) (gives_in (unary_mode op)) ≡ none)
         ⊎ Becomes locals v (bind (unary_value op v) (gives_in (unary_mode op))) code
@@ -590,9 +621,11 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       → scalar_of ty ≡ some kind
       → has_code (some kind) ≡ true
       → some (first ++ others) ≡ some code
-      → AreKnown locals
+      → AreKnown Public locals
       → load_operand count T0 source ≡ some first
-      → ((v : Value) → IsA kind v → (E (some v) ≡ none) ⊎ Becomes locals v (E (some v)) others)
+      → ((v : Value)
+          → IsA Public kind v
+          → (E (some v) ≡ none) ⊎ Becomes locals v (E (some v)) others)
       → let found = bind (value_of context locals source) λ v. only_if (has_type context v ty) v in
         (E found ≡ none) ⊎ IsComputed locals code (E found)
   one_operand ty source kind locals first others code E strict_in is_kind has same known is_first
@@ -622,32 +655,33 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
           by_type true right =
               let (is_type, can) = carried context has_words ty kind is_kind has in
               subst (λ t. Result (only_if t l.value)) (sym right)
-                (elim (each l.value (typed context has_words kind ty l.value is_type can right)) [
-                  | inl undefined ↦ inl undefined
-                  | inr (value, kind, is_value, is, run) ↦ inr (record {
-                    value = value;
-                    kind = kind;
-                    is_found = is_value;
-                    is = is;
-                    computes = λ rest here s has_it frame next.
-                        l.loads (others ++ rest) here s
-                          (subst (λ them. HasRest image over here them)
-                            (sym (
-                                ap (λ them. them ++ rest)
-                                  (some-injective (first ++ others) code same))
-                              ∙ append_assoc first others rest)
-                            has_it)
-                          frame
-                          λ there after more kept in_t0 _.
-                            run rest there after more kept in_t0 next;
-                  })
-                ])
+                (elim (each l.value
+                  (typed context has_words kind ty l.value is_type can right (public_of l.is))) [
+                    | inl undefined ↦ inl undefined
+                    | inr (value, kind, is_value, is, run) ↦ inr (record {
+                      value = value;
+                      kind = kind;
+                      is_found = is_value;
+                      is = is;
+                      computes = λ rest here s has_it frame next.
+                          l.loads (others ++ rest) here s
+                            (subst (λ them. HasRest image over here them)
+                              (sym (
+                                  ap (λ them. them ++ rest)
+                                    (some-injective (first ++ others) code same))
+                                ∙ append_assoc first others rest)
+                              has_it)
+                            frame
+                            λ there after more kept in_t0 _.
+                              run rest there after more kept in_t0 next;
+                    })
+                  ])
 
   -- What a cast makes of a value, whose type is `own` then
   abbrev Converts : (Option Scalar → Option Scalar → Code) → (Ty → Value → Option Value) → Type 0
   Converts by change =
       (locals : Locals) (own : IntTy) (kind : Scalar) (v : Value) (code : List Instruction)
-      → IsA kind v
+      → IsA Public kind v
       → is_short own ≡ true
       → by (some kind) (some (an_int own)) ≡ some code
       → (bind (change (Ty.int own) v) gives ≡ none)
@@ -663,6 +697,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
         (is_int (pos (cond b 1 0)) short it.0) refl is_code λ s in_t0. in_t0 ∙ it.1
 
   exactly : Converts convert cast_value
+  exactly _ _ _ _ code (is_ptr _ _ _ _) _ never = absurd (none-ne-some code never)
   exactly locals own _ _ code (is_bool b) short is_code =
       inr (from_bool locals own b code short is_code)
   exactly locals own _ _ code (is_int {ty} a short_from fits_a) short is_code =
@@ -670,6 +705,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
         is_code λ s in_t0. cast_result ty own a s short_from short fits_a in_t0
 
   truncates : Converts convert truncated_value
+  truncates _ _ _ _ code (is_ptr _ _ _ _) _ never = absurd (none-ne-some code never)
   truncates locals own _ _ code (is_bool b) short is_code =
       inr (from_bool locals own b code short is_code)
   truncates locals own _ _ code (is_int {ty} a short_from fits_a) short is_code = inr (
@@ -677,6 +713,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
         is_code λ s in_t0. cast_result ty own a s short_from short fits_a in_t0)
 
   saturates : Converts convert_saturating saturated_value
+  saturates _ _ _ _ code (is_ptr _ _ _ _) _ never = absurd (none-ne-some code never)
   saturates locals own _ _ code (is_bool b) short is_code = inl refl
   saturates locals own _ _ code (is_int {ty} a short_from fits_a) short is_code = inr (
       becomes (int ty a) (int own (clamp own a)) (an_int own)
@@ -688,7 +725,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       → Casts by
       → Converts by change
       → (from to : Ty) (source : Operand) (locals : Locals) (code : List Instruction)
-      → AreKnown locals
+      → AreKnown Public locals
       → bind
           (load_operand count T0 source)
           (λ first. bind (by (scalar_of from) (scalar_of to)) λ others. some (first ++ others))
@@ -725,7 +762,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
             gives
 
   pub computes_rvalue : (rvalue : Rvalue) (locals : Locals) (code : List Instruction)
-      → AreKnown locals
+      → AreKnown Public locals
       → code_rvalue count rvalue ≡ some code
       → (evaluate context locals rvalue ≡ none)
         ⊎ IsComputed locals code (evaluate context locals rvalue)
@@ -777,7 +814,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
 
           by_right :
               bind (only_if (has_type context l.value ty) l.value) after_left ≡ after_left l.value
-              → IsA own l.value
+              → IsA Public own l.value
               → (value_of context locals right ≡ none)
                 ⊎ IsLoaded T1 locals second (value_of context locals right)
               → Result
@@ -845,7 +882,8 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
               inl (with_left ∙ ap (λ t. bind (only_if t l.value) after_left) wrong)
           by_type true right_type =
               by_right (ap (λ t. bind (only_if t l.value) after_left) right_type)
-                (typed context has_words own ty l.value is_type short right_type) right_is
+                (typed context has_words own ty l.value is_type short right_type (public_of l.is))
+                right_is
 
       by_kind : (found : Option Scalar)
           → scalar_of ty ≡ found

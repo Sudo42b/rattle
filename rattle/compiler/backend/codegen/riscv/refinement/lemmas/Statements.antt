@@ -10,9 +10,9 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌
 from Rattle.riscv_assembler.specs.Instructions use A0, Bne, Branch, Instruction, T0, T1, Zero
 from Rattle.riscv_assembler.specs.Machine use Core, read
 from Rattle.riscv_refinement.specs.Code use
-    Scalar, a_bool, a_float, an_int, back_by, code_arms, code_body, code_rvalue, code_statement,
-    code_tests, has_code, jump, leave, load_constant, load_operand, operand_scalar, scalar_of,
-    store_home
+    Scalar, a_bool, a_float, a_pointer, an_int, back_by, code_arms, code_body, code_rvalue,
+    code_statement, code_tests, has_code, jump, leave, load_constant, load_operand, operand_scalar,
+    scalar_of, store_home
 from Rattle.riscv_refinement.specs.Convention use widened
 from Rattle.riscv_refinement.specs.Lemmas.Bodies use
     AreKnown, IsComputed, computes_rvalue, loads_operand, run_covered, words, words_after
@@ -24,7 +24,7 @@ from Rattle.riscv_refinement.specs.Lemmas.Runs use
     HasRest, HasRoom, InFrame, Runs, RunsOn, ends, loads_constant, starts, stores_home, with_word
 from Rattle.riscv_refinement.specs.Lemmas.Trees use HaveCode, is_a
 from Rattle.riscv_refinement.specs.Lemmas.Values use
-    IsA, carried, constant_word, is_bool, is_int, typed, word_fits
+    HasPublic, IsA, carried, constant_word, is_bool, is_int, is_ptr, public_of, typed, word_fits
 from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, wide, wide-lt, wide-mod, word_of
 from RattleDenotation.Context use Action, Context, as_bits, as_bool, gives, has_type
 from RattleDenotation.Denotation use
@@ -42,7 +42,7 @@ from RattleLanguage.Syntax use
     Arms, Body, IntTy, Local, Operand, Rvalue, Statement, Ty, arm, assign, block, constant, copy,
     exit, i128, loop, otherwise, return, skip, switch, u128, unreachable, ◌⨾◌
 from RattleLanguage.Target use Target, bits64
-from RattleLanguage.Value use Value, to_bits, width
+from RattleLanguage.Value use Provenance, Value, no_provenance, to_bits, width
 from RattleTrees.Node use fault, ◌⊕◌
 from RattleTrees.Proofs.Tree use again, bind_assoc, fault-bind, iterate_unfold, pure-bind, step-bind
 from RattleTrees.Tree use Tree, iterate, node, pure, step, ◌>>=◌
@@ -73,23 +73,28 @@ bits_fit i128 never _ = absurd (cc only never)
 bits_fit _ _ less = omega less
 
 typed_after :
-    (context : Context) (types : List Ty) (locals : Locals) (target : Local) (ty : Ty)
-    (value : Value)
-    → AreTyped context types locals
+    {Public : Provenance → Type 0} (context : Context) (types : List Ty) (locals : Locals)
+    (target : Local) (ty : Ty) (value : Value)
+    → AreTyped Public context types locals
     → get_elem? types target ≡ some ty
     → has_type context value ty ≡ true
-    → AreTyped context types (update locals target value)
-typed_after context types locals target ty value are is right other found has =
+    → HasPublic Public value
+    → AreTyped Public context types (update locals target value)
+typed_after {Public} context types locals target ty value are is right is_public other found has =
     either (eqb other target) refl has
   where
     either : (test : Bool)
         → eqb other target ≡ test
         → cond test (some value) (locals other) ≡ some found
-        → (ty : Ty) × (get_elem? types other ≡ some ty) × (has_type context found ty ≡ true)
+        → (ty : Ty) × (get_elem? types other ≡ some ty)
+          × (has_type context found ty ≡ true)
+          × HasPublic Public found
     either true same is_value =
         let is_target : other ≡ target = grind_qf only same in
+        let is_same = some-injective value found is_value in
         (ty, ap (get_elem? types) is_target ∙ is,
-          subst (λ v. has_type context v ty ≡ true) (some-injective value found is_value) right)
+          subst (λ v. has_type context v ty ≡ true) is_same right,
+          subst (HasPublic Public) is_same is_public)
     either false _ before = are other found before
 
 -- Which bits a widened word stands for
@@ -146,13 +151,14 @@ no_table _ _ _ _ _ unreachable _ _ = refl
 no_table _ _ _ _ _ _ code never = absurd (none-ne-some code never)
 
 mod _ (context : Context) (has_words : context.declarations.target.pointer_size ≡ bits64)
-    (types : List Ty) (have : HaveCode types) (size : ℕ) {image : Image} {over : ℕ}
+    {Public : Provenance → Type 0} (none_is : Public no_provenance) (types : List Ty)
+    (have : HaveCode types) (size : ℕ) {image : Image} {over : ℕ}
     (is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47)
     {Goal : Tree (Op ⊕ Call) Value → ℕ → Core → Type 0}
     (faulty : (here : ℕ) (s : Core) → Goal (node fault) here s) {start : Core} {low top : ℕ}
     (room : HasRoom (length types) low top) (last : Flow → Tree (Op ⊕ Call) Value)
     (at_heads : (tree : Tree (Op ⊕ Call) Value) (here : ℕ) (s : Core)
-      → IsHead context types size image over last start low top tree here s
+      → IsHead context types size image over last Public start low top tree here s
       → Goal tree here s) where
   abbrev count : ℕ
   count = length types
@@ -169,30 +175,31 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       (rest : List Instruction) : Type 0 where
     pub place : At context types size image over last next targets rest
     pub goes_on : (there : ℕ) (s : Core) (locals : Locals)
-        → AreTyped context types locals
+        → AreTyped Public context types locals
         → HasRest image over there rest
         → In locals s
         → Works (next (normally locals)) there s
     pub leaves_for : (depth target there : ℕ) (s : Core) (locals : Locals)
         → get_elem? targets depth ≡ some target
-        → AreTyped context types locals
+        → AreTyped Public context types locals
         → HasRest image over there (drop (length rest - target) rest)
         → In locals s
         → Works (next (exiting depth locals)) there s
     pub returns :
         (value : Value) (kind : Scalar) (others : List Instruction) (there : ℕ) (s : Core)
         (locals : Locals)
-        → IsA kind value
+        → IsA Public kind value
         → HasRest image over there (leave size ++ others)
         → In locals s
         → read A0 s ≡ word_of value
         → Works (next (returning value)) there s
 
-  known : (locals : Locals) → AreTyped context types locals → AreKnown locals
+  known : (locals : Locals) → AreTyped Public context types locals → AreKnown Public locals
   known locals are local value found =
-      let (ty, is_there, right) = are local value found in
+      let (ty, is_there, right, is_public) = are local value found in
       let (kind, _, is) =
-        is_a context has_words ty value (type_has_code types local ty have is_there) right in
+        is_a context has_words ty value (type_has_code types local ty have is_there) right
+          is_public in
       (kind, is)
 
   fails :
@@ -207,7 +214,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       → After next targets rest
       → (depth target there : ℕ) (s : Core) (locals : Locals)
       → get_elem? targets depth ≡ some target
-      → AreTyped context types locals
+      → AreTyped Public context types locals
       → HasRest image over there (drop (length (others ++ rest) - target) (others ++ rest))
       → In locals s
       → Works (next (exiting depth locals)) there s
@@ -257,7 +264,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       → AreBelow targets (length rest)
       → After next targets rest
       → ((there : ℕ) (now : Core) (locals : Locals)
-          → AreTyped context types locals
+          → AreTyped Public context types locals
           → HasRest image over there (later ++ rest)
           → In locals now
           → Works (run_body context types others locals >>= next) there now)
@@ -292,7 +299,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
     where
       leaves : (depth target there : ℕ) (now : Core) (locals : Locals)
           → get_elem? (length rest ∷ targets) depth ≡ some target
-          → AreTyped context types locals
+          → AreTyped Public context types locals
           → HasRest image over there (drop (length rest - target) rest)
           → In locals now
           → Works (pure (after_block (exiting depth locals)) >>= next) there now
@@ -330,7 +337,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       }
     where
       goes_round : (there : ℕ) (now : Core) (locals : Locals)
-          → AreTyped context types locals
+          → AreTyped Public context types locals
           → HasRest image over there (back_by (length inside) ∷ rest)
           → In locals now
           → Works (pure (inl locals) >>= again (iteration context types body) >>= next) there now
@@ -366,7 +373,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
 
       leaves : (depth target there : ℕ) (now : Core) (locals : Locals)
           → get_elem? (suc (length rest) ∷ targets) depth ≡ some target
-          → AreTyped context types locals
+          → AreTyped Public context types locals
           → HasRest image over there
               (drop (suc (length rest) - target) (back_by (length inside) ∷ rest))
           → In locals now
@@ -397,19 +404,20 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
 
   -- What the operand of a switch is
   operand_is : (source : Operand) (locals : Locals) (own : IntTy) (value : Value)
-      → AreTyped context types locals
+      → AreTyped Public context types locals
       → operand_scalar types size source ≡ some (an_int own)
       → value_of context locals source ≡ some value
-      → IsA (an_int own) value
+      → IsA Public (an_int own) value
   operand_is (copy local) locals own value are is found =
-      let (ty, is_there, right) = are local value found in
+      let (ty, is_there, right, is_public) = are local value found in
       let is_own : scalar_of ty ≡ some (an_int own) =
         sym (ap (λ (it : Option Ty). bind it scalar_of) is_there) ∙ is in
       let (is_type, short) = carried context has_words ty (an_int own) is_own refl in
-      typed context has_words (an_int own) ty value is_type short right
+      typed context has_words (an_int own) ty value is_type short right is_public
   operand_is (constant ty bits) _ own value _ is found =
       let (is_type, short) = carried context has_words ty (an_int own) is refl in
-      (constant_word context has_words (an_int own) ty bits value is_type short found).0
+      (constant_word context has_words {Public = Public} none_is (an_int own) ty bits value is_type
+        short found).0
 
   -- ## Keys
 
@@ -515,11 +523,11 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
   runs_assign :
       (target : Local) (rvalue : Rvalue) (locals : Locals) (first rest : List Instruction)
       (next : Flow → Tree (Op ⊕ Call) Value) {here : ℕ} {s : Core}
-      → AreTyped context types locals
+      → AreTyped Public context types locals
       → target < count
       → code_rvalue count rvalue ≡ some first
       → ((there : ℕ) (now : Core) (last : Locals)
-          → AreTyped context types last
+          → AreTyped Public context types last
           → HasRest image over there rest
           → In last now
           → Works (next (normally last)) there now)
@@ -529,8 +537,8 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
   runs_assign target rvalue locals first rest next {here} {s} are in_range is_first after has
         frame =
       by_value (
-        computes_rvalue context has_words {is_low = is_low} {Goal = Goal whole} types room rvalue
-          locals first (known locals are) is_first)
+        computes_rvalue context has_words none_is {is_low = is_low} {Goal = Goal whole} types room
+          rvalue locals first (known locals are) is_first)
     where
       whole : Tree (Op ⊕ Call) Value
       whole = run_statement context types (assign target rvalue) locals >>= next
@@ -546,8 +554,9 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
 
       by_value :
           (evaluate context locals rvalue ≡ none)
-            ⊎ IsComputed context has_words {image = image} {over = over} {is_low = is_low}
-                {Goal = Goal whole} {start = start} {low = low} {top = top} types room locals first
+            ⊎ IsComputed context has_words {Public = Public} none_is {image = image} {over = over}
+                {is_low = is_low} {Goal = Goal whole} {start = start} {low = low} {top = top} types
+                room locals first
                 (evaluate context locals rvalue)
           → Works whole here s
       by_value (inl undefined) = fails (
@@ -591,7 +600,8 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
                     λ stored has_rest still _.
                       subst (λ t. Works t (there + 4) stored) goes
                         (after (there + 4) stored changed
-                          (typed_after context types locals target ty it.value are is_there right)
+                          (typed_after context types locals target ty it.value are is_there right
+                            (public_of it.is))
                           has_rest
                           (subst (λ them. InFrame start low top them stored)
                             (λ i local.
@@ -605,7 +615,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       (value : Value) (kind : Scalar) (on_true on_false : Body) (locals : Locals)
       (next : Flow → Tree (Op ⊕ Call) Value) (pass middle others : List Instruction)
       {condition : Operand} {here : ℕ} {s : Core}
-      → IsA kind value
+      → IsA Public kind value
       → value_of context locals condition ≡ some value
       → jump (length middle) ≡ some pass
       → HasRest image over here ((Branch Bne T0 Zero 8 ∷ pass) ++ (middle ++ others))
@@ -626,10 +636,12 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
         (by_value value kind is in_t0)
     where
       by_value : (value : Value) (kind : Scalar)
-          → IsA kind value
+          → IsA Public kind value
           → read T0 s ≡ word_of value
           → Works (chooses on_true on_false locals next (some value)) here s
       by_value _ _ (is_int _ _ _) _ = fails (ap (λ t. t >>= next) (fault-bind _) ∙ fault-bind next)
+      by_value _ _ (is_ptr _ _ _ _) _ =
+          fails (ap (λ t. t >>= next) (fault-bind _) ∙ fault-bind next)
       by_value _ _ (is_bool true) is_one =
           passes_unless image (range low (top - low)) is_low T0 Zero (length middle) pass
             (middle ++ others) refl is_pass (omega only (length-append middle others)) has
@@ -650,7 +662,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
   runs_switch :
       (source : Operand) (arms : Arms) (targets : List ℕ) (locals : Locals)
       (code rest : List Instruction) (next : Flow → Tree (Op ⊕ Call) Value) {here : ℕ} {s : Core}
-      → AreTyped context types locals
+      → AreTyped Public context types locals
       → code_statement types size (length rest) targets (switch source arms) ≡ some code
       → HasRest image over here (code ++ rest)
       → In locals s
@@ -681,7 +693,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       by_value : (own : IntTy) (others : List Instruction) (value : Value) {there : ℕ} {now : Core}
           → code_arms types size own (length rest) targets arms ≡ some others
           → value_of context locals source ≡ some value
-          → IsA (an_int own) value
+          → IsA Public (an_int own) value
           → HasRest image over there (others ++ rest)
           → In locals now
           → read T0 now ≡ word_of value
@@ -711,8 +723,8 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
           let (others, is_others, last) =
             bind_found (code_arms types size own (length rest) targets arms)
               (λ others. some (test ++ others)) more in
-          elim (loads_operand context has_words {is_low = is_low} {Goal = Goal whole} types room T0
-            source locals test refl (known locals are) is_test) [
+          elim (loads_operand context has_words none_is {is_low = is_low} {Goal = Goal whole} types
+            room T0 source locals test refl (known locals are) is_test) [
               | inl undefined ↦ fails (
                   ap (λ v. switches arms locals next v) undefined
                   ∙ ap (λ t. t >>= next) (fault-bind _)
@@ -731,6 +743,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
             ]
       by_kind (some a_bool) _ _ _ never = absurd (none-ne-some code never)
       by_kind (some (a_float _)) _ _ _ never = absurd (none-ne-some code never)
+      by_kind (some (a_pointer _)) _ _ _ never = absurd (none-ne-some code never)
       by_kind none _ _ _ never = absurd (none-ne-some code never)
 
   runs_both :
@@ -748,7 +761,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
           → HasRest image over here (code ++ rest)
           → Works (run_statement context types first locals >>= next) here s)
       → ((later : List Instruction) (last : Locals) (there : ℕ) (now : Core)
-          → AreTyped context types last
+          → AreTyped Public context types last
           → code_body types size (length rest) targets others ≡ some later
           → HasRest image over there (later ++ rest)
           → In last now
@@ -797,7 +810,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
     pub runs_statement :
         (first : Statement) (targets : List ℕ) (locals : Locals) (code rest : List Instruction)
         (next : Flow → Tree (Op ⊕ Call) Value) {here : ℕ} {s : Core}
-        → AreTyped context types locals
+        → AreTyped Public context types locals
         → AreBelow targets (length rest)
         → code_statement types size (length rest) targets first ≡ some code
         → After next targets rest
@@ -903,8 +916,8 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
           λ there now has now_in.
             runs_body on_false targets locals other rest next {here = there} {s = now} are below
               is_other after has now_in in
-        elim (loads_operand context has_words {is_low = is_low} {Goal = Goal whole} types room T0
-          condition locals test refl (known locals are) is_test) [
+        elim (loads_operand context has_words none_is {is_low = is_low} {Goal = Goal whole} types
+          room T0 condition locals test refl (known locals are) is_test) [
             | inl undefined ↦ fails (
                 ap (λ v. chooses on_true on_false locals next v) undefined
                 ∙ ap (λ t. t >>= next) (fault-bind _)
@@ -973,8 +986,8 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
           bind_found (load_operand count A0 source) (λ code. some (code ++ leave size)) is_code in
         let whole : Tree (Op ⊕ Call) Value =
           run_statement context types (return source) locals >>= next in
-        elim (loads_operand context has_words {is_low = is_low} {Goal = Goal whole} types room A0
-          source locals first refl (known locals are) is_first) [
+        elim (loads_operand context has_words none_is {is_low = is_low} {Goal = Goal whole} types
+          room A0 source locals first refl (known locals are) is_first) [
             | inl undefined ↦ fails (ap (λ v. ending next v) undefined ∙ fault-bind next)
             | inr it ↦
                 it.loads (leave size ++ rest) _ _
@@ -997,7 +1010,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
     pub runs_body :
         (body : Body) (targets : List ℕ) (locals : Locals) (code rest : List Instruction)
         (next : Flow → Tree (Op ⊕ Call) Value) {here : ℕ} {s : Core}
-        → AreTyped context types locals
+        → AreTyped Public context types locals
         → AreBelow targets (length rest)
         → code_body types size (length rest) targets body ≡ some code
         → After next targets rest
@@ -1025,7 +1038,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
         (code rest : List Instruction) (next : Flow → Tree (Op ⊕ Call) Value) {here : ℕ} {s : Core}
         → is_short own ≡ true
         → bits < 2 ^ width own
-        → AreTyped context types locals
+        → AreTyped Public context types locals
         → AreBelow targets (length rest)
         → code_arms types size own (length rest) targets arms ≡ some code
         → After next targets rest
@@ -1124,7 +1137,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
   -- From a loop's head, MIR takes its silent step, the code jumps back, and both run on.
   pub runs_again : {tree : Tree (Op ⊕ Call) Value} {here : ℕ} {s : Core}
       → After last [] []
-      → IsHead context types size image over last start low top tree here s
+      → IsHead context types size image over last Public start low top tree here s
       → (more : Tree (Op ⊕ Call) Value) × (tree ≡ step more)
         × RunsOn image (range low (top - low)) (Goal more) here s
   runs_again {here = here} {s = s} ended at =

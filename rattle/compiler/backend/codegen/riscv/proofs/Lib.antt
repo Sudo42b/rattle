@@ -607,7 +607,8 @@ statement-saturate-returns-2 known =
 pub statement-operate_on-returns : goal.statement-operate_on-returns-goal
 statement-operate_on-returns known = elim known.match-kind.branch [
   | inl way ↦ rw (way.value-is, way.in-Int.is) way.operate.ensures.value
-  | inr way ↦ elim way.match-op.branch [
+  | inr (inr way) ↦ rw way.value-is tt
+  | inr (inl way) ↦ elim way.match-op.branch [
     | inl it ↦
         rw (way.value-is, way.in-Bool.is, it.value-is, it.in-BitNand.is)
           (both it.emit.ensures.value it.emit-in-BitNand.ensures.value)
@@ -621,7 +622,7 @@ pub statement-operate_alone-returns : goal.statement-operate_alone-returns-goal
 statement-operate_alone-returns known = elim known.after-match.branch [
   | inl way ↦ rw (way.in-Neg.is, way.in-Int.is) way.arithmetic.ensures.value
   | inr (inl way) ↦ rw (way.in-Not.is, way.in-Int-2.is) way.arithmetic-in-Int.ensures.value
-  | inr (inr (inl way)) ↦ rw (way.in-Not.is, way.in-Bool-2.is) way.emit.ensures.value
+  | inr (inr (inl way)) ↦ rw (way.in-Not.is, way.in-Bool.is) way.emit.ensures.value
   | inr (inr (inr (inr way))) ↦
       rw (way.in-Abs.is, way.in-Saturating.is, way.in-Int-4.is)
         (both
@@ -659,15 +660,15 @@ statement-convert-returns known =
     let count = known.args.count in
     let to_int = rw (known.in_ok-scalar_of.is, known.in-Int.is) at known.scalar_of.ensures.value in
     let loads = rw known.in_ok-load_operand.is at known.load_operand.ensures.value in
-    elim known.after-match-from.branch [
+    elim known.match-from.branch [
       | inl way ↦
           cast_code count _ _ _
             (rw (known.in_ok-from.is, way.in-Int-from.is) at known.scalar_of-from.ensures.value)
             to_int loads (both way.cross.ensures.value way.narrow.ensures.value)
       | inr way ↦
           cast_code count _ _ _
-            (rw (known.in_ok-from.is, way.in-Bool-from.is) at known.scalar_of-from.ensures.value)
-            to_int loads (nothing _ _ way.end-out)
+            (rw (known.in_ok-from.is, way.in-Bool.is) at known.scalar_of-from.ensures.value) to_int
+            loads (nothing _ _ way.end-out)
     ]
 
 pub statement-convert_saturating-returns : goal.statement-convert_saturating-returns-goal

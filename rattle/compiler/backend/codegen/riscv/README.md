@@ -34,10 +34,10 @@ bazel build //compiler/backend/codegen/riscv/tests/fuzz:riscv_fuzz
 compiler/backend/codegen/riscv/tests/fuzz/compare.sh bazel-bin/compiler/backend/codegen/riscv/tests/fuzz/riscv_fuzz 1 8
 ```
 
-What it takes: functions with no generics, up to 8 parameters and up to 253 locals, all of them `bool`s or integers of up to 64 bits,
-whose body has assignments, `cond`, `switch`, `block`, `loop`, `exit`, `return` and `unreachable`. A value is one of:
+What it takes: functions with no generics, up to 8 parameters and up to 253 locals, all of them `bool`s, pointers or integers of up to
+64 bits, whose body has assignments, `cond`, `switch`, `block`, `loop`, `exit`, `return` and `unreachable`. A value is one of:
 
-- an operand
+- an operand, which is all that a pointer can be so far
 - `+`, `-`, `*`, `/`, `%` or `abs` of integers, strict, wrapping or saturating, `<<` or `>>`, strict or wrapping, and rotations
 - `&`, `|`, `^`, NAND, NOT or a comparison, of integers or `bool`s, and `min`, `max`, `three_way` or a negation of integers
 - a count of the ones, the leading zeros or the trailing zeros of an integer, and its bytes or bits in reverse order

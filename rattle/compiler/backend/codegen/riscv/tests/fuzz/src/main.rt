@@ -1,4 +1,5 @@
-//! Tests the generator against the interpreter, on random functions over integers.
+//! Tests the generator against the interpreter, on random functions over integers and
+//! pointers, which they only pass on.
 //!
 //! This prints an assembly file with each function's code, the arguments of its call and the result
 //! that the interpreter gives. `check.c` makes the calls on RV64, and `compare.sh` runs it all.
@@ -6,8 +7,8 @@
 use base::ItemId;
 use interpreter::{Fault, Options, Outcome, Program};
 use mir::{
-    ArmBuf, BinaryOp, BodyBuf, Entry, Format, Function, Generics, IntTy, List, Mode, Operand,
-    PackedFunction, Rvalue, Statement, Ty, UnaryOp,
+    ArmBuf, BinaryOp, BodyBuf, Entry, Format, Function, FunctionRef, Generics, IntTy, List, Mode,
+    Operand, PackedFunction, Place, Rvalue, Statement, Ty, UnaryOp,
 };
 
 const USAGE: &str = "usage: riscv_fuzz SEED COUNT";
@@ -67,7 +68,7 @@ fn main() {
         let arguments: Vec<u64> = function
             .parameters
             .clone()
-            .map(|ty| random.integer(width(ty)))
+            .map(|ty| random.bits(ty))
             .collect();
         let Some(result) = interpret(&packed, &arguments) else {
             faulted += 1;
@@ -112,6 +113,10 @@ fn kind(ty: Ty) -> u32 {
     width(ty) + is_signed(ty) as u32
 }
 
+fn is_pointer(ty: Ty) -> bool {
+    ty == Ty::RawPointer || ty == Ty::NonNull
+}
+
 fn is_signed(ty: Ty) -> bool {
     match ty {
         Ty::Int(own) => own.is_signed(),
@@ -122,8 +127,9 @@ fn is_signed(ty: Ty) -> bool {
 /// The result's bits, unless the run has undefined behavior.
 fn interpret(function: &PackedFunction, arguments: &[u64]) -> Option<u64> {
     let mut program = Program::new(limits::CompilationConfig::default());
-    let id = ItemId::root("f");
-    program.add_function(id, "f", function.clone());
+    let id = ItemId::root("start");
+    program.add_function(ItemId::root("f"), "f", function.clone());
+    program.add_function(id, "start", caller(&function.get()));
     let arguments: Vec<u128> = arguments.iter().map(|bits| *bits as u128).collect();
 
     let run = program.run(id, arguments.as_slice(), &Options::new());
@@ -143,6 +149,61 @@ fn interpret(function: &PackedFunction, arguments: &[u64]) -> Option<u64> {
     }
 }
 
+fn without_non_null(ty: Ty) -> Ty {
+    if ty == Ty::NonNull {
+        Ty::RawPointer
+    } else {
+        ty
+    }
+}
+
+/// Calls `f`. The interpreter can't pass a `NonNull` to the function that it starts with, so this
+/// takes and gives raw pointers instead, and changes their type through memory.
+fn caller(function: &Function<'_>) -> PackedFunction {
+    let own: Vec<Ty> = function.parameters.clone().collect();
+    let count = own.len() as u32;
+    let slot = 2 * count;
+    let place = |ty: Ty| Place {
+        pointer: Operand::Copy(slot),
+        ty,
+        projections: List::empty(),
+    };
+
+    let mut body = BodyBuf::new();
+    let mut passed: Vec<Operand> = Vec::new();
+    for index in 0..count {
+        let ty = own[index as usize];
+        let given = Operand::Copy(index);
+        body.push(&Statement::Store(place(without_non_null(ty)), given));
+        body.push(&Statement::Assign(count + index, Rvalue::Load(place(ty))));
+        passed.push(Operand::Copy(count + index));
+    }
+    let callee = FunctionRef::Function(ItemId::root("f"), List::empty());
+    body.push(&Statement::Call(slot + 1, callee, List::new(passed.as_slice())));
+    let result = without_non_null(function.result);
+    body.push(&Statement::Store(place(function.result), Operand::Copy(slot + 1)));
+    body.push(&Statement::Assign(slot + 2, Rvalue::Load(place(result))));
+    body.push(&Statement::Return(Operand::Copy(slot + 2)));
+
+    let mut whole = BodyBuf::new();
+    whole.push(&Statement::WithStorage(slot, Ty::RawPointer, body.as_body()));
+    whole.push(&Statement::Unreachable);
+    let parameters: Vec<Ty> = own.iter().map(|ty| without_non_null(*ty)).collect();
+    let mut variables = own;
+    variables.push(Ty::NonNull);
+    variables.push(function.result);
+    variables.push(result);
+    pack(parameters.as_slice(), result, variables.as_slice(), &whole)
+}
+
+fn random_type(random: &mut Random) -> Ty {
+    if random.one_in(5) {
+        random.pick(&[Ty::RawPointer, Ty::NonNull])
+    } else {
+        random.pick(&TYPES)
+    }
+}
+
 fn random_function(random: &mut Random) -> PackedFunction {
     let parameter_count = random.below(9);
     let count = if random.one_in(50) {
@@ -150,7 +211,13 @@ fn random_function(random: &mut Random) -> PackedFunction {
     } else {
         parameter_count + random.below(8) + 1
     };
-    let types: Vec<Ty> = (0..count).map(|_| random.pick(&TYPES)).collect();
+    let mut types: Vec<Ty> = (0..count).map(|_| random_type(random)).collect();
+    if !types[..parameter_count as usize].contains(&Ty::NonNull) {
+        // No constant is a `NonNull`, so there would be nothing to give such a local.
+        for ty in types.iter_mut() {
+            *ty = without_non_null(*ty);
+        }
+    }
     let counter = random.pick(&TYPES[1..]);
     let mut all = types.clone();
     all.resize(types.len() + MOST_DEPTH as usize, counter);
@@ -306,7 +373,7 @@ fn random_body(random: &mut Random, scope: &Scope<'_>, ready: &[u32]) -> BodyBuf
 }
 
 fn random_value(random: &mut Random, ty: Ty, types: &[Ty], ready: &[u32]) -> Rvalue<'static> {
-    if random.one_in(6) {
+    if is_pointer(ty) || random.one_in(6) {
         return Rvalue::Operand(random_operand(random, ty, types, ready));
     }
     match random.below(6) {
@@ -422,8 +489,8 @@ fn random_operand(random: &mut Random, ty: Ty, types: &[Ty], ready: &[u32]) -> O
         .copied()
         .filter(|local| types[*local as usize] == ty)
         .collect();
-    if alike.is_empty() || random.one_in(4) {
-        return Operand::Constant(ty, random.integer(width(ty)));
+    if alike.is_empty() || ty != Ty::NonNull && random.one_in(4) {
+        return Operand::Constant(ty, random.bits(ty));
     }
     Operand::Copy(random.pick(alike.as_slice()))
 }
@@ -466,7 +533,7 @@ fn check_refusals() {
     assert!(is_refused(pack(&[word; 8], word, &[word; 246], &plain)));
     assert!(is_refused(pack(&[], word, &[float], &plain)));
     assert!(is_refused(pack(&[], word, &[wide], &plain)));
-    assert!(is_refused(pack(&[], word, &[Ty::NonNull], &plain)));
+    assert!(!is_refused(pack(&[], word, &[Ty::NonNull], &plain)));
     assert!(is_refused(pack(&[], float, &[], &returning(float, 0))));
 
     let saturating = Rvalue::Binary(BinaryOp::Shl(Mode::Saturating), word, zero, zero);
@@ -477,6 +544,11 @@ fn check_refusals() {
     let kept_bool = Rvalue::SaturatingCast(word, Ty::Bool, zero);
     let of_bool = Rvalue::SaturatingCast(Ty::Bool, word, Operand::Constant(Ty::Bool, 0));
     let missing = Rvalue::Operand(Operand::Copy(1));
+    let null = Operand::Constant(Ty::RawPointer, 0);
+    let compared = Rvalue::Binary(BinaryOp::Eq, Ty::RawPointer, null, null);
+    let inverted = Rvalue::Unary(UnaryOp::Not, Ty::RawPointer, null);
+    let of_pointer = Rvalue::Cast(Ty::RawPointer, word, null);
+    let to_pointer = Rvalue::Cast(word, Ty::RawPointer, zero);
     assert!(is_refused(pack(&[], word, &[word], &assigning(saturating))));
     assert!(is_refused(pack(&[], word, &[word], &assigning(sign))));
     assert!(is_refused(pack(&[], word, &[word], &assigning(tested))));
@@ -485,6 +557,10 @@ fn check_refusals() {
     assert!(is_refused(pack(&[], word, &[word], &assigning(kept_bool))));
     assert!(is_refused(pack(&[], word, &[word], &assigning(of_bool))));
     assert!(is_refused(pack(&[], word, &[word], &assigning(missing))));
+    assert!(is_refused(pack(&[], word, &[word], &assigning(compared))));
+    assert!(is_refused(pack(&[], word, &[word], &assigning(inverted))));
+    assert!(is_refused(pack(&[], word, &[word], &assigning(of_pointer))));
+    assert!(is_refused(pack(&[], word, &[word], &assigning(to_pointer))));
 
     let is_body_refused = |body: &BodyBuf| is_refused(pack(&[word], word, &[Ty::Bool], body));
     let inside = |statement: &Statement<'_>| {
@@ -515,6 +591,7 @@ fn check_refusals() {
     assert!(!is_body_refused(&switch(Operand::Copy(0), u64::MAX as u128)));
     assert!(is_body_refused(&switch(Operand::Copy(0), 1 << 64)));
     assert!(is_body_refused(&switch(Operand::Copy(1), 0)));
+    assert!(is_body_refused(&switch(null, 0)));
 
     // This body has too much code to jump over.
     let mut long = BodyBuf::new();
@@ -565,6 +642,11 @@ impl Random {
 
     fn pick<T: Copy>(&mut self, choices: &[T]) -> T {
         choices[self.below(choices.len() as u32) as usize]
+    }
+
+    fn bits(&mut self, ty: Ty) -> u64 {
+        let bits = self.integer(width(ty));
+        if ty == Ty::NonNull { bits.max(1) } else { bits }
     }
 
     /// An integer's bits, often next to a power of two or its negation.

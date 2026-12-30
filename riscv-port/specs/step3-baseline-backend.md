@@ -50,11 +50,31 @@ MIR을 rv64 기계어로 내리는 baseline 생성기를 만들고, x86 baseline
 | 조각 | 범위 |
 |---|---|
 | 1 | 제네릭이 없는 정수 함수. 1a(완료, `logs/step3b-riscv-integers.md`)는 대입과 `return`만 있는 직선 코드, 1b는 분기(완료, `logs/step3b-riscv-branches.md`)와 반복(완료, `logs/step3b-riscv-loops.md`), 1c는 나머지 정수 연산과 변환. 1c-1(완료, `logs/step3b-riscv-operators.md`)은 나눗셈, 시프트, `min`·`max`, NAND, `three_way`, 단항 연산, `bool` 연산, 변환이고, 1c-2는 포화 연산과 변환(완료, `logs/step3b-riscv-saturation.md`), 회전(완료, `logs/step3b-riscv-rotations.md`), 비트 세기(완료, `logs/step3b-riscv-counts.md`), 바이트·비트 뒤집기(완료, `logs/step3b-riscv-reversals.md`), `bit_deposit`·`bit_extract`(완료, `logs/step3b-riscv-packing.md`), `carryless_mul`(완료, `logs/step3b-riscv-carryless.md`) |
-| 2 | 구조체와 포인터 접근 |
+| 2 | 구조체와 포인터 접근. 2a 포인터 값(지역 변수, 인자, 결과, 상수. 완료, `logs/step3b-riscv-pointers.md`), 2b `deref`를 거친 스칼라의 적재·저장, 2c 구조체 지역 변수(`construct`, `extract`, 복사, 인자·결과 전달), 2d 포인터를 거친 구조체(필드, 원소, `further`, `address_of`, `unaligned`), 2e enum의 태그(`variant_of`, `variant_at`)와 포인터 비교 |
 | 3 이후 | 호출(라벨과 재배치 포함), 제네릭 표 등. 순서는 미정 |
 
 - 조각 1에서도 `Scalar`의 부동소수점 갈래(`a_float`)와 `Plan`의 제네릭 표 필드(`instantiates`, `needs`, `is_plain`, `nest`)는 x86의 `Internal/Frame.antt`와 같은 모양으로 둔다. 그 코드는 `Never`로 거절한다.
-- 구조체와 포인터를 바로 다음에 두는 이유: 설계가 바뀔 가능성이 크다. x86의 `CopyFrom`은 `widest`로 접근 폭을 고르는데, `widest`는 남은 바이트 수만 보고 정렬을 보지 않는다 (`Internal/Codegen.antt`). rv64의 `Allows`(`riscv/refinement/specs/Processor.antt`)는 정렬된 접근만 허용한다. 그래서 복사 폭을 타입의 정렬에도 맞춰야 한다. 정렬을 컴파일할 때 모르는 경우를 어떻게 할지는 미확인.
+- 구조체와 포인터를 바로 다음에 두는 이유: 설계가 바뀔 가능성이 크다. x86의 `CopyFrom`은 `widest`로 접근 폭을 고르는데, `widest`는 남은 바이트 수만 보고 정렬을 보지 않는다 (`Internal/Codegen.antt`). rv64의 `Allows`(`riscv/refinement/specs/Processor.antt`)는 정렬된 접근만 허용한다. 그래서 복사 폭을 타입의 정렬에도 맞춰야 한다. 정렬을 컴파일할 때 모르는 경우는 아래 "조각 2의 설계"에 있다.
+
+### 조각 2의 설계 (2026-12-30)
+
+과거 기록: 없음. 아래 근거는 모두 저장소 파일이다.
+
+**복사 폭.** 세 방법을 비교했다.
+
+| 방법 | 판단 |
+|---|---|
+| 남은 바이트 수만 보고 폭을 고름 (x86의 `widest`) | 불가. rv64의 `AllPass.is_aligned`를 증명할 수 없다. |
+| 항상 1바이트씩 | 정렬 문제는 없다. 8바이트 값도 명령이 16개라 버렸다. `unaligned` 자리에서만 쓴다. |
+| **`min(정렬, 8)`바이트씩 같은 폭으로** | 채택. MIR의 `load`·`store`는 주소가 타입의 정렬에 맞지 않으면 undefined behavior다 (`Expressions.antt`의 `needed_align`). 그래서 증명은 MIR이 이미 확인한 정렬을 쓴다. 크기는 정렬의 배수라 꼬리가 남지 않는다. 프레임의 집은 8의 배수에 있어 언제나 맞는다. |
+
+- 정렬을 컴파일할 때 모르는 경우는 제네릭 타입뿐이다. 제네릭은 아직 거절하므로 조각 3 이후로 미룬다.
+- 정렬은 대상 기계에 대한 가정이 아니라 `Layouts`가 준 값이다. 스칼라의 정렬이 크기와 다르면 생성기가 거절한다. 그래서 정리에 "정렬이 자연스럽다"는 전제를 더하지 않는다.
+- 포인터는 `Scalar`의 새 갈래 `a_pointer`로 둔다. x86은 `u64`로 합치지만, 그러면 "값이 그 타입의 정수다"라는 지금의 보조정리가 거짓이 된다. 부동소수점 갈래는 그대로 둔다.
+
+**포인터의 출처.** 반환할 때 증명은 "이 포인터가 가리키는 블록이 공개되어 있다"(`IsPublic`)를 보여야 한다. 그래서 값의 술어 `IsA`가 이 조건을 매개변수(`Public`)로 받는다. 인자의 포인터는 `HasArguments`의 `Encodes`가 공개를 주고, 상수는 `no_provenance`라 언제나 공개다.
+
+**증명.** MIR 메모리에 접근하는 명령은 반복문 머리와 같은 방식으로 다룬다. 실행을 그 명령 앞에서 끊고, 함수 안의 자리(`At`)와 지역 변수를 자료로 남긴다. 거기서 MIR이 먼저 한 걸음 움직이고(`by_memory`), 코드가 명령 하나를 실행한 뒤, 그 자리에서 다시 이어 간다. 그래서 그 사이의 코드에 대한 증명은 메모리가 변한다는 것을 몰라도 된다.
 
 ### 코드의 정의 방식
 

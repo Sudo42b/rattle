@@ -3,8 +3,9 @@
 
 -- Which values the locals of a covered function have, and which words stand for them.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌^◌
-from Rattle.riscv_refinement.specs.Code use Scalar, a_bool, a_float, an_int, has_code, scalar_of
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.riscv_refinement.specs.Code use
+    Scalar, a_bool, a_float, a_pointer, an_int, has_code, scalar_of
 from Rattle.riscv_refinement.specs.Convention use widened
 from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, wide, wide-lt, word_of
 from RattleDenotation.Context use Context, concrete, has_type
@@ -12,7 +13,7 @@ from RattleDenotation.Expressions use scalar_value
 from RattleIeee.Float use Format
 from RattleIntegers.Integer use ℤ
 from RattleLanguage.Layout use layout_of
-from RattleLanguage.Layout.Scalars use Layout, bool_layout, int_layout
+from RattleLanguage.Layout.Scalars use Layout, bool_layout, int_layout, pointer_layout
 from RattleLanguage.Operators use constant_value
 from RattleLanguage.Options use bind, is_some, only_if
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
@@ -22,30 +23,77 @@ from RattleLanguage.Syntax use
     u32, u64, u8, usize
 from RattleLanguage.Target use Target, bits32, bits64, signed_word, unsigned_word
 from RattleLanguage.Types use Concrete, scalar
-from RattleLanguage.Value use Value, bool, eqb_IntTy, fits, from_bits, int, to_bits, width
-from native.Bool use eqb, ltb
+from RattleLanguage.Value use
+    Pointer, Provenance, Value, bool, eqb_IntTy, fits, from_bits, int, no_provenance, ptr, to_bits,
+    width
+from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
--- The value has the type, and the words can hold it.
-pub data IsA : Scalar → Value → Type 0 where
-  is_bool : (b : Bool) → IsA a_bool (bool b)
-  is_int : {ty : IntTy} (n : ℤ) → is_short ty ≡ true → fits ty n ≡ true → IsA (an_int ty) (int ty n)
+abbrev pub lowest : (is_non_null : Bool) → ℕ
+lowest is_non_null = cond is_non_null 1 0
+
+-- The value has the type, and the words can hold it. If it is a pointer, this holds of what it
+-- points into.
+pub data IsA (Public : Provenance → Type 0) : Scalar → Value → Type 0 where
+  is_bool : (b : Bool) → IsA Public a_bool (bool b)
+  is_int : {ty : IntTy} (n : ℤ)
+      → is_short ty ≡ true
+      → fits ty n ≡ true
+      → IsA Public (an_int ty) (int ty n)
+  is_ptr : {is_non_null : Bool} (pointer : Pointer)
+      → lowest is_non_null ≤ pointer.address
+      → pointer.address < 2 ^ 64
+      → Public pointer.provenance
+      → IsA Public (a_pointer is_non_null) (ptr pointer)
+
+-- And it isn't a pointer.
+abbrev pub IsPlain : Scalar → Value → Type 0
+IsPlain = IsA λ _. ⊥
+
+abbrev pub HasPublic : (Public : Provenance → Type 0) → Value → Type 0
+HasPublic Public (ptr pointer) = Public pointer.provenance
+HasPublic _ _ = Unit
+
+-- Before it is known what a pointer points into
+abbrev pub AnyProvenance : Provenance → Type 0
+AnyProvenance _ = Unit
+
+pub any_public : (value : Value) → HasPublic AnyProvenance value
+any_public (ptr _) = tt
+any_public _ = tt
+
+mod _ {Public : Provenance → Type 0} where
+  pub plain_is_a : {kind : Scalar} {value : Value} → IsPlain kind value → IsA Public kind value
+  plain_is_a (is_bool b) = is_bool b
+  plain_is_a (is_int n short is_in) = is_int n short is_in
+  plain_is_a (is_ptr _ _ _ never) = absurd never
+
+  pub public_of : {kind : Scalar} {value : Value} → IsA Public kind value → HasPublic Public value
+  public_of (is_bool _) = tt
+  public_of (is_int _ _ _) = tt
+  public_of (is_ptr _ _ _ is_public) = is_public
 
 abbrev pub type_of_scalar : Scalar → Concrete
 type_of_scalar a_bool = scalar Ty.bool
 type_of_scalar (an_int ty) = scalar (Ty.int ty)
 type_of_scalar (a_float format) = scalar (Ty.float format)
+type_of_scalar (a_pointer false) = scalar Ty.raw_pointer
+type_of_scalar (a_pointer true) = scalar Ty.non_null
 
 abbrev pub CanCarry : Scalar → Type 0
 CanCarry a_bool = Unit
 CanCarry (an_int ty) = is_short ty ≡ true
 CanCarry (a_float _) = ⊥
+CanCarry (a_pointer _) = Unit
 
-pub word_fits : (kind : Scalar) (value : Value) → IsA kind value → word_of value < 2 ^ 64
+pub word_fits : {Public : Provenance → Type 0} (kind : Scalar) (value : Value)
+    → IsA Public kind value
+    → word_of value < 2 ^ 64
 word_fits _ _ (is_bool true) = omega
 word_fits _ _ (is_bool false) = omega
+word_fits _ _ (is_ptr _ _ less _) = less
 word_fits _ _ (is_int {ty} n short _) =
     wide-lt ty (to_bits ty n) short (bits_fit ty short (to_bits-lt ty n))
   where
@@ -54,21 +102,35 @@ word_fits _ _ (is_int {ty} n short _) =
     bits_fit i128 never _ = absurd (cc only never)
     bits_fit _ _ less = omega less
 
+pointer_encodes :
+    {Public : Provenance → Type 0} (target : Target) (is_non_null : Bool) (value : Value)
+    → target.pointer_size ≡ bits64
+    → HasPublic Public value
+    → is_some ((pointer_layout target (lowest is_non_null)).encode 0 value) ≡ true
+    → IsA Public (a_pointer is_non_null) value
+pointer_encodes target is_non_null (ptr pointer) has_words is_public has =
+    let passes : leb (lowest is_non_null) pointer.address && ltb pointer.address (256 ^ 8) ≡ true =
+      grind_qf only (rw has_words at has) in
+    let above : lowest is_non_null ≤ pointer.address = grind_qf only passes in
+    let below : pointer.address < 256 ^ 8 = grind_qf only passes in
+    is_ptr pointer above (omega only below) is_public
+pointer_encodes _ _ _ _ _ never = absurd (cc only never)
+
 -- What a layout encodes has its type.
 bool_encodes : (target : Target) (value : Value)
     → is_some ((bool_layout target).encode 0 value) ≡ true
-    → IsA a_bool value
+    → IsPlain a_bool value
 bool_encodes _ (bool b) _ = is_bool b
 bool_encodes _ _ never = absurd (cc only never)
 
 int_encodes : (target : Target) (own : IntTy) (value : Value)
     → is_short own ≡ true
     → is_some ((int_layout target own).encode 0 value) ≡ true
-    → IsA (an_int own) value
+    → IsPlain (an_int own) value
 int_encodes _ own (int ty n) short has =
     let passes : eqb_IntTy ty own && fits own n ≡ true = grind_qf only has in
     let same : ty ≡ own = eq_of_eqb_IntTy ty own (grind_qf only passes) in
-    subst (λ it. IsA (an_int own) (int it n)) (sym same) (is_int n short (grind_qf only passes))
+    subst (λ it. IsPlain (an_int own) (int it n)) (sym same) (is_int n short (grind_qf only passes))
 int_encodes _ _ _ _ never = absurd (cc only never)
 
 checked : (made : Option Value) (test : Value → Bool) (value : Value)
@@ -80,22 +142,26 @@ checked made test value found =
 
 bool_constant : (bits : ℕ) (value : Value)
     → constant_value Ty.bool bits ≡ some value
-    → IsA a_bool value × (bits % 2 ^ 8 ≡ word_of value)
+    → IsPlain a_bool value × (bits % 2 ^ 8 ≡ word_of value)
 bool_constant bits value found =
     let it = only_if_found (ltb bits 2) (bool (eqb bits 1)) found in
-    subst (λ v. IsA a_bool v × (bits % 2 ^ 8 ≡ word_of v)) it.1
+    subst (λ v. IsPlain a_bool v × (bits % 2 ^ 8 ≡ word_of v)) it.1
       (is_bool (eqb bits 1), grind_qf only it.0)
 
 int_constant : (own : IntTy) (bits : ℕ) (value : Value)
     → is_short own ≡ true
     → constant_value (Ty.int own) bits ≡ some value
-    → IsA (an_int own) value × (wide own bits ≡ word_of value)
+    → IsPlain (an_int own) value × (wide own bits ≡ word_of value)
 int_constant own bits value short found =
     let it = only_if_found (ltb bits (2 ^ width own)) (int own (from_bits own bits)) found in
     let less : bits < 2 ^ width own = grind_qf only it.0 in
-    subst (λ v. IsA (an_int own) v × (wide own bits ≡ word_of v)) it.1
+    subst (λ v. IsPlain (an_int own) v × (wide own bits ≡ word_of v)) it.1
       (is_int (from_bits own bits) short (fits-from_bits own bits less),
         ap (wide own) (sym (to_bits-from_bits own bits less)))
+
+-- A constant pointer
+abbrev null_at : (address : ℕ) → Value
+null_at address = ptr (record { address = address; provenance = no_provenance })
 
 abbrev encodes_as : (context : Context) (value : Value) → Option Concrete → Bool
 encodes_as context value found =
@@ -140,6 +206,8 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
             some (scalar (Ty.int (elim size as (λ _. IntTy) [ bits32 ↦ i32 | bits64 ↦ i64 ]))))
           has_words)
         refl found
+  carried Ty.raw_pointer kind found _ = this (a_pointer false) Ty.raw_pointer kind refl tt found
+  carried Ty.non_null kind found _ = this (a_pointer true) Ty.non_null kind refl tt found
   carried (Ty.int u8) kind found _ = this (an_int u8) (Ty.int u8) kind refl refl found
   carried (Ty.int u16) kind found _ = this (an_int u16) (Ty.int u16) kind refl refl found
   carried (Ty.int u32) kind found _ = this (an_int u32) (Ty.int u32) kind refl refl found
@@ -151,8 +219,6 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
   carried (Ty.float format) kind found has = absurd (no_float format kind found has)
   carried (Ty.maybe_nan format) kind found has = absurd (no_float format kind found has)
   carried Ty.unit kind never _ = absurd (none-ne-some kind never)
-  carried Ty.raw_pointer kind never _ = absurd (none-ne-some kind never)
-  carried Ty.non_null kind never _ = absurd (none-ne-some kind never)
   carried (Ty.int u128) kind never _ = absurd (none-ne-some kind never)
   carried (Ty.int i128) kind never _ = absurd (none-ne-some kind never)
   carried (array _ _) kind never _ = absurd (none-ne-some kind never)
@@ -161,29 +227,52 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
   carried (named _) kind never _ = absurd (none-ne-some kind never)
   carried (generic _) kind never _ = absurd (none-ne-some kind never)
 
-  pub typed : (kind : Scalar) (ty : Ty) (value : Value)
+  pub typed : {Public : Provenance → Type 0} (kind : Scalar) (ty : Ty) (value : Value)
       → concrete context ty ≡ some (type_of_scalar kind)
       → CanCarry kind
       → has_type context value ty ≡ true
-      → IsA kind value
-  typed a_bool ty value is_type _ has =
+      → HasPublic Public value
+      → IsA Public kind value
+  typed a_bool ty value is_type _ has _ = plain_is_a (
       bool_encodes context.declarations.target value
-        (subst (λ it. encodes_as context value it ≡ true) is_type has)
-  typed (an_int own) ty value is_type short has =
+        (subst (λ it. encodes_as context value it ≡ true) is_type has))
+  typed (an_int own) ty value is_type short has _ = plain_is_a (
       int_encodes context.declarations.target own value short
+        (subst (λ it. encodes_as context value it ≡ true) is_type has))
+  typed (a_float _) _ _ _ never _ _ = absurd never
+  typed (a_pointer false) ty value is_type _ has is_public =
+      pointer_encodes context.declarations.target false value has_words is_public
         (subst (λ it. encodes_as context value it ≡ true) is_type has)
-  typed (a_float _) _ _ _ never _ = absurd never
+  typed (a_pointer true) ty value is_type _ has is_public =
+      pointer_encodes context.declarations.target true value has_words is_public
+        (subst (λ it. encodes_as context value it ≡ true) is_type has)
 
-  pub constant_word : (kind : Scalar) (ty : Ty) (bits : ℕ) (value : Value)
+  pub constant_word :
+      {Public : Provenance → Type 0} (none_is : Public no_provenance) (kind : Scalar) (ty : Ty)
+      (bits : ℕ) (value : Value)
       → concrete context ty ≡ some (type_of_scalar kind)
       → CanCarry kind
       → scalar_value context ty bits ≡ some value
-      → IsA kind value × (widened (type_of_scalar kind) bits ≡ word_of value)
-  constant_word a_bool ty bits value is_type can found = bool_constant bits value (
-      checked (constant_value Ty.bool bits)
-        (λ it. encodes_as context it (some (type_of_scalar a_bool))) value (rw is_type at found))
-  constant_word (an_int own) ty bits value is_type can found = int_constant own bits value can (
-      checked (constant_value (Ty.int own) bits)
-        (λ it. encodes_as context it (some (type_of_scalar (an_int own)))) value
-        (rw is_type at found))
-  constant_word (a_float _) _ _ _ _ never _ = absurd never
+      → IsA Public kind value × (widened (type_of_scalar kind) bits ≡ word_of value)
+  constant_word _ a_bool ty bits value is_type can found =
+      let it = bool_constant bits value (
+        checked (constant_value Ty.bool bits)
+          (λ it. encodes_as context it (some (type_of_scalar a_bool))) value
+          (rw is_type at found)) in
+      (plain_is_a it.0, it.1)
+  constant_word _ (an_int own) ty bits value is_type can found =
+      let it = int_constant own bits value can (
+        checked (constant_value (Ty.int own) bits)
+          (λ it. encodes_as context it (some (type_of_scalar (an_int own)))) value
+          (rw is_type at found)) in
+      (plain_is_a it.0, it.1)
+  constant_word _ (a_float _) _ _ _ _ never _ = absurd never
+  constant_word {Public} none_is (a_pointer false) ty bits value is_type _ found =
+      let it =
+        only_if_found (encodes_as context (null_at bits) (some (type_of_scalar (a_pointer false))))
+          (null_at bits) (rw is_type at found) in
+      subst (λ v. IsA Public (a_pointer false) v × (bits ≡ word_of v)) it.1
+        (pointer_encodes context.declarations.target false (null_at bits) has_words none_is it.0,
+          refl)
+  constant_word none_is (a_pointer true) ty bits value is_type _ found =
+      absurd (none-ne-some value (rw is_type at found))

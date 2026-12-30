@@ -12,16 +12,17 @@ from Rattle.riscv_refinement.specs.Convention use
     direct_passing, in_word, slot_word, stack_slot, type_of, widened, word_bytes, word_passing,
     word_register, word_slot
 from Rattle.riscv_refinement.specs.Lemmas.Bodies use AreKnown, words
-from Rattle.riscv_refinement.specs.Lemmas.Encodings use held_word
+from Rattle.riscv_refinement.specs.Lemmas.Encodings use held_public, held_word
 from Rattle.riscv_refinement.specs.Lemmas.Runs use
     HasRest, HasRoom, InFrame, Runs, stores_home, with_word
-from Rattle.riscv_refinement.specs.Lemmas.Values use IsA, is_bool, is_int, type_of_scalar, word_fits
+from Rattle.riscv_refinement.specs.Lemmas.Values use
+    AnyProvenance, HasPublic, IsA, is_bool, is_int, is_ptr, type_of_scalar, word_fits
 from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, word_of
-from RattleFunction.Agreement use Encodes
+from RattleFunction.Agreement use Encodes, IsPublic
 from RattleFunction.Processor use Image, Setting
 from RattleLanguage.Bytes use range
 from RattleLanguage.Syntax use IntTy, i128, u128
-from RattleLanguage.Target use little_endian
+from RattleLanguage.Target use bits64, little_endian
 from RattleLanguage.Types use Concrete, Declarations
 from RattleLanguage.Value use Provenance, Value
 from RattleMemory.Memory use Memory
@@ -33,11 +34,6 @@ from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ## Every covered value goes in one word
-
-pub is_type_of :
-    (kind : Scalar) (value : Value) → IsA kind value → type_of value ≡ type_of_scalar kind
-is_type_of _ _ (is_bool _) = refl
-is_type_of _ _ (is_int _ _ _) = refl
 
 pub short_is_direct : (declarations : Declarations) (ty : IntTy)
     → is_short ty ≡ true
@@ -55,16 +51,29 @@ short_is_word _ _ = refl
 -- For either of the two conventions
 pub PassesWords : (Concrete → Passing) → Type 0
 PassesWords passing =
-    (kind : Scalar) (value : Value) → IsA kind value → passing (type_of value) ≡ in_word
+    (kind : Scalar) (value : Value)
+    → IsA AnyProvenance kind value
+    → passing (type_of value) ≡ in_word
 
-pub direct_words : (declarations : Declarations) → PassesWords (direct_passing declarations)
+pub pointer_is_direct : (declarations : Declarations) (is_non_null : Bool)
+    → declarations.target.pointer_size ≡ bits64
+    → direct_passing declarations (type_of_scalar (Scalar.a_pointer is_non_null)) ≡ in_word
+pointer_is_direct _ false has_words = rw has_words refl
+pointer_is_direct _ true has_words = rw has_words refl
+
+pub direct_words : (declarations : Declarations)
+    → declarations.target.pointer_size ≡ bits64
+    → PassesWords (direct_passing declarations)
 unfolding PassesWords
-direct_words _ _ _ (is_bool _) = refl
-direct_words declarations _ _ (is_int {ty} _ short _) = short_is_direct declarations ty short
+direct_words _ _ _ _ (is_bool _) = refl
+direct_words declarations has_words _ _ (is_ptr _ _ _ _) =
+    pointer_is_direct declarations false has_words
+direct_words declarations _ _ _ (is_int {ty} _ short _) = short_is_direct declarations ty short
 
 pub indirect_words : PassesWords word_passing
 unfolding PassesWords
 indirect_words _ _ (is_bool _) = refl
+indirect_words _ _ (is_ptr _ _ _ _) = refl
 indirect_words _ _ (is_int {ty} _ short _) = short_is_word ty short
 
 abbrev pub after : ℕ → Taken
@@ -76,7 +85,7 @@ passings passing = map λ value. passing (type_of value)
 mod _ (passing : Concrete → Passing) (passes : PassesWords passing) where
   -- They leave no word on the stack.
   pub takes_no_stack : (arguments : List Value) (index : ℕ)
-      → AreKnown (get_elem? arguments)
+      → AreKnown AnyProvenance (get_elem? arguments)
       → index + length arguments ≤ 8
       → (after_arguments (passings passing arguments) (after index)).stack ≡ 0
   unfolding PassesWords
@@ -89,6 +98,7 @@ mod _ (passing : Concrete → Passing) (passes : PassesWords passing) where
 
   mod _ (setting : Setting)
       (is_little : setting.program.declarations.target.endianness ≡ little_endian)
+      (has_words : setting.program.declarations.target.pointer_size ≡ bits64)
       (parameters : List Passing) (result : Passing) (start : Core)
       (are_words : (r : ℕ) → r < 8 → read (word_register r) start < 2 ^ 64)
       (Describes : Provenance → Type 0) (memory : Memory) (is_private : ℕ → Bool) where
@@ -101,14 +111,18 @@ mod _ (passing : Concrete → Passing) (passes : PassesWords passing) where
           (passings passing arguments) arguments (after index)
 
     peels : (first : Value) (rest : List Value) (index : ℕ) (kind : Scalar)
-        → IsA kind first
+        → IsA AnyProvenance kind first
         → index < 8
         → Has (first ∷ rest) index
-        → (read (word_register index) start ≡ word_of first) × Has rest (index + 1)
+        → (read (word_register index) start ≡ word_of first)
+          × HasPublic (IsPublic Describes memory) first
+          × Has rest (index + 1)
     unfolding PassesWords
     peels first rest index kind is small has =
-        (held_word setting.program.declarations is_little Describes memory kind first word is
-            (are_words index small) here.0 here.1,
+        (held_word setting.program.declarations is_little has_words Describes memory kind first word
+            is (are_words index small) here.0 here.1,
+          held_public setting.program.declarations is_little has_words Describes memory kind first
+            word is here.1,
           others.1)
       where
         word : ℕ
@@ -145,22 +159,25 @@ mod _ (passing : Concrete → Passing) (passes : PassesWords passing) where
               less others.0
 
     pub in_registers : (arguments : List Value) (index : ℕ)
-        → AreKnown (get_elem? arguments)
+        → AreKnown AnyProvenance (get_elem? arguments)
         → index + length arguments ≤ 8
         → Has arguments index
         → (local : ℕ) (value : Value) → get_elem? arguments local ≡ some value
-        → read (word_register (index + local)) start ≡ word_of value
+        → (read (word_register (index + local)) start ≡ word_of value)
+          × HasPublic (IsPublic Describes memory) value
     in_registers [] _ _ _ _ _ value never = absurd (none-ne-some value never)
     in_registers (first ∷ rest) index known few has zero value found =
         let is = known 0 first refl in
-        ap (λ i. read (word_register i) start) omega
-        ∙ (peels first rest index is.0 is.1 (omega only few) has).0
-        ∙ ap word_of (some-injective first value found)
+        let it = peels first rest index is.0 is.1 (omega only few) has in
+        let same = some-injective first value found in
+        (ap (λ i. read (word_register i) start) omega ∙ it.0 ∙ ap word_of same,
+          subst (HasPublic (IsPublic Describes memory)) same it.1)
     in_registers (first ∷ rest) index known few has (suc local) value found =
         let is = known 0 first refl in
-        ap (λ i. read (word_register i) start) omega
-        ∙ in_registers rest (index + 1) (λ i. known (suc i)) (omega only few)
-            (peels first rest index is.0 is.1 (omega only few) has).1 local value found
+        let it =
+          in_registers rest (index + 1) (λ i. known (suc i)) (omega only few)
+            (peels first rest index is.0 is.1 (omega only few) has).2 local value found in
+        (ap (λ i. read (word_register i) start) omega ∙ it.0, it.1)
 
 -- ## The stores
 
@@ -199,7 +216,7 @@ mod _ {image : Image} {over : ℕ}
     (are_words : (local : ℕ) (value : Value)
       → get_elem? arguments local ≡ some value
       → read (word_register local) start ≡ word_of value)
-    (known : AreKnown (get_elem? arguments)) where
+    {Public : Provenance → Type 0} (known : AreKnown Public (get_elem? arguments)) where
   pub stores_arguments :
       (left index : ℕ) (rest : List Instruction) (word : ℕ → Option ℕ) {here : ℕ} {s : Core}
       → index + left ≡ length arguments
@@ -235,7 +252,7 @@ mod _ {image : Image} {over : ℕ}
       at : (value : Value) × (get_elem? arguments index ≡ some value)
       at = found_at arguments index (omega only is_end)
 
-      is : (kind : Scalar) × IsA kind at.0
+      is : (kind : Scalar) × IsA Public kind at.0
       is = known index at.0 at.1
 
       in_place : read (word_register index) s ≡ word_of at.0

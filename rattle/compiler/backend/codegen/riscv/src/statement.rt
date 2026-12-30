@@ -29,6 +29,7 @@ use riscv_assembler::{ImmOp, Instruction, MulOp, Op, Register, ShiftOp, WordOp};
 pub(crate) enum Scalar {
     Bool,
     Int(IntTy),
+    Pointer(bool),
 }
 
 /// The type, if a word holds it and it has code.
@@ -41,6 +42,8 @@ pub(crate) fn scalar_of(ty: Ty) -> Option<Scalar>
         Ty::Isize => Some(Scalar::Int(IntTy::I64)),
         Ty::Int(IntTy::U128 | IntTy::I128) => None,
         Ty::Int(own) => Some(Scalar::Int(own)),
+        Ty::RawPointer => Some(Scalar::Pointer(false)),
+        Ty::NonNull => Some(Scalar::Pointer(true)),
         _ => None,
     }
 }
@@ -89,6 +92,7 @@ pub(crate) fn load_operand(
         Operand::Constant(ty, bits) => match scalar_of(ty)? {
             Scalar::Bool => load_constant(out, d, bits % (1 << 8)),
             Scalar::Int(own) => load_constant(out, d, widen(own, bits)),
+            Scalar::Pointer(_) => load_constant(out, d, bits),
         },
         Operand::WideConstant(..) => return None,
     }
@@ -302,6 +306,7 @@ fn operate_on(out: &mut Vec<u8>, op: BinaryOp, kind: Scalar) -> Option<()>
             }
             _ => operate(out, op, IntTy::U8),
         },
+        Scalar::Pointer(_) => None,
     }
 }
 
@@ -361,9 +366,13 @@ fn convert(out: &mut Vec<u8>, count: u32, from: Ty, to: Ty, source: Operand) -> 
         return None;
     };
     load_operand(out, count, T0, source)?;
-    if let Scalar::Int(from) = from {
-        cross(out, from, to);
-        narrow(out, to);
+    match from {
+        Scalar::Int(from) => {
+            cross(out, from, to);
+            narrow(out, to);
+        }
+        Scalar::Bool => {}
+        Scalar::Pointer(_) => return None,
     }
     Some(())
 }

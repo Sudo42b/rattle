@@ -13,11 +13,11 @@
 -- left passes `below - target`. A loop ends with a jump back over its body, whose code is known by
 -- then. No label is ever filled in later.
 --
--- It covers functions with no generics, whose locals are integers of up to 64 bits or `bool`s, and
--- whose body only assigns, branches, loops and returns. `Scalar` and `Plan` have the shape that they
--- have for x86-64, so a float and a function's tables have their places here, and `Never` for their
--- code. The functions call nothing, so their frame lies in the stack that is kept below the limit, and
--- `ra` stays where it is.
+-- It covers functions with no generics, whose locals are integers of up to 64 bits, `bool`s or
+-- pointers, and whose body only assigns, branches, loops and returns. `Scalar` and `Plan` have the
+-- shape that they have for x86-64, but for a pointer, which is no integer here. So a float and a
+-- function's tables have their places, and `Never` for their code. The functions call nothing, so
+-- their frame lies in the stack that is kept below the limit, and `ra` stays where it is.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Rattle.riscv_assembler.specs.Instructions use
@@ -34,9 +34,10 @@ from RattleLanguage.Syntax use
     abs, add, arm, assign, binary, bit_and, bit_deposit, bit_extract, bit_nand, bit_or, bit_xor,
     block, carryless_mul, cast, constant, copy, count_ones, div, eq, exit, float, ge, gt, i128, i16,
     i32, i64, i8, int, isize, le, leading_zeros, local_types, loop, lt, max, maybe_nan, min, mul,
-    ne, neg, operand, otherwise, rem, return, reverse_bits, rotate_left, rotate_right, saturating,
-    saturating_cast, shl, shr, skip, strict, sub, swap_bytes, switch, three_way, trailing_zeros,
-    truncating_cast, u128, u16, u32, u64, u8, unary, unreachable, usize, wrapping, ◌⨾◌
+    ne, neg, non_null, operand, otherwise, raw_pointer, rem, return, reverse_bits, rotate_left,
+    rotate_right, saturating, saturating_cast, shl, shr, skip, strict, sub, swap_bytes, switch,
+    three_way, trailing_zeros, truncating_cast, u128, u16, u32, u64, u8, unary, unreachable, usize,
+    wrapping, ◌⨾◌
 from RattleLanguage.Types use scalar
 from RattleLanguage.Value use is_signed, width
 from RattleTables.Requests use Needs
@@ -59,8 +60,9 @@ pub data Scalar : Type 0 where
   a_bool : Scalar
   an_int : IntTy → Scalar
   a_float : Format → Scalar
+  a_pointer : (is_non_null : Bool) → Scalar
 
--- For a scalar that fits a word. The pointers aren't covered yet.
+-- For a scalar that fits a word
 abbrev pub scalar_of : Ty → Option Scalar
 scalar_of Ty.bool = some a_bool
 scalar_of usize = some (an_int u64)
@@ -70,11 +72,14 @@ scalar_of (int i128) = none
 scalar_of (int ty) = some (an_int ty)
 scalar_of (float format) = some (a_float format)
 scalar_of (maybe_nan format) = some (a_float format)
+scalar_of raw_pointer = some (a_pointer false)
+scalar_of non_null = some (a_pointer true)
 scalar_of _ = none
 
 abbrev pub has_code : Option Scalar → Bool
 has_code (some a_bool) = true
 has_code (some (an_int _)) = true
+has_code (some (a_pointer _)) = true
 has_code _ = false
 
 -- Where some code is among its function's scopes
@@ -460,6 +465,7 @@ mod _ (count : ℕ) where  -- of the locals
   load_operand d (constant ty bits) = elim (scalar_of ty) [
     | some a_bool ↦ some (load_constant d (widened (scalar Ty.bool) bits))
     | some (an_int own) ↦ some (load_constant d (widened (scalar (Ty.int own)) bits))
+    | some (a_pointer _) ↦ some (load_constant d bits)
     | _ ↦ Never
   ]
 

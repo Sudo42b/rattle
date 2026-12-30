@@ -7,20 +7,23 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌
 from Rattle.riscv_refinement.specs.Code use Scalar
 from Rattle.riscv_refinement.specs.Convention use Holds, type_of, widened, word_bytes
 from Rattle.riscv_refinement.specs.Lemmas.Runs use low_digit, powers
-from Rattle.riscv_refinement.specs.Lemmas.Values use IsA, is_bool, is_int
+from Rattle.riscv_refinement.specs.Lemmas.Values use
+    AnyProvenance, HasPublic, IsA, is_bool, is_int, is_ptr
 from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, wide, wide_from_low, word_low, word_of
-from RattleFunction.Agreement use Encodes
+from RattleFunction.Agreement use Encodes, IsPublic
 from RattleIntegers.Integer use ℤ
 from RattleLanguage.Bytes use Bytes, digits, number_bytes
 from RattleLanguage.Layout use layout_of
-from RattleLanguage.Layout.Scalars use Layout, bool_layout, int_layout
+from RattleLanguage.Layout.Scalars use Layout, bool_layout, int_layout, pointer_layout
 from RattleLanguage.Proofs.Value use eqb_IntTy_refl, to_bits-lt
 from RattleLanguage.Syntax use IntTy, i128, u128
-from RattleLanguage.Target use Endianness, little_endian
+from RattleLanguage.Target use Endianness, bits64, little_endian, word_bytes as target_bytes
 from RattleLanguage.Types use Declarations
 from RattleLanguage.Value use
-    Byte, Provenance, Value, bool, byte, eqb_IntTy, fits, int, no_provenance, to_bits, width
+    Byte, Pointer, Provenance, Value, bool, byte, eqb_IntTy, fits, int, no_provenance, ptr, to_bits,
+    width
 from RattleMemory.Memory use Memory
+from native.Bool use leb, ltb
 use native.Nat
 from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.Option use Option, none, some, some-injective
@@ -67,18 +70,31 @@ whole_bytes u128 = refl
 whole_bytes _ = refl
 
 mod _ (declarations : Declarations) (is_little : declarations.target.endianness ≡ little_endian)
-    (Describes : Provenance → Type 0) (memory : Memory) where
-  abbrev made : (size n : ℕ) → Bytes
-  made size n = number_bytes declarations.target.endianness size n no_provenance
+    (has_words : declarations.target.pointer_size ≡ bits64) (Describes : Provenance → Type 0)
+    (memory : Memory) where
+  abbrev made_into : Provenance → (size n : ℕ) → Bytes
+  made_into into size n = number_bytes declarations.target.endianness size n into
 
-  made_is : (size n i : ℕ) → made size n i ≡ byte (word_bytes n i) no_provenance
-  made_is size n i =
-      ap (λ order. number_bytes order size n no_provenance i) is_little
-      ∙ digits_are n no_provenance i
+  abbrev made : (size n : ℕ) → Bytes
+  made = made_into no_provenance
+
+  made_is :
+      (into : Provenance) (size n i : ℕ) → made_into into size n i ≡ byte (word_bytes n i) into
+  made_is into size n i =
+      ap (λ order. number_bytes order size n into i) is_little ∙ digits_are n into i
+
+  pointer_bytes : (nans : ℕ) (pointer : Pointer)
+      → pointer.address < 2 ^ 64
+      → (pointer_layout declarations.target 0).encode nans (ptr pointer)
+        ≡ some (made_into pointer.provenance (target_bytes declarations.target) pointer.address)
+  pointer_bytes _ pointer small =
+      let below : ltb pointer.address (256 ^ target_bytes declarations.target) ≡ true =
+        rw has_words (grind_qf only small) in
+      let above : leb 0 pointer.address ≡ true = grind_qf in rw (above, below) refl
 
   -- The word of a value has its bytes.
   pub holds_word : (kind : Scalar) (value : Value)
-      → IsA kind value
+      → IsA (IsPublic Describes memory) kind value
       → Holds declarations (Encodes Describes memory) value (word_bytes (word_of value))
   holds_word _ _ (is_bool b) = record {
     layout = bool_layout declarations.target;
@@ -88,7 +104,18 @@ mod _ (declarations : Declarations) (is_little : declarations.target.endianness 
     encodes = refl;
     each = λ i _.
         subst (λ it. Encodes Describes memory it (word_bytes (cond b 1 0) i))
-          (sym (made_is 1 (cond b 1 0) i)) (refl, tt);
+          (sym (made_is no_provenance 1 (cond b 1 0) i)) (refl, tt);
+  }
+  holds_word _ _ (is_ptr pointer _ small is_public) = record {
+    layout = pointer_layout declarations.target 0;
+    nans = 0;
+    bytes = made_into pointer.provenance (target_bytes declarations.target) pointer.address;
+    has_layout = refl;
+    encodes = pointer_bytes 0 pointer small;
+    each = λ i _.
+        subst (λ it. Encodes Describes memory it (word_bytes pointer.address i))
+          (sym (made_is pointer.provenance (target_bytes declarations.target) pointer.address i))
+          (refl, is_public);
   }
   holds_word _ _ (is_int {ty} n short is_in) = record {
     layout = int_layout declarations.target ty;
@@ -101,7 +128,7 @@ mod _ (declarations : Declarations) (is_little : declarations.target.endianness 
         ∙ ap (λ t. cond t (some (made (width ty / 8) (to_bits ty n))) none) is_in;
     each = λ i less.
         subst (λ it. Encodes Describes memory it (word_bytes (word_of (int ty n)) i))
-          (sym (made_is (width ty / 8) (to_bits ty n) i))
+          (sym (made_is no_provenance (width ty / 8) (to_bits ty n) i))
           (bytes_from_low (width ty / 8) (word_of (int ty n)) (to_bits ty n) (low ty n short) i
               less,
             tt);
@@ -117,43 +144,62 @@ mod _ (declarations : Declarations) (is_little : declarations.target.endianness 
               ap (λ m. to_bits ty n % m) (whole_bytes ty)
               ∙ native.Nat.mod-eq_of_lt (to_bits-lt ty n))
 
-  held_number : (layout : Layout) (n : ℕ) (value : Value) (word : ℕ)
+  held_number : (into : Provenance) (layout : Layout) (n : ℕ) (value : Value) (word : ℕ)
       → layout_of declarations (type_of value) ≡ some layout
-      → ((nans : ℕ) → layout.encode nans value ≡ some (made layout.size n))
+      → ((nans : ℕ) → layout.encode nans value ≡ some (made_into into layout.size n))
       → Holds declarations (Encodes Describes memory) value (word_bytes word)
-      → word % 256 ^ layout.size ≡ n % 256 ^ layout.size
-  held_number layout n value word is_layout encodes holds =
+      → (word % 256 ^ layout.size ≡ n % 256 ^ layout.size)
+        × (0 < layout.size → IsPublic Describes memory into)
+  held_number into layout n value word is_layout encodes holds =
       let same : layout ≡ holds.layout =
         some-injective layout holds.layout (sym is_layout ∙ holds.has_layout) in
-      let bytes : made layout.size n ≡ holds.bytes =
-        some-injective (made layout.size n) holds.bytes (
+      let bytes : made_into into layout.size n ≡ holds.bytes =
+        some-injective (made_into into layout.size n) holds.bytes (
           sym (encodes holds.nans)
           ∙ ap (λ (it : Layout). it.encode holds.nans value) same
           ∙ holds.encodes) in
-      low_from_bytes layout.size word n λ i less.
-        (subst (λ it. Encodes Describes memory it (word_bytes word i))
-          (ap (λ (all : Bytes). all i) (sym bytes) ∙ made_is layout.size n i)
-          (holds.each i (subst (λ (it : Layout). i < it.size) same less))).0
+      let each : (i : ℕ)
+          → i < layout.size
+          → (word_bytes word i ≡ word_bytes n i) × IsPublic Describes memory into =
+        λ i less.
+          subst (λ it. Encodes Describes memory it (word_bytes word i))
+            (ap (λ (all : Bytes). all i) (sym bytes) ∙ made_is into layout.size n i)
+            (holds.each i (subst (λ (it : Layout). i < it.size) same less)) in
+      (low_from_bytes layout.size word n λ i less. (each i less).0, λ some_. (each 0 some_).1)
+
+  held_pointer : (pointer : Pointer) (word : ℕ)
+      → pointer.address < 2 ^ 64
+      → Holds declarations (Encodes Describes memory) (ptr pointer) (word_bytes word)
+      → (word % 2 ^ 64 ≡ pointer.address % 2 ^ 64) × IsPublic Describes memory pointer.provenance
+  held_pointer pointer word small holds =
+      let it =
+        held_number pointer.provenance (pointer_layout declarations.target 0) pointer.address
+          (ptr pointer) word refl (λ nans. pointer_bytes nans pointer small) holds in
+      let size : target_bytes declarations.target ≡ 8 = rw has_words refl in
+      (subst (λ n. word % 256 ^ n ≡ pointer.address % 256 ^ n) size it.0, it.1 (omega only size))
 
   -- And a widened word with those bytes is that word.
-  pub held_word : (kind : Scalar) (value : Value) (word : ℕ)
-      → IsA kind value
+  pub held_word : {Public : Provenance → Type 0} (kind : Scalar) (value : Value) (word : ℕ)
+      → IsA Public kind value
       → word < 2 ^ 64
       → word ≡ widened (type_of value) word
       → Holds declarations (Encodes Describes memory) value (word_bytes word)
       → word ≡ word_of value
   held_word _ _ word (is_bool b) small is_wide holds =
       let low =
-        held_number (bool_layout declarations.target) (cond b 1 0) (bool b) word refl (λ _. refl)
-          holds in
-      is_wide ∙ low ∙ bit_is_low b
+        held_number no_provenance (bool_layout declarations.target) (cond b 1 0) (bool b) word refl
+          (λ _. refl) holds in
+      is_wide ∙ low.0 ∙ bit_is_low b
     where
       bit_is_low : (b : Bool) → cond b 1 0 % 256 ^ 1 ≡ cond b 1 0
       bit_is_low true = refl
       bit_is_low false = refl
+  held_word _ _ word (is_ptr pointer _ less _) small is_wide holds =
+      let it = held_pointer pointer word less holds in omega only (it.0, less, small)
   held_word _ _ word (is_int {ty} n short is_in) small is_wide holds =
       let low =
-        held_number (int_layout declarations.target ty) (to_bits ty n) (int ty n) word refl
+        held_number no_provenance (int_layout declarations.target ty) (to_bits ty n) (int ty n) word
+          refl
           (λ _.
             ap (λ t. cond (t && fits ty n) (some (made (width ty / 8) (to_bits ty n))) none)
               (eqb_IntTy_refl ty)
@@ -162,6 +208,15 @@ mod _ (declarations : Declarations) (is_little : declarations.target.endianness 
       is_wide
       ∙ wide_from_low ty word n short small (
           ap (λ m. word % m) (sym (whole_bytes ty))
-          ∙ low
+          ∙ low.0
           ∙ ap (λ m. to_bits ty n % m) (whole_bytes ty)
           ∙ native.Nat.mod-eq_of_lt (to_bits-lt ty n))
+
+  -- Whoever passes a pointer has made what it points into public.
+  pub held_public : (kind : Scalar) (value : Value) (word : ℕ)
+      → IsA AnyProvenance kind value
+      → Holds declarations (Encodes Describes memory) value (word_bytes word)
+      → HasPublic (IsPublic Describes memory) value
+  held_public _ _ _ (is_bool _) _ = tt
+  held_public _ _ _ (is_int _ _ _) _ = tt
+  held_public _ _ word (is_ptr pointer _ less _) holds = (held_pointer pointer word less holds).1

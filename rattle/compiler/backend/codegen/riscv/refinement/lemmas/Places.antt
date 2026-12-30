@@ -12,13 +12,14 @@ from Rattle.riscv_assembler.specs.Machine use Core
 from Rattle.riscv_refinement.specs.Code use back_by, code_body, jump
 from Rattle.riscv_refinement.specs.Lemmas.Bodies use words
 from Rattle.riscv_refinement.specs.Lemmas.Runs use HasRest, InFrame
+from Rattle.riscv_refinement.specs.Lemmas.Values use HasPublic
 from RattleDenotation.Context use Context, has_type
 from RattleDenotation.Denotation use Flow, after_block, after_iteration, and_then, run_body
 from RattleDenotation.Expressions use Locals
 from RattleDenotation.Operations use Call, Op
 from RattleFunction.Processor use Image
 from RattleLanguage.Syntax use Body, Local, Ty
-from RattleLanguage.Value use Value
+from RattleLanguage.Value use Provenance, Value
 from RattleTrees.Node use ◌⊕◌
 from RattleTrees.Proofs.Tree use again
 from RattleTrees.Tree use Tree, iterate, pure, step, ◌>>=◌
@@ -29,12 +30,14 @@ from std.Logic use ◌⊎◌
 from std.Option use none-ne-some, some, some-injective
 from std.Path use ◌≡◌
 
--- Each local's value has its type.
-abbrev pub AreTyped : Context → List Ty → Locals → Type 0
-AreTyped context types locals =
+-- Each local's value has its type, and this holds of what it points into.
+abbrev pub AreTyped : (Public : Provenance → Type 0) → Context → List Ty → Locals → Type 0
+AreTyped Public context types locals =
     (local : Local) (value : Value)
     → locals local ≡ some value
-    → (ty : Ty) × (get_elem? types local ≡ some ty) × (has_type context value ty ≡ true)
+    → (ty : Ty) × (get_elem? types local ≡ some ty)
+      × (has_type context value ty ≡ true)
+      × HasPublic Public value
 
 -- Every enclosing block ends in the code that is left.
 abbrev pub AreBelow : List ℕ → ℕ → Type 0
@@ -109,8 +112,8 @@ mod _ (context : Context) (types : List Ty) where
           λ depth target is. omega only (are_below place depth target is)
 
     -- An iteration has ended, and the code is at the jump back.
-    pub record IsHead (start : Core) (low top : ℕ) (tree : Tree (Op ⊕ Call) Value) (here : ℕ)
-        (s : Core) : Type 0 where
+    pub record IsHead (Public : Provenance → Type 0) (start : Core) (low top : ℕ)
+        (tree : Tree (Op ⊕ Call) Value) (here : ℕ) (s : Core) : Type 0 where
       pub next : Flow → Tree (Op ⊕ Call) Value
       pub targets : List ℕ
       pub rest : List Instruction
@@ -123,7 +126,7 @@ mod _ (context : Context) (types : List Ty) where
       pub at_head : HasRest image over head (inside ++ (back_by (length inside) ∷ rest))
       pub place : At next targets rest
       pub locals : Locals
-      pub are_typed : AreTyped context types locals
+      pub are_typed : AreTyped Public context types locals
       pub is_here : HasRest image over here (back_by (length inside) ∷ rest)
       pub has_frame : InFrame start low top (words locals) s
       pub is_tree : tree ≡ step (iterate (iteration body) locals >>= next)

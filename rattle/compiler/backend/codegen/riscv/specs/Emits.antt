@@ -6,7 +6,7 @@ from Rattle.riscv_assembler.specs.Encoding use IsSupported, encode
 from Rattle.riscv_assembler.specs.Instructions use Instruction
 from Rattle.riscv_backend.types use statement-Scalar as Scalar
 use Rattle.riscv_refinement.specs.Code
-from Rattle.riscv_refinement.specs.Code use Code, a_bool, an_int, has_code, scalar_of
+from Rattle.riscv_refinement.specs.Code use Code, a_bool, a_pointer, an_int, has_code, scalar_of
 from RattleLanguage.Syntax use Ty
 from std.Bool use false
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -35,6 +35,7 @@ OnSome None _ = Unit
 abbrev pub kind_of : Scalar → Code.Scalar
 kind_of Scalar.Bool = a_bool
 kind_of (Scalar.Int own) = an_int (int_ty_of own)
+kind_of (Scalar.Pointer is_non_null) = a_pointer is_non_null
 
 abbrev pub IsScalar : Ty → Option Scalar → Type 0
 IsScalar ty (Some kind) = scalar_of ty ≡ Some (kind_of kind)

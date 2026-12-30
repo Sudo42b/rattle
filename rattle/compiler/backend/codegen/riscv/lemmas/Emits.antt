@@ -180,6 +180,7 @@ pub is_scalar : (ty : Ty) (found : Option Scalar)
     → has_code (scalar_of ty) ≡ true
 is_scalar ty (some Scalar.Bool) is _ = rw is refl
 is_scalar ty (some (Scalar.Int _)) is _ = rw is refl
+is_scalar ty (some (Scalar.Pointer _)) is _ = rw is refl
 is_scalar _ none _ never = absurd (cc only never)
 
 all-append : (test : Ty → Bool) (xs ys : List Ty)
