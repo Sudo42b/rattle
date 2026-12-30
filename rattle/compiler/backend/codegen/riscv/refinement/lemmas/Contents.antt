@@ -1,0 +1,438 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A scalar in memory: what the processor loads is the word of the value that MIR loads, and what it
+-- stores has the bytes that MIR stores.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.riscv_assembler.specs.Encoding use to_width
+from Rattle.riscv_assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
+from Rattle.riscv_assembler.specs.Machine use load, size, stored
+from Rattle.riscv_refinement.specs.Code use
+    AreSound, Scalar, Shapes, a_bool, a_float, a_pointer, an_int, has_code, has_zeros, moved_bytes,
+    moved_whole, natural, scalar_of, width_of
+from Rattle.riscv_refinement.specs.Convention use word_bytes
+from Rattle.riscv_refinement.specs.Lemmas.Encodings use
+    bytes_from_low, digits_are, whole_bytes, wide_keeps
+from Rattle.riscv_refinement.specs.Lemmas.Values use
+    CanCarry, IsA, carried, is_bool, is_int, is_ptr, lowest, type_of_scalar
+from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, wide, word_of
+from RattleDenotation.Context use Action, Context, concrete, performs, with_layout
+from RattleDenotation.Operations use abort
+from RattleFunction.Agreement use Encodes, IsPublic
+from RattleLanguage.Bytes use
+    Bytes, byte_number, byte_provenance, number_bytes, read_digits, read_number, read_provenance,
+    same_provenance
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Scalars use Layout, bool_layout, float_layout, int_layout, pointer_layout
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy, fits-from_bits, to_bits-from_bits, to_bits-lt
+from RattleLanguage.Syntax use
+    IntTy, Ty, i128, i16, i32, i64, i8, type_overflow, u128, u16, u32, u64, u8
+from RattleLanguage.Target use Target, bits64, little_endian
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use
+    Byte, Pointer, Provenance, Value, bool, byte, eqb_IntTy, fits, from_bits, int, no_provenance,
+    ptr, to_bits, uninit, width
+from RattleMemory.Memory use Memory
+from SailRV64.Bits use sign_extend, truncate
+from SailRV64.Execute use extend_value
+from native.Bool use all_below, eqb, leb, ltb
+use native.Nat
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Bytes
+
+load_is_small : (count address : ℕ) (bytes : ℕ → ℕ) → load count address bytes < 256 ^ count
+unfolding load
+load_is_small zero _ _ = omega
+load_is_small (suc count) address bytes =
+    omega (load_is_small count (address + 1) bytes, native.Nat.pow-succ' 256 count)
+
+pub stored_byte : (count address word : ℕ) (bytes : ℕ → ℕ) (i : ℕ)
+    → i < count
+    → stored count address word bytes (address + i) ≡ word_bytes word i
+unfolding stored
+stored_byte zero _ _ _ _ never = absurd (omega only never)
+stored_byte (suc count) address word bytes zero _ =
+    let here : eqb (address + 0) address ≡ true = grind_qf in rw here omega
+stored_byte (suc count) address word bytes (suc i) less =
+    let differs : eqb (address + suc i) address ≡ false = grind_qf in
+    let rest = stored_byte count (address + 1) (word / 256) bytes i (omega only less) in
+    rw differs (
+      ap (stored count (address + 1) (word / 256) bytes) {x = address + suc i} {y = address + 1 + i}
+        omega
+      ∙ rest
+      ∙ sym (
+          ap (λ d. word / d % 256) (native.Nat.pow-succ' 256 i)
+          ∙ ap (λ q. q % 256) (sym (native.Nat.div-div-eq-div-mul word 256 (256 ^ i)))))
+
+-- Where a store changes nothing, it makes no difference what was there elsewhere.
+pub stored_alike : (count address word : ℕ) (a b : ℕ → ℕ) (at : ℕ)
+    → a at ≡ b at
+    → stored count address word a at ≡ stored count address word b at
+unfolding stored
+stored_alike zero _ _ _ _ _ same = same
+stored_alike (suc count) address word a b at same =
+    ap (cond (eqb at address) (word % 256))
+      (stored_alike count (address + 1) (word / 256) a b at same)
+
+-- ## Values
+
+mod _ (declarations : Declarations) where
+  abbrev pub layout_for : Scalar → Layout
+  layout_for a_bool = bool_layout declarations.target
+  layout_for (an_int ty) = int_layout declarations.target ty
+  layout_for (a_float format) = float_layout declarations.target format
+  layout_for (a_pointer is_non_null) = pointer_layout declarations.target (lowest is_non_null)
+
+  layout_is : (kind : Scalar)
+      → CanCarry kind
+      → layout_of declarations (type_of_scalar kind) ≡ some (layout_for kind)
+  layout_is a_bool _ = refl
+  layout_is (an_int _) _ = refl
+  layout_is (a_float _) never = absurd never
+  layout_is (a_pointer false) _ = refl
+  layout_is (a_pointer true) _ = refl
+
+int_size : (ty : IntTy) → is_short ty ≡ true → width ty / 8 ≡ moved_bytes (an_int ty)
+int_size u128 never = absurd (cc only never)
+int_size i128 never = absurd (cc only never)
+int_size u8 _ = refl
+int_size u16 _ = refl
+int_size u32 _ = refl
+int_size u64 _ = refl
+int_size i8 _ = refl
+int_size i16 _ = refl
+int_size i32 _ = refl
+int_size i64 _ = refl
+
+pub moved_positive : (kind : Scalar) → 0 < moved_bytes kind
+moved_positive kind = elim (width_of kind) as (λ w. 0 < size w) [
+  | Bits8 ↦ omega
+  | Bits16 ↦ omega
+  | Bits32 ↦ omega
+  | Bits64 ↦ omega
+]
+
+pub has_size : (declarations : Declarations) (kind : Scalar)
+    → declarations.target.pointer_size ≡ bits64
+    → CanCarry kind
+    → (layout_for declarations kind).size ≡ moved_bytes kind
+has_size _ a_bool _ _ = refl
+has_size _ (an_int ty) _ short = int_size ty short
+has_size _ (a_float _) _ never = absurd never
+has_size _ (a_pointer _) has_words _ = rw has_words refl
+
+mod _ (declarations : Declarations) (is_little : declarations.target.endianness ≡ little_endian)
+    (has_words : declarations.target.pointer_size ≡ bits64) where
+  mod _ (Describes : Provenance → Type 0) (memory : Memory) where
+    abbrev Public : Provenance → Type 0
+    Public = IsPublic Describes memory
+
+    -- MIR's bytes, and the processor's at this address
+    abbrev pub Stand : (size : ℕ) → Bytes → (address : ℕ) (bytes : ℕ → ℕ) → Type 0
+    Stand size its address bytes =
+        (i : ℕ) → i < size → Encodes Describes memory (its i) (bytes (address + i))
+
+    byte_is : (it : Byte) (n actual : ℕ)
+        → byte_number it ≡ some n
+        → Encodes Describes memory it actual
+        → actual ≡ n
+    byte_is (byte m _) n _ found is = is.0 ∙ some-injective m n found
+    byte_is uninit n _ never _ = absurd (none-ne-some n never)
+
+    number_is : (size : ℕ) (its : Bytes) (n address : ℕ) (bytes : ℕ → ℕ)
+        → ((a : ℕ) → bytes a < 256)
+        → Stand size its address bytes
+        → read_digits size its ≡ some n
+        → load size address bytes ≡ n
+    unfolding load
+    number_is zero _ n _ _ _ _ found = some-injective 0 n found
+    number_is (suc size) its n address bytes small stand found =
+        let (low, is_low, more) =
+          bind_found (byte_number (its 0))
+            (λ low. bind (read_digits size λ i. its (suc i)) λ high. some (low + 256 * high))
+            found in
+        let (high, is_high, last) =
+          bind_found (read_digits size λ i. its (suc i)) (λ high. some (low + 256 * high)) more in
+        let first : bytes (address + 0) ≡ low =
+          byte_is (its 0) low (bytes (address + 0)) is_low (stand 0 omega) in
+        let here : bytes address ≡ low = ap bytes {x = address} {y = address + 0} omega ∙ first in
+        let rest =
+          number_is size (λ i. its (suc i)) high (address + 1) bytes small
+            (λ i less.
+              subst (λ a. Encodes Describes memory (its (suc i)) (bytes a)) {x = address + suc i}
+                {y = address + 1 + i} omega (stand (suc i) (omega only less)))
+            is_high in
+        omega only (here, rest, small address, some-injective (low + 256 * high) n last)
+
+    in_little : (size : ℕ) (its : Bytes) (n address : ℕ) (bytes : ℕ → ℕ)
+        → ((a : ℕ) → bytes a < 256)
+        → Stand size its address bytes
+        → read_number declarations.target.endianness size its ≡ some n
+        → load size address bytes ≡ n
+    in_little size its n address bytes small stand found =
+        number_is size its n address bytes small stand
+          (sym (ap (λ order. read_number order size its) is_little) ∙ found)
+
+    provenance_of :
+        (it : Byte) (actual : ℕ) → Encodes Describes memory it actual → Public (byte_provenance it)
+    provenance_of (byte _ _) _ is = is.1
+    provenance_of uninit _ _ = tt
+
+    provenance_is : (size : ℕ) (its : Bytes) (address : ℕ) (bytes : ℕ → ℕ)
+        → 0 < size
+        → Stand size its address bytes
+        → Public (read_provenance size its)
+    provenance_is size its address bytes some_ stand =
+        either
+          (all_below size λ i. same_provenance (byte_provenance (its i)) (byte_provenance (its 0)))
+      where
+        either : (test : Bool) → Public (cond test (byte_provenance (its 0)) no_provenance)
+        either true = provenance_of (its 0) (bytes (address + 0)) (stand 0 some_)
+        either false = tt
+
+    widened_by_load : (ty : IntTy) (n : ℕ)
+        → is_short ty ≡ true
+        → n < 2 ^ width ty
+        → wide ty n ≡ extend_value (has_zeros (an_int ty)) (to_width (width_of (an_int ty))) n
+    unfolding sign_extend
+    widened_by_load u128 _ never _ = absurd (cc only never)
+    widened_by_load i128 _ never _ = absurd (cc only never)
+    widened_by_load u8 _ _ small = grind
+    widened_by_load u16 _ _ small = grind
+    widened_by_load u32 _ _ small = grind
+    widened_by_load u64 _ _ small = grind
+    widened_by_load i8 _ _ small = grind
+    widened_by_load i16 _ _ small = grind
+    widened_by_load i32 _ _ small = grind
+    widened_by_load i64 _ _ small = grind
+
+    -- The word that a load of `kind` gives from here
+    abbrev pub loaded_word : Scalar → (address : ℕ) (bytes : ℕ → ℕ) → ℕ
+    loaded_word kind address bytes =
+        extend_value (has_zeros kind) (to_width (width_of kind))
+          (load (moved_bytes kind) address bytes)
+
+    pub decodes : (kind : Scalar) (its : Bytes) (value : Value) (address : ℕ) (bytes : ℕ → ℕ)
+        → CanCarry kind
+        → ((a : ℕ) → bytes a < 256)
+        → Stand (moved_bytes kind) its address bytes
+        → (layout_for declarations kind).decode its ≡ some value
+        → IsA Public kind value × (loaded_word kind address bytes ≡ word_of value)
+    unfolding sign_extend
+    decodes a_bool its value address bytes _ small stand found =
+        let (n, is_n, more) =
+          bind_found (read_number declarations.target.endianness 1 its)
+            (λ n. only_if (ltb n 2) (bool (eqb n 1))) found in
+        let (less, same) = only_if_found (ltb n 2) (bool (eqb n 1)) more in
+        let is = in_little 1 its n address bytes small stand is_n in
+        subst (λ v. IsA Public a_bool v × (load 1 address bytes ≡ word_of v)) same
+          (is_bool (eqb n 1), is ∙ grind_qf only less)
+    decodes (an_int ty) its value address bytes short small stand found =
+        let same_size = int_size ty short in
+        let (n, is_n, more) =
+          bind_found (read_number declarations.target.endianness (width ty / 8) its)
+            (λ bits. some (int ty (from_bits ty bits))) found in
+        let is =
+          in_little (width ty / 8) its n address bytes small
+            (subst (λ count. Stand count its address bytes) (sym same_size) stand) is_n in
+        let less : n < 2 ^ width ty =
+          subst (λ m. n < m) (whole_bytes ty)
+            (subst (λ m. m < 256 ^ (width ty / 8)) is
+              (load_is_small (width ty / 8) address bytes)) in
+        subst (λ v. IsA Public (an_int ty) v × (loaded_word (an_int ty) address bytes ≡ word_of v))
+          (some-injective (int ty (from_bits ty n)) value more)
+          (is_int (from_bits ty n) short (fits-from_bits ty n less),
+            ap (extend_value (has_zeros (an_int ty)) (to_width (width_of (an_int ty))))
+                (ap (λ count. load count address bytes) (sym same_size) ∙ is)
+              ∙ sym (widened_by_load ty n short less)
+              ∙ ap (wide ty) (sym (to_bits-from_bits ty n less)))
+    decodes (a_float _) _ _ _ _ never _ _ _ = absurd never
+    decodes (a_pointer is_non_null) its value address bytes _ small stand found =
+        let lower = lowest is_non_null in
+        let at : ℕ → Pointer = λ n. record { address = n; provenance = read_provenance 8 its } in
+        let (n, is_n, more) =
+          bind_found (read_number declarations.target.endianness 8 its)
+            (λ n. only_if (leb lower n) (ptr (at n))) (rw has_words at found) in
+        let (above, same) = only_if_found (leb lower n) (ptr (at n)) more in
+        let is = in_little 8 its n address bytes small stand is_n in
+        let less : n < 2 ^ 64 =
+          let below = load_is_small 8 address bytes in omega only (is, below) in
+        subst
+          (λ v.
+            IsA Public (a_pointer is_non_null) v
+            × (loaded_word (a_pointer is_non_null) address bytes ≡ word_of v))
+          same
+          (is_ptr (at n) (grind_qf only above) less (provenance_is 8 its address bytes omega stand),
+            ap (sign_extend 64 64) is ∙ grind only less)
+
+    -- What a store of `kind` writes here, from a register with this word
+    abbrev pub stored_word : Scalar → (word address : ℕ) (bytes : ℕ → ℕ) → ℕ → ℕ
+    stored_word kind word address bytes =
+        stored (moved_bytes kind) address (truncate (moved_bytes kind * 8) word) bytes
+
+    number_stands : (count : ℕ) {word n address : ℕ} {bytes : ℕ → ℕ} (into : Provenance)
+        → Public into
+        → word % 256 ^ count ≡ n % 256 ^ count
+        → Stand count
+            (number_bytes declarations.target.endianness count n into)
+            address
+            (stored count address word bytes)
+    number_stands count {word} {n} {address} {bytes} into is_public same i less =
+        subst (λ it. Encodes Describes memory it (stored count address word bytes (address + i)))
+          (sym (ap (λ order. number_bytes order count n into i) is_little ∙ digits_are n into i))
+          (stored_byte count address word bytes i less ∙ bytes_from_low count word n same i less,
+            is_public)
+
+    pub encodes : (kind own : Scalar) (value : Value) (its : Bytes) (address : ℕ) (bytes : ℕ → ℕ)
+        → CanCarry kind
+        → IsA Public own value
+        → (layout_for declarations kind).encode 0 value ≡ some its
+        → Stand (moved_bytes kind) its address (stored_word kind (word_of value) address bytes)
+    encodes a_bool _ _ its address bytes _ (is_bool b) found =
+        let made = number_bytes declarations.target.endianness 1 (cond b 1 0) no_provenance in
+        subst (λ it. Stand 1 it address (stored_word a_bool (cond b 1 0) address bytes))
+          (some-injective made its found) (number_stands 1 no_provenance tt (low b))
+      where
+        low : (b : Bool) → cond b 1 0 % 2 ^ 8 % 256 ^ 1 ≡ cond b 1 0 % 256 ^ 1
+        low true = refl
+        low false = refl
+    encodes (an_int ty) _ _ its address bytes short (is_int {ty = own} n _ _) found =
+        let made =
+          number_bytes declarations.target.endianness (width ty / 8) (to_bits ty n) no_provenance in
+        let (passes, same) = only_if_found (eqb_IntTy own ty && fits ty n) made found in
+        let is_own : own ≡ ty = eq_of_eqb_IntTy own ty (grind_qf only passes) in
+        let bits = to_bits ty n in
+        let count = width ty / 8 in
+        let low : wide ty bits % 2 ^ (count * 8) % 256 ^ count ≡ bits % 256 ^ count =
+          cut ty (wide ty bits) short ∙ wide_keeps ty bits short (to_bits-lt ty n) in
+        subst
+          (λ it.
+            Stand (moved_bytes (an_int ty)) its address
+              (stored_word (an_int ty) (wide it (to_bits it n)) address bytes))
+          (sym is_own)
+          (subst
+            (λ it.
+              Stand (moved_bytes (an_int ty)) it address
+                (stored_word (an_int ty) (wide ty bits) address bytes))
+            same
+            (subst
+              (λ m. Stand m made address (stored m address (truncate (m * 8) (wide ty bits)) bytes))
+              (int_size ty short) (number_stands count no_provenance tt low)))
+      where
+        cut : (ty : IntTy) (word : ℕ)
+            → is_short ty ≡ true
+            → word % 2 ^ (width ty / 8 * 8) % 256 ^ (width ty / 8) ≡ word % 256 ^ (width ty / 8)
+        cut u128 _ never = absurd (cc only never)
+        cut i128 _ never = absurd (cc only never)
+        cut _ _ _ = omega
+    encodes (a_float _) _ _ _ _ _ never _ _ = absurd never
+    encodes (a_pointer is_non_null) _ _ its address bytes _ (is_ptr pointer _ less is_public)
+          found =
+        let made =
+          number_bytes declarations.target.endianness 8 pointer.address pointer.provenance in
+        let (_, same) =
+          only_if_found (leb (lowest is_non_null) pointer.address && ltb pointer.address (256 ^ 8))
+            made (rw has_words at found) in
+        subst
+          (λ it.
+            Stand 8 it address (stored_word (a_pointer is_non_null) pointer.address address bytes))
+          same (number_stands 8 pointer.provenance is_public (omega only less))
+    encodes a_bool _ _ its _ _ _ (is_int _ _ _) never = absurd (none-ne-some its never)
+    encodes a_bool _ _ its _ _ _ (is_ptr _ _ _ _) never = absurd (none-ne-some its never)
+    encodes (an_int _) _ _ its _ _ _ (is_bool _) never = absurd (none-ne-some its never)
+    encodes (an_int _) _ _ its _ _ _ (is_ptr _ _ _ _) never = absurd (none-ne-some its never)
+    encodes (a_pointer _) _ _ its _ _ _ (is_bool _) never = absurd (none-ne-some its never)
+    encodes (a_pointer _) _ _ its _ _ _ (is_int _ _ _) never = absurd (none-ne-some its never)
+
+-- What MIR knows of a type whose scalar the code moves whole
+pub record IsMoved (context : Context) (ty : Ty) (kind : Scalar) : Type 0 where
+  pub can : CanCarry kind
+  pub has_size : (layout_for context.declarations kind).size ≡ moved_bytes kind
+  pub has_align : (layout_for context.declarations kind).align ≡ moved_bytes kind
+  pub is_found : (next : Layout → Option Action)
+      → (bind (concrete context ty) λ own. with_layout context own next)
+        ≡ next (layout_for context.declarations kind)
+
+pub is_moved :
+    (context : Context) (has_words : context.declarations.target.pointer_size ≡ bits64)
+    (shapes : Shapes) (ty : Ty) (kind : Scalar)
+    → AreSound shapes context
+    → moved_whole shapes ty ≡ some kind
+    → IsMoved context ty kind
+is_moved context has_words shapes ty kind sound found =
+    let (own, is_own, more) =
+      bind_found (scalar_of ty)
+        (λ kind.
+          bind (shapes.align ty)
+            λ align. only_if (has_code (some kind) && eqb align (moved_bytes kind)) kind)
+        found in
+    let (align, is_align, last) =
+      bind_found (shapes.align ty)
+        (λ align. only_if (has_code (some own) && eqb align (moved_bytes own)) own) more in
+    let (passes, same) =
+      only_if_found (has_code (some own) && eqb align (moved_bytes own)) own last in
+    subst (IsMoved context ty) same
+      let (is_type, can) = carried context has_words ty own is_own (grind_qf only passes) in
+        let is_layout = layout_is context.declarations own can in
+        let (layout, is_there, has_align) = sound ty align is_align in
+        let same_layout : layout ≡ layout_for context.declarations own =
+          some-injective layout (layout_for context.declarations own) (
+            sym is_there
+            ∙ ap (λ found. bind found (layout_of context.declarations)) is_type
+            ∙ is_layout) in
+        let is_align_too : align ≡ moved_bytes own = grind_qf only passes in
+        record {
+          can = can;
+          has_size = has_size context.declarations own has_words can;
+          has_align = ap (λ (it : Layout). it.align) (sym same_layout) ∙ has_align ∙ is_align_too;
+          is_found = λ next.
+              ap (λ found. bind found λ own. with_layout context own next) is_type
+              ∙ ap
+                  (λ (found : Option Layout). elim found [
+                    | some layout ↦ next layout
+                    | none ↦ performs (abort type_overflow) absurd
+                  ])
+                  is_layout;
+        }
+
+-- A target that has every scalar at a multiple of its size
+abbrev pub AlignsNaturally : Target → Type 0
+AlignsNaturally target = (target.pointer_align ≡ 8) × (8 ≤ target.int_max_align)
+
+natural_align : (declarations : Declarations) (kind : Scalar)
+    → CanCarry kind
+    → AlignsNaturally declarations.target
+    → (layout_for declarations kind).align ≡ moved_bytes kind
+natural_align _ a_bool _ _ = refl
+natural_align _ (a_float _) never _ = absurd never
+natural_align _ (a_pointer _) _ aligns = aligns.0
+natural_align declarations (an_int ty) short aligns =
+    let small : moved_bytes (an_int ty) ≤ 8 = most (width_of (an_int ty)) in
+    ap (λ bytes. min bytes declarations.target.int_max_align) (int_size ty short)
+    ∙ grind_qf only (small, aligns.1)
+  where
+    most : (w : Width) → size w ≤ 8
+    most Bits8 = omega
+    most Bits16 = omega
+    most Bits32 = omega
+    most Bits64 = omega
+
+pub natural_is_sound :
+    (context : Context) (has_words : context.declarations.target.pointer_size ≡ bits64)
+    → AlignsNaturally context.declarations.target
+    → AreSound natural context
+natural_is_sound context has_words aligns ty align found =
+    let (kind, is_kind, last) =
+      bind_found (scalar_of ty) (λ kind. only_if (has_code (some kind)) (moved_bytes kind)) found in
+    let (has, same) = only_if_found (has_code (some kind)) (moved_bytes kind) last in
+    let (is_type, can) = carried context has_words ty kind is_kind has in
+    (layout_for context.declarations kind,
+      ap (λ found. bind found (layout_of context.declarations)) is_type
+        ∙ layout_is context.declarations kind can,
+      natural_align context.declarations kind can aligns ∙ same)

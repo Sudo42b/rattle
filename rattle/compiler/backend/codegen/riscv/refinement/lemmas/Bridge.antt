@@ -27,48 +27,17 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
   abbrev pub moved : State processor → Cpu chip.Registers → (count : ℕ) → State processor
   moved base cpu count = record base { cpu = cpu; instructions = count }
 
-  mod _ (base : State processor)
-      (is_ours : (address : ℕ)
-        → in_range mine address ≡ true
-        → is_private setting base.memory address ≡ true) where
-    passes : (allows : ℕ → Bool) (part : Range)
-        → ((address : ℕ) → in_range mine address ≡ true → allows address ≡ true)
-        → IsMine mine part
-        → AllPass allows part
-    passes allows part all is_mine = record {
-      each = λ address above below. all address (grind_qf only (is_mine.is_in, above, below));
-      is_low = grind_qf only (is_mine.is_in, is_low);
-      is_aligned = is_mine.is_aligned;
-    }
-
-    allowed : (cpu : Cpu chip.Registers) (count : ℕ) (access : Option Access)
-        → StaysIn mine access
-        → Allows (plain_rights processor setting (moved base cpu count)) access
-    allowed cpu count none _ = tt
-    allowed cpu count (some (reads part)) is_mine =
-        passes _ part
-          (λ address inside. let private = is_ours address inside in grind_qf only private) is_mine
-    allowed cpu count (some (writes part)) is_mine =
-        passes _ part
-          (λ address inside. let private = is_ours address inside in grind_qf only private) is_mine
-    allowed _ _ (some (updates _)) never = never
-
-    -- What holds of the registers and the count at the end is known from here on.
-    abbrev Ends : (Goal : ℕ → Core → Type 0) (Done : State processor → Type 0) (least : ℕ) → Type 0
-    Ends Goal Done least =
-        (registers : chip.Registers) (count there : ℕ) (last : Core)
-        → least ≤ count
-        → Goal there last
-        → Shows chip registers there last
-        → Reaches processor setting Done
-            (moved base (record { registers = registers; bytes = last.bytes }) count)
-
-    one_step : {Done : State processor → Type 0} {here : ℕ} {s : Core} (i : Instruction)
+  mod _ (base : State processor) where
+    pub one_step : {Done : State processor → Type 0} {here : ℕ} {s : Core} (i : Instruction)
         → HasBytes setting.image here (encode i)
         → IsSupported i
         → CanExecute i here s
-        → StaysIn mine (access_of i s)
-        → (registers : chip.Registers) (count : ℕ) → Shows chip registers here s
+        → (registers : chip.Registers) (count : ℕ)
+        → Allows
+            (plain_rights processor setting
+              (moved base (record { registers = registers; bytes = s.bytes }) count))
+            (access_of i s)
+        → Shows chip registers here s
         → ((after : chip.Registers)
             → Shows chip after (destination i here s) (execute i here s)
             → Reaches processor setting Done (
@@ -77,13 +46,12 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
                   (suc count)))
         → Reaches processor setting Done
             (moved base (record { registers = registers; bytes = s.bytes }) count)
-    one_step {Done} {here} {s} i has supported can stays registers count shows more =
+    one_step {Done} {here} {s} i has supported can registers count allows shows more =
         let cpu : Cpu chip.Registers = record { registers = registers; bytes = s.bytes } in
         assumes λ valid.
           let goes =
             follows.executes setting.image (plain_rights processor setting (moved base cpu count)) i
-              here registers s has supported shows valid.0.has_bytes can
-              (allowed cpu count (access_of i s) stays) in
+              here registers s has supported shows valid.0.has_bytes can allows in
           by_instruction goes.0 λ after stepped.
             let (now_shows, same) = goes.1 after stepped in
             subst
@@ -92,30 +60,77 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
                   (moved base (record { registers = after.registers; bytes = bytes }) (suc count)))
               (sym same) (more after.registers now_shows)
 
-    runs_reach :
-        {Goal : ℕ → Core → Type 0} {Done : State processor → Type 0} (least : ℕ) {here : ℕ}
-        {s : Core}
-        → Ends Goal Done least
-        → Runs setting.image mine Goal here s
-        → (registers : chip.Registers) (count : ℕ) → least ≤ count
-        → Shows chip registers here s
-        → Reaches processor setting Done
-            (moved base (record { registers = registers; bytes = s.bytes }) count)
-    runs_reach least {here} {s} finish (ends done) registers count enough shows =
-        finish registers count here s enough done shows
-    runs_reach least finish (does i has supported can stays more) registers count enough shows =
-        one_step i has supported can stays registers count shows λ after now_shows.
-          runs_reach least finish more after (suc count) (omega only enough) now_shows
+    mod _
+        (is_ours : (address : ℕ)
+          → in_range mine address ≡ true
+          → is_private setting base.memory address ≡ true) where
+      passes : (allows : ℕ → Bool) (part : Range)
+          → ((address : ℕ) → in_range mine address ≡ true → allows address ≡ true)
+          → IsMine mine part
+          → AllPass allows part
+      passes allows part all is_mine = record {
+        each = λ address above below. all address (grind_qf only (is_mine.is_in, above, below));
+        is_low = grind_qf only (is_mine.is_in, is_low);
+        is_aligned = is_mine.is_aligned;
+      }
 
-    -- The code moves at least once.
-    pub runs_on_reach :
-        {Goal : ℕ → Core → Type 0} {Done : State processor → Type 0} {here : ℕ} {s : Core}
-        (registers : chip.Registers) (count : ℕ)
-        → Ends Goal Done (suc count)
-        → RunsOn setting.image mine Goal here s
-        → Shows chip registers here s
-        → Reaches processor setting Done
-            (moved base (record { registers = registers; bytes = s.bytes }) count)
-    runs_on_reach registers count finish (starts i has supported can stays more) shows =
-        one_step i has supported can stays registers count shows
-          λ after now_shows. runs_reach (suc count) finish more after (suc count) omega now_shows
+      allowed : (cpu : Cpu chip.Registers) (count : ℕ) (access : Option Access)
+          → StaysIn mine access
+          → Allows (plain_rights processor setting (moved base cpu count)) access
+      allowed cpu count none _ = tt
+      allowed cpu count (some (reads part)) is_mine =
+          passes _ part
+            (λ address inside. let private = is_ours address inside in grind_qf only private)
+            is_mine
+      allowed cpu count (some (writes part)) is_mine =
+          passes _ part
+            (λ address inside. let private = is_ours address inside in grind_qf only private)
+            is_mine
+      allowed _ _ (some (updates _)) never = never
+
+      -- What holds of the registers and the count at the end is known from here on.
+      abbrev Ends :
+          (Goal : ℕ → Core → Type 0) (Done : State processor → Type 0) (least : ℕ) → Type 0
+      Ends Goal Done least =
+          (registers : chip.Registers) (count there : ℕ) (last : Core)
+          → least ≤ count
+          → Goal there last
+          → Shows chip registers there last
+          → Reaches processor setting Done
+              (moved base (record { registers = registers; bytes = last.bytes }) count)
+
+      pub runs_reach :
+          {Goal : ℕ → Core → Type 0} {Done : State processor → Type 0} (least : ℕ) {here : ℕ}
+          {s : Core}
+          → Ends Goal Done least
+          → Runs setting.image mine Goal here s
+          → (registers : chip.Registers) (count : ℕ) → least ≤ count
+          → Shows chip registers here s
+          → Reaches processor setting Done
+              (moved base (record { registers = registers; bytes = s.bytes }) count)
+      runs_reach least {here} {s} finish (ends done) registers count enough shows =
+          finish registers count here s enough done shows
+      runs_reach least {s = s} finish (does i has supported can stays more) registers count enough
+            shows =
+          one_step i has supported can registers count
+            (allowed (record { registers = registers; bytes = s.bytes }) count (access_of i s)
+              stays)
+            shows
+            λ after now_shows.
+              runs_reach least finish more after (suc count) (omega only enough) now_shows
+
+      -- The code moves at least once.
+      pub runs_on_reach :
+          {Goal : ℕ → Core → Type 0} {Done : State processor → Type 0} {here : ℕ} {s : Core}
+          (registers : chip.Registers) (count : ℕ)
+          → Ends Goal Done (suc count)
+          → RunsOn setting.image mine Goal here s
+          → Shows chip registers here s
+          → Reaches processor setting Done
+              (moved base (record { registers = registers; bytes = s.bytes }) count)
+      runs_on_reach {s = s} registers count finish (starts i has supported can stays more) shows =
+          one_step i has supported can registers count
+            (allowed (record { registers = registers; bytes = s.bytes }) count (access_of i s)
+              stays)
+            shows
+            λ after now_shows. runs_reach (suc count) finish more after (suc count) omega now_shows

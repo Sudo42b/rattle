@@ -183,6 +183,14 @@ mod _ (image : Image) {over : ℕ} (mine : Range)
     | starts i bytes supported can stays more ↦ does i bytes supported can stays more
   ]
 
+-- The code after the next instruction, which isn't the last thing in the image
+pub next_is : {image : Image} {over : ℕ} (here : ℕ) {i : Instruction} {rest : List Instruction}
+    → ((address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47)
+    → HasRest image over here (i ∷ rest)
+    → here + 4 ≡ add_bits 64 here 4
+unfolding add_bits
+next_is here is_low has = let less = is_low (here + 0) _ (has.0.0.byte 0 is_long) in omega less
+
 -- ## Homes
 
 -- `sp` and the registers that statements compute in

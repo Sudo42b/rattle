@@ -14,30 +14,33 @@
 -- then. No label is ever filled in later.
 --
 -- It covers functions with no generics, whose locals are integers of up to 64 bits, `bool`s or
--- pointers, and whose body only assigns, branches, loops and returns. `Scalar` and `Plan` have the
--- shape that they have for x86-64, but for a pointer, which is no integer here. So a float and a
+-- pointers, and whose body only assigns, stores, branches, loops and returns. A load or store moves
+-- one scalar, in one instruction. `Scalar` and `Plan` have the shape that they have for x86-64, but for a pointer, which is no integer here. So a float and a
 -- function's tables have their places, and `Never` for their code. The functions call nothing, so
 -- their frame lies in the stack that is kept below the limit, and `ra` stays where it is.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Rattle.riscv_assembler.specs.Instructions use
-    A0, A1, A2, A3, A4, A5, A6, A7, Add, Addi, Addiw, And, Andi, Bits64, Bne, Branch, Div, Divw,
-    Instruction, Jal, Jalr, Load, Mul, Mulh, Mulhu, Multiply, OpImm, Or, Ra, Reg, RegWord, Register,
-    Rem, Remw, Shift, Sll, Slli, Slt, Sltiu, Sltu, Sp, Sra, Srai, Srl, Srli, Srlw, Store, Sub, T0,
-    T1, T2, T3, T4, T5, T6, Xor, Xori, Zero
+    A0, A1, A2, A3, A4, A5, A6, A7, Add, Addi, Addiw, And, Andi, Bits16, Bits32, Bits64, Bits8, Bne,
+    Branch, Div, Divw, Instruction, Jal, Jalr, Load, Mul, Mulh, Mulhu, Multiply, OpImm, Or, Ra, Reg,
+    RegWord, Register, Rem, Remw, Shift, Sll, Slli, Slt, Sltiu, Sltu, Sp, Sra, Srai, Srl, Srli,
+    Srlw, Store, Sub, T0, T1, T2, T3, T4, T5, T6, Width, Xor, Xori, Zero
+from Rattle.riscv_assembler.specs.Machine use size
 from Rattle.riscv_refinement.specs.Convention use widened, word_register
+from RattleDenotation.Context use Context, type_layout
 from RattleDenotation.Tables use builds_tables
 from RattleIeee.Float use Format
+from RattleLanguage.Layout.Scalars use Layout
 from RattleLanguage.Options use all, bind, only_if
 from RattleLanguage.Syntax use
-    Arms, BinaryOp, Body, Function, Generics, IntTy, Local, Operand, Rvalue, Statement, Ty, UnaryOp,
-    abs, add, arm, assign, binary, bit_and, bit_deposit, bit_extract, bit_nand, bit_or, bit_xor,
-    block, carryless_mul, cast, constant, copy, count_ones, div, eq, exit, float, ge, gt, i128, i16,
-    i32, i64, i8, int, isize, le, leading_zeros, local_types, loop, lt, max, maybe_nan, min, mul,
-    ne, neg, non_null, operand, otherwise, raw_pointer, rem, return, reverse_bits, rotate_left,
-    rotate_right, saturating, saturating_cast, shl, shr, skip, strict, sub, swap_bytes, switch,
-    three_way, trailing_zeros, truncating_cast, u128, u16, u32, u64, u8, unary, unreachable, usize,
-    wrapping, ◌⨾◌
+    Arms, BinaryOp, Body, Function, Generics, IntTy, Local, Operand, Place, Rvalue, Statement, Ty,
+    UnaryOp, abs, add, arm, assign, binary, bit_and, bit_deposit, bit_extract, bit_nand, bit_or,
+    bit_xor, block, carryless_mul, cast, constant, copy, count_ones, deref, div, eq, exit, float,
+    ge, gt, i128, i16, i32, i64, i8, int, isize, le, leading_zeros, load, local_types, loop, lt,
+    max, maybe_nan, min, mul, ne, neg, non_null, operand, otherwise, raw_pointer, rem, return,
+    reverse_bits, rotate_left, rotate_right, saturating, saturating_cast, shl, shr, skip, store,
+    strict, sub, swap_bytes, switch, three_way, trailing_zeros, truncating_cast, u128, u16, u32,
+    u64, u8, unary, unreachable, usize, wrapping, ◌⨾◌
 from RattleLanguage.Types use scalar
 from RattleLanguage.Value use is_signed, width
 from RattleTables.Requests use Needs
@@ -47,6 +50,7 @@ from native.List use get_elem?, length
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
+from std.Path use ◌≡◌
 
 abbrev pub Code : Type 0
 Code = Option (List Instruction)
@@ -82,6 +86,49 @@ has_code (some (an_int _)) = true
 has_code (some (a_pointer _)) = true
 has_code _ = false
 
+abbrev pub width_of : Scalar → Width
+width_of a_bool = Bits8
+width_of (an_int u8) = Bits8
+width_of (an_int i8) = Bits8
+width_of (an_int u16) = Bits16
+width_of (an_int i16) = Bits16
+width_of (an_int u32) = Bits32
+width_of (an_int i32) = Bits32
+width_of _ = Bits64
+
+-- Whether a load widens such a value with zeros
+abbrev pub has_zeros : Scalar → Bool
+has_zeros a_bool = true
+has_zeros (an_int u8) = true
+has_zeros (an_int u16) = true
+has_zeros _ = false
+
+abbrev pub moved_bytes : Scalar → ℕ
+moved_bytes kind = size (width_of kind)
+
+-- What the code depends on of its types' layouts
+pub record Shapes : Type 0 where
+  pub align : Ty → Option ℕ  -- `none` if it isn't known
+
+-- Each scalar at a multiple of its size, as LP64 has them
+abbrev pub natural : Shapes
+natural = record {
+  align = λ ty. bind (scalar_of ty) λ kind. only_if (has_code (some kind)) (moved_bytes kind);
+}
+
+-- What the proof assumes of them, in one call of the function
+abbrev pub AreSound : Shapes → Context → Type 0
+AreSound shapes context =
+    (ty : Ty) (align : ℕ)
+    → shapes.align ty ≡ some align
+    → (layout : Layout) × (type_layout context ty ≡ some layout) × (layout.align ≡ align)
+
+-- The scalar that one load or store moves. A misaligned one can trap, so MIR has to rule that out.
+abbrev pub moved_whole : Shapes → Ty → Option Scalar
+moved_whole shapes ty = bind (scalar_of ty) λ kind.
+    bind (shapes.align ty)
+      λ align. only_if (has_code (some kind) && eqb align (moved_bytes kind)) kind
+
 -- Where some code is among its function's scopes
 pub record Nest : Type 0 where
   pub item : Item  -- the function, or the scope that the code is in
@@ -90,6 +137,7 @@ pub record Nest : Type 0 where
 -- What all of a function's code shares
 pub record Plan : Type 0 where
   pub f : Function
+  pub shapes : Shapes
   pub instantiates : Bool  -- its frame holds its table
   pub needs : Needs
   pub is_plain : Bool  -- its table is globals
@@ -487,6 +535,25 @@ mod _ (count : ℕ) where  -- of the locals
       bind (convert_saturating (scalar_of from) (scalar_of to)) λ rest. some (first ++ rest)
   code_rvalue _ = Never
 
+mod _ (shapes : Shapes) (count : ℕ) where  -- of the locals
+  -- From memory, at the address in `t0`
+  abbrev pub code_load : Place → Code
+  code_load (deref pointer ty) = bind (load_operand count T0 pointer) λ first.
+      bind (moved_whole shapes ty)
+        λ kind. some (first ++ [ Load T0 (has_zeros kind) (width_of kind) T0 0 ])
+  code_load _ = Never
+
+  abbrev pub code_store : Place → Operand → Code
+  code_store (deref pointer ty) source = bind (load_operand count T0 pointer) λ first.
+      bind (load_operand count T1 source) λ second.
+        bind (moved_whole shapes ty)
+          λ kind. some (first ++ second ++ [ Store (width_of kind) T1 T0 0 ])
+  code_store _ _ = Never
+
+  abbrev pub code_value : Rvalue → Code
+  code_value (load place) = code_load place
+  code_value rvalue = code_rvalue count rvalue
+
 -- ## Statements
 
 -- Passes this many instructions. It reaches 1 MiB, and a branch only 4 KiB, so each branch just
@@ -507,7 +574,7 @@ code_tests own past (key ∷ keys) = bind (code_tests own past keys) λ others.
       ++ (Branch Bne T0 T1 8 ∷ enter)
       ++ others)
 
-mod _ (types : List Ty) (size : ℕ) where  -- of the locals and of the frame
+mod _ (shapes : Shapes) (types : List Ty) (size : ℕ) where  -- of the locals and of the frame
   abbrev pub operand_scalar : Operand → Option Scalar
   operand_scalar (copy local) = bind (get_elem? types local) scalar_of
   operand_scalar (constant ty _) = scalar_of ty
@@ -518,7 +585,9 @@ mod _ (types : List Ty) (size : ℕ) where  -- of the locals and of the frame
     pub code_statement : (below : ℕ) (targets : List ℕ) → Statement → Code
     code_statement _ _ (assign target rvalue) =
         bind (only_if (ltb target (length types)) target) λ _.
-          bind (code_rvalue (length types) rvalue) λ first. some (first ++ [ store_home T0 target ])
+          bind (code_value shapes (length types) rvalue)
+            λ first. some (first ++ [ store_home T0 target ])
+    code_statement _ _ (store place source) = code_store shapes (length types) place source
     code_statement below targets (Statement.cond condition on_true on_false) =
         bind (load_operand (length types) T0 condition) λ test.
           bind (code_body below targets on_false) λ other. bind (jump (length other)) λ finish.
@@ -589,6 +658,6 @@ code_of plan =
     let count = length (local_types f) in
     let size = frame_size count in
     cond (is_covered plan)
-      (bind (code_body (local_types f) size 0 [] f.body) λ body.
+      (bind (code_body plan.shapes (local_types f) size 0 [] f.body) λ body.
         some (OpImm Addi Sp Sp (2 ^ 12 - size) ∷ store_parameters 0 (length f.parameters) ++ body))
       Never

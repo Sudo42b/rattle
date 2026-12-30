@@ -1,14 +1,15 @@
-//! Tests the generator against the interpreter, on random functions over integers and
-//! pointers, which they only pass on.
+//! Tests the generator against the interpreter, on random functions over integers and pointers. Some
+//! parameters point into 16 bytes of memory, which the function loads from and stores to. It only
+//! passes on the other pointers.
 //!
-//! This prints an assembly file with each function's code, the arguments of its call and the result
-//! that the interpreter gives. `check.c` makes the calls on RV64, and `compare.sh` runs it all.
+//! This prints an assembly file with each function's code, the arguments of its call, and the result
+//! and the memory that the interpreter gives. `check.c` makes the calls on RV64, and `compare.sh` runs it all.
 
 use base::ItemId;
 use interpreter::{Fault, Options, Outcome, Program};
 use mir::{
     ArmBuf, BinaryOp, BodyBuf, Entry, Format, Function, FunctionRef, Generics, IntTy, List, Mode,
-    Operand, PackedFunction, Place, Rvalue, Statement, Ty, UnaryOp,
+    Operand, PackedFunction, Place, Projection, Rvalue, Statement, Ty, UnaryOp,
 };
 
 const USAGE: &str = "usage: riscv_fuzz SEED COUNT";
@@ -63,17 +64,20 @@ fn main() {
     let (mut code, mut calls) = (String::new(), String::new());
     let (mut made, mut faulted) = (0u32, 0u32);
     while made < count {
-        let packed = random_function(&mut random);
+        let (packed, cells) = random_function(&mut random);
         let function = packed.get();
+        let before = [random.word(), random.word()];
         let arguments: Vec<u64> = function
             .parameters
             .clone()
             .map(|ty| random.bits(ty))
             .collect();
-        let Some(result) = interpret(&packed, &arguments) else {
+        let run = |wanted: Wanted| interpret(&packed, &cells, &arguments, before, wanted);
+        let Some(result) = run(Wanted::Result) else {
             faulted += 1;
             continue;
         };
+        let after = [0, 1].map(|word| run(Wanted::Word(word)).expect("it returned before"));
 
         let bytes = riscv_backend::compile(&function).expect("the generator covers it");
         code.push_str(&format!("f{made}:\n"));
@@ -88,10 +92,14 @@ fn main() {
         let mut types = function.parameters.clone();
         for index in 0..8 {
             let ty = types.next().unwrap_or(Ty::Usize);
-            let bits = arguments.get(index).copied().unwrap_or(0);
-            calls.push_str(&format!(", {}, {bits}", kind(ty)));
+            let (kind, bits) = match cells.offset(index as u32) {
+                Some(offset) => (IN_MEMORY, offset as u64),
+                None => (kind(ty), arguments.get(index).copied().unwrap_or(0)),
+            };
+            calls.push_str(&format!(", {kind}, {bits}"));
         }
-        calls.push_str("\n");
+        let ([a, b], [c, d]) = (before, after);
+        calls.push_str(&format!(", {a}, {b}, {c}, {d}\n"));
         made += 1;
     }
 
@@ -106,6 +114,31 @@ fn width(ty: Ty) -> u32 {
         Ty::Int(own) => own.width(),
         _ => 64,
     }
+}
+
+/// How `check.c` names a pointer into the memory. Its bits are the offset.
+const IN_MEMORY: u32 = 2;
+
+/// The parameters that point into the memory, from `first` on, and where they point.
+#[derive(Drop)]
+struct Cells {
+    first: u32,
+    offsets: Vec<u32>,
+}
+
+impl Cells {
+    fn offset(&self, local: u32) -> Option<u32> {
+        self.offsets
+            .get(local.checked_sub(self.first)? as usize)
+            .copied()
+    }
+}
+
+/// What a run gives: the function's result, or a word of the memory that it leaves.
+#[derive(Clone, Copy)]
+enum Wanted {
+    Result,
+    Word(u32),
 }
 
 /// How `check.c` names the type.
@@ -124,13 +157,23 @@ fn is_signed(ty: Ty) -> bool {
     }
 }
 
-/// The result's bits, unless the run has undefined behavior.
-fn interpret(function: &PackedFunction, arguments: &[u64]) -> Option<u64> {
+/// The bits of what is wanted, unless the run has undefined behavior.
+fn interpret(
+    function: &PackedFunction,
+    cells: &Cells,
+    arguments: &[u64],
+    before: [u64; 2],
+    wanted: Wanted,
+) -> Option<u64> {
     let mut program = Program::new(limits::CompilationConfig::default());
     let id = ItemId::root("start");
     program.add_function(ItemId::root("f"), "f", function.clone());
-    program.add_function(id, "start", caller(&function.get()));
-    let arguments: Vec<u128> = arguments.iter().map(|bits| *bits as u128).collect();
+    program.add_function(id, "start", caller(&function.get(), cells, wanted));
+    let arguments: Vec<u128> = arguments
+        .iter()
+        .chain(before.iter())
+        .map(|bits| *bits as u128)
+        .collect();
 
     let run = program.run(id, arguments.as_slice(), &Options::new());
     match run.outcome() {
@@ -140,6 +183,7 @@ fn interpret(function: &PackedFunction, arguments: &[u64]) -> Option<u64> {
             | Fault::DivisionByZero
             | Fault::ShiftOutOfRange
             | Fault::LossyCast
+            | Fault::InvalidValue
             | Fault::Unreachable,
         ) => None,
         _ => {
@@ -157,39 +201,75 @@ fn without_non_null(ty: Ty) -> Ty {
     }
 }
 
-/// Calls `f`. The interpreter can't pass a `NonNull` to the function that it starts with, so this
-/// takes and gives raw pointers instead, and changes their type through memory.
-fn caller(function: &Function<'_>) -> PackedFunction {
+/// Calls `f`, and takes the memory's two words after its arguments. The interpreter can't pass a
+/// `NonNull` to the function that it starts with, so this takes and gives raw pointers instead, and
+/// changes their type through memory.
+fn caller(function: &Function<'_>, cells: &Cells, wanted: Wanted) -> PackedFunction {
     let own: Vec<Ty> = function.parameters.clone().collect();
     let count = own.len() as u32;
-    let slot = 2 * count;
+    let (word, first_passed) = (Ty::Int(IntTy::U64), count + 2);
+    let slot = first_passed + count;
+    let (memory, given_back, last) = (slot + 1, slot + 2, slot + 3);
     let place = |ty: Ty| Place {
         pointer: Operand::Copy(slot),
         ty,
         projections: List::empty(),
     };
+    let steps = [0, 1].map(|index| [Projection::Further(Operand::Constant(Ty::Usize, index))]);
+    let word_at = |index: usize| Place {
+        pointer: Operand::Copy(memory),
+        ty: word,
+        projections: List::new(&steps[index]),
+    };
 
     let mut body = BodyBuf::new();
+    body.push(&Statement::Store(word_at(0), Operand::Copy(count)));
+    body.push(&Statement::Store(word_at(1), Operand::Copy(count + 1)));
     let mut passed: Vec<Operand> = Vec::new();
     for index in 0..count {
         let ty = own[index as usize];
-        let given = Operand::Copy(index);
-        body.push(&Statement::Store(place(without_non_null(ty)), given));
-        body.push(&Statement::Assign(count + index, Rvalue::Load(place(ty))));
-        passed.push(Operand::Copy(count + index));
+        let target = first_passed + index;
+        if let Some(offset) = cells.offset(index) {
+            let step = [Projection::Further(Operand::Constant(Ty::Usize, offset as u64))];
+            let there = Place {
+                pointer: Operand::Copy(memory),
+                ty: Ty::Int(IntTy::U8),
+                projections: List::new(&step),
+            };
+            body.push(&Statement::Assign(target, Rvalue::AddressOf(there)));
+        } else {
+            let given = Operand::Copy(index);
+            body.push(&Statement::Store(place(without_non_null(ty)), given));
+            body.push(&Statement::Assign(target, Rvalue::Load(place(ty))));
+        }
+        passed.push(Operand::Copy(target));
     }
     let callee = FunctionRef::Function(ItemId::root("f"), List::empty());
-    body.push(&Statement::Call(slot + 1, callee, List::new(passed.as_slice())));
-    let result = without_non_null(function.result);
-    body.push(&Statement::Store(place(function.result), Operand::Copy(slot + 1)));
-    body.push(&Statement::Assign(slot + 2, Rvalue::Load(place(result))));
-    body.push(&Statement::Return(Operand::Copy(slot + 2)));
+    body.push(&Statement::Call(given_back, callee, List::new(passed.as_slice())));
+    let result = match wanted {
+        Wanted::Result => {
+            let result = without_non_null(function.result);
+            body.push(&Statement::Store(place(function.result), Operand::Copy(given_back)));
+            body.push(&Statement::Assign(last, Rvalue::Load(place(result))));
+            result
+        }
+        Wanted::Word(index) => {
+            body.push(&Statement::Assign(last, Rvalue::Load(word_at(index as usize))));
+            word
+        }
+    };
+    body.push(&Statement::Return(Operand::Copy(last)));
 
+    let mut inner = BodyBuf::new();
+    inner.push(&Statement::WithStorage(slot, Ty::RawPointer, body.as_body()));
     let mut whole = BodyBuf::new();
-    whole.push(&Statement::WithStorage(slot, Ty::RawPointer, body.as_body()));
+    whole.push(&Statement::WithStorage(memory, Ty::Int(IntTy::U128), inner.as_body()));
     whole.push(&Statement::Unreachable);
-    let parameters: Vec<Ty> = own.iter().map(|ty| without_non_null(*ty)).collect();
+    let mut parameters: Vec<Ty> = own.iter().map(|ty| without_non_null(*ty)).collect();
+    parameters.push(word);
+    parameters.push(word);
     let mut variables = own;
+    variables.push(Ty::NonNull);
     variables.push(Ty::NonNull);
     variables.push(function.result);
     variables.push(result);
@@ -204,7 +284,7 @@ fn random_type(random: &mut Random) -> Ty {
     }
 }
 
-fn random_function(random: &mut Random) -> PackedFunction {
+fn random_function(random: &mut Random) -> (PackedFunction, Cells) {
     let parameter_count = random.below(9);
     let count = if random.one_in(50) {
         253 - MOST_DEPTH
@@ -212,21 +292,38 @@ fn random_function(random: &mut Random) -> PackedFunction {
         parameter_count + random.below(8) + 1
     };
     let mut types: Vec<Ty> = (0..count).map(|_| random_type(random)).collect();
-    if !types[..parameter_count as usize].contains(&Ty::NonNull) {
+    let cell_count = random.below(4).min(parameter_count);
+    let first = parameter_count - cell_count;
+    let cells = Cells {
+        first,
+        offsets: (0..cell_count)
+            .map(|_| random.below(16) & random.pick(&[8, 12, 14, 15]))
+            .collect(),
+    };
+    if !types[..first as usize].contains(&Ty::NonNull) {
         // No constant is a `NonNull`, so there would be nothing to give such a local.
         for ty in types.iter_mut() {
             *ty = without_non_null(*ty);
         }
     }
+    for ty in types[first as usize..parameter_count as usize].iter_mut() {
+        *ty = Ty::NonNull;
+    }
     let counter = random.pick(&TYPES[1..]);
     let mut all = types.clone();
     all.resize(types.len() + MOST_DEPTH as usize, counter);
     let (parameters, variables) = all.split_at(parameter_count as usize);
-    let mut ready: Vec<u32> = (0..parameter_count).collect();
+    let mut ready: Vec<u32> = (0..first).collect();
 
     let result = random.pick(&types);
+    let result = if ready.iter().any(|local| types[*local as usize] == result) {
+        result
+    } else {
+        without_non_null(result)
+    };
     let scope = Scope {
         types: &types,
+        cells: &cells,
         counter,
         result,
         blocks: 0,
@@ -236,13 +333,15 @@ fn random_function(random: &mut Random) -> PackedFunction {
     let length = random.below(30) + 1;
     push_statements(random, &scope, length, &mut ready, &mut body);
     body.push(&Statement::Return(random_operand(random, result, &types, &ready)));
-    pack(parameters, result, variables, &body)
+    (pack(parameters, result, variables, &body), cells)
 }
 
 /// Where some statements are.
 #[derive(Clone, Copy)]
 struct Scope<'a> {
     types: &'a [Ty],
+    /// These locals only go to loads and stores, since addresses here differ from the interpreter's.
+    cells: &'a Cells,
     /// The type of the loops' counters, which are the locals after those. No other statement has them.
     counter: Ty,
     result: Ty,
@@ -267,13 +366,62 @@ fn push_statements(
             push_nested(random, scope, ready, body);
             continue;
         }
+        if random.one_in(4)
+            && let Some((place, ty)) = random_place(random, scope.cells)
+        {
+            let has_any = ready.iter().any(|local| types[*local as usize] == ty);
+            if has_any || ty != Ty::NonNull {
+                let source = random_operand(random, ty, types, ready);
+                body.push(&Statement::Store(place, source));
+            }
+            continue;
+        }
         let target = random.below(types.len() as u32);
+        if scope.cells.offset(target).is_some() {
+            continue;
+        }
         let ty = types[target as usize];
-        body.push(&Statement::Assign(target, random_value(random, ty, types, ready)));
+        let value = random_load(random, ty, scope.cells).unwrap_or_else(|| random_value(
+            random, ty, types, ready,
+        ));
+        body.push(&Statement::Assign(target, value));
         if !ready.contains(&target) {
             ready.push(target);
         }
     }
+}
+
+/// Where a parameter points, as any type that is aligned there.
+fn random_place(random: &mut Random, cells: &Cells) -> Option<(Place<'static>, Ty)> {
+    if cells.offsets.is_empty() {
+        return None;
+    }
+    let index = random.below(cells.offsets.len() as u32);
+    let ty = random_type(random);
+    if cells.offsets[index as usize] % width(ty).div_ceil(8) != 0 {
+        return None;
+    }
+    let place = Place {
+        pointer: Operand::Copy(cells.first + index),
+        ty,
+        projections: List::empty(),
+    };
+    Some((place, ty))
+}
+
+/// Most bytes aren't a `bool`, so it rarely loads one.
+fn random_load(random: &mut Random, wanted: Ty, cells: &Cells) -> Option<Rvalue<'static>> {
+    if !random.one_in(if wanted == Ty::Bool { 20 } else { 2 }) {
+        return None;
+    }
+    for _ in 0..20 {
+        if let Some((place, ty)) = random_place(random, cells)
+            && ty == wanted
+        {
+            return Some(Rvalue::Load(place));
+        }
+    }
+    None
 }
 
 fn push_nested(random: &mut Random, scope: &Scope<'_>, ready: &[u32], body: &mut BodyBuf) {
@@ -562,12 +710,40 @@ fn check_refusals() {
     assert!(is_refused(pack(&[], word, &[word], &assigning(of_pointer))));
     assert!(is_refused(pack(&[], word, &[word], &assigning(to_pointer))));
 
+    let steps = [Projection::Further(zero)];
+    let at = |ty: Ty, projections: List<'static, Projection>| Place {
+        pointer: null,
+        ty,
+        projections,
+    };
+    assert!(!is_refused(pack(&[], word, &[word], &assigning(Rvalue::Load(at(word, List::empty()))))));
+    for ty in [wide, float, Ty::Unit] {
+        let loaded = Rvalue::Load(at(ty, List::empty()));
+        assert!(is_refused(pack(&[], word, &[word], &assigning(loaded))));
+    }
+    let further = Place {
+        pointer: null,
+        ty: word,
+        projections: List::new(&steps),
+    };
+    assert!(is_refused(pack(&[], word, &[word], &assigning(Rvalue::Load(further)))));
+    let unaligned = at(word, List::new(&[Projection::Unaligned]));
+    assert!(is_refused(pack(&[], word, &[word], &assigning(Rvalue::Load(unaligned)))));
+    let address = Rvalue::AddressOf(at(word, List::empty()));
+    assert!(is_refused(pack(&[], word, &[word], &assigning(address))));
+
     let is_body_refused = |body: &BodyBuf| is_refused(pack(&[word], word, &[Ty::Bool], body));
     let inside = |statement: &Statement<'_>| {
         let mut body = BodyBuf::new();
         body.push(statement);
         body
     };
+    let store = |ty: Ty, source: Operand| inside(&Statement::Store(at(ty, List::empty()), source));
+    assert!(!is_body_refused(&store(word, zero)));
+    assert!(is_body_refused(&store(word, Operand::Copy(2))));
+    assert!(is_body_refused(&store(wide, zero)));
+    let unaligned = at(word, List::new(&[Projection::Unaligned]));
+    assert!(is_body_refused(&inside(&Statement::Store(unaligned, zero))));
     assert!(!is_body_refused(&inside(&Statement::Block(plain.as_body()))));
     assert!(is_body_refused(&inside(&Statement::Label(0))));
     assert!(is_body_refused(&inside(&Statement::Exit(0))));

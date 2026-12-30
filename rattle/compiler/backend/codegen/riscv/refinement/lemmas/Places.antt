@@ -7,26 +7,32 @@
 
 from Prim use omega
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.riscv_assembler.specs.Instructions use Instruction
-from Rattle.riscv_assembler.specs.Machine use Core
-from Rattle.riscv_refinement.specs.Code use back_by, code_body, jump
+from Rattle.riscv_assembler.specs.Instructions use Instruction, Load, Store, T0, T1
+from Rattle.riscv_assembler.specs.Machine use Core, read
+from Rattle.riscv_refinement.specs.Code use
+    Scalar, Shapes, back_by, code_body, has_zeros, jump, moved_bytes, store_home, width_of
 from Rattle.riscv_refinement.specs.Lemmas.Bodies use words
+from Rattle.riscv_refinement.specs.Lemmas.Contents use layout_for
 from Rattle.riscv_refinement.specs.Lemmas.Runs use HasRest, InFrame
-from Rattle.riscv_refinement.specs.Lemmas.Values use HasPublic
+from Rattle.riscv_refinement.specs.Lemmas.Values use CanCarry, HasPublic, IsA
+from Rattle.riscv_refinement.specs.Lemmas.Words use word_of
 from RattleDenotation.Context use Context, has_type
-from RattleDenotation.Denotation use Flow, after_block, after_iteration, and_then, run_body
+from RattleDenotation.Denotation use
+    Flow, after_block, after_iteration, and_then, finish_with, normally, or_fault, run_body
 from RattleDenotation.Expressions use Locals
-from RattleDenotation.Operations use Call, Op
+from RattleDenotation.Operations use Call, Op, on_memory
 from RattleFunction.Processor use Image
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.MemoryOp use load, store
 from RattleLanguage.Syntax use Body, Local, Ty
-from RattleLanguage.Value use Provenance, Value
-from RattleTrees.Node use ◌⊕◌
+from RattleLanguage.Value use Pointer, Provenance, Value
+from RattleTrees.Node use op, ◌⊕◌
 from RattleTrees.Proofs.Tree use again
-from RattleTrees.Tree use Tree, iterate, pure, step, ◌>>=◌
+from RattleTrees.Tree use Tree, iterate, node, pure, step, ◌>>=◌
 from native.List use get_elem?, length, length-append
 from std.Bool use true
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Logic use ◌⊎◌
+from std.Logic use inl, ◌⊎◌
 from std.Option use none-ne-some, some, some-injective
 from std.Path use ◌≡◌
 
@@ -64,7 +70,8 @@ mod _ (context : Context) (types : List Ty) where
   round body next flow = pure (after_iteration flow) >>= again (iteration body) >>= next
 
   -- `last` is what follows the function's body, and `over` is where its code ends.
-  mod _ (size : ℕ) (image : Image) (over : ℕ) (last : Flow → Tree (Op ⊕ Call) Value) where
+  mod _ (shapes : Shapes) (size : ℕ) (image : Image) (over : ℕ)
+      (last : Flow → Tree (Op ⊕ Call) Value) where
     pub data At
         : (next : Flow → Tree (Op ⊕ Call) Value) (targets : List ℕ) (rest : List Instruction)
           → Type 0 where
@@ -72,7 +79,7 @@ mod _ (context : Context) (types : List Ty) where
       then_body :
           {next : Flow → Tree (Op ⊕ Call) Value} {targets : List ℕ} {rest : List Instruction}
           (others : Body) (later : List Instruction)
-          → code_body types size (length rest) targets others ≡ some later
+          → code_body shapes types size (length rest) targets others ≡ some later
           → At next targets rest
           → At
               (λ flow. and_then (run_body context types others) flow >>= next)
@@ -90,7 +97,7 @@ mod _ (context : Context) (types : List Ty) where
       in_loop :
           {next : Flow → Tree (Op ⊕ Call) Value} {targets : List ℕ} {rest : List Instruction}
           (body : Body) (inside : List Instruction) (head : ℕ)
-          → code_body types size (suc (length rest)) (suc (length rest) ∷ targets) body
+          → code_body shapes types size (suc (length rest)) (suc (length rest) ∷ targets) body
             ≡ some inside
           → length inside < 2 ^ 18
           → HasRest image over head (inside ++ (back_by (length inside) ∷ rest))
@@ -121,7 +128,8 @@ mod _ (context : Context) (types : List Ty) where
       pub inside : List Instruction
       pub head : ℕ
       pub is_code :
-          code_body types size (suc (length rest)) (suc (length rest) ∷ targets) body ≡ some inside
+          code_body shapes types size (suc (length rest)) (suc (length rest) ∷ targets) body
+          ≡ some inside
       pub is_near : length inside < 2 ^ 18
       pub at_head : HasRest image over head (inside ++ (back_by (length inside) ∷ rest))
       pub place : At next targets rest
@@ -130,3 +138,60 @@ mod _ (context : Context) (types : List Ty) where
       pub is_here : HasRest image over here (back_by (length inside) ∷ rest)
       pub has_frame : InFrame start low top (words locals) s
       pub is_tree : tree ≡ step (iterate (iteration body) locals >>= next)
+
+    -- What a run through the function's code has in common wherever it stops
+    pub record IsAt (Public : Provenance → Type 0) (start : Core) (low top : ℕ)
+        (code : List Instruction) (here : ℕ) (s : Core) : Type 0 where
+      pub next : Flow → Tree (Op ⊕ Call) Value
+      pub targets : List ℕ
+      pub rest : List Instruction
+      pub place : At next targets rest
+      pub locals : Locals
+      pub are_typed : AreTyped Public context types locals
+      pub is_here : HasRest image over here (code ++ rest)
+      pub has_frame : InFrame start low top (words locals) s
+
+    mod _ (Public : Provenance → Type 0) (start : Core) (low top : ℕ)
+        (tree : Tree (Op ⊕ Call) Value) (here : ℕ) (s : Core) where
+      -- MIR is about to load through a pointer, and the code is too.
+      pub record IsLoad : Type 0 where
+        pub target : Local
+        pub is_home : target < length types
+        pub kind : Scalar
+        pub can : CanCarry kind
+        pub at :
+            IsAt Public start low top
+              [ Load T0 (has_zeros kind) (width_of kind) T0 0, store_home T0 target ]
+              here s
+        pub pointer : Pointer
+        pub is_public : Public pointer.provenance
+        pub has_address : read T0 s ≡ pointer.address
+        pub is_tree :
+            tree ≡ node (
+              op (inl (on_memory (load pointer (moved_bytes kind) (moved_bytes kind)))) λ its.
+                or_fault ((layout_for context.declarations kind).decode its)
+                >>= finish_with context types at.locals target
+                >>= at.next)
+
+      pub record IsStore : Type 0 where
+        pub kind : Scalar
+        pub can : CanCarry kind
+        pub at : IsAt Public start low top [ Store (width_of kind) T1 T0 0 ] here s
+        pub pointer : Pointer
+        pub is_public : Public pointer.provenance
+        pub has_address : read T0 s ≡ pointer.address
+        pub own : Scalar
+        pub value : Value
+        pub is : IsA Public own value
+        pub has_word : read T1 s ≡ word_of value
+        pub its : Bytes
+        pub encodes : (layout_for context.declarations kind).encode 0 value ≡ some its
+        pub is_tree :
+            tree ≡ node (
+              op
+                (inl (on_memory (store pointer (moved_bytes kind) (moved_bytes kind) its)))
+                λ _. at.next (normally at.locals))
+
+      -- Where a run stops for MIR to go first
+      abbrev pub Waits : Type 0
+      Waits = IsHead Public start low top tree here s ⊎ IsLoad ⊎ IsStore

@@ -9,9 +9,8 @@ from Rattle.riscv_refinement.specs.Convention use Holds, type_of, widened, word_
 from Rattle.riscv_refinement.specs.Lemmas.Runs use low_digit, powers
 from Rattle.riscv_refinement.specs.Lemmas.Values use
     AnyProvenance, HasPublic, IsA, is_bool, is_int, is_ptr
-from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, wide, wide_from_low, word_low, word_of
+from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, wide, wide-mod, wide_from_low, word_of
 from RattleFunction.Agreement use Encodes, IsPublic
-from RattleIntegers.Integer use ℤ
 from RattleLanguage.Bytes use Bytes, digits, number_bytes
 from RattleLanguage.Layout use layout_of
 from RattleLanguage.Layout.Scalars use Layout, bool_layout, int_layout, pointer_layout
@@ -34,7 +33,7 @@ word_bytes_suc n i =
     ap (λ d. n / d % 256) (native.Nat.pow-succ' 256 i)
     ∙ ap (λ q. q % 256) (sym (native.Nat.div-div-eq-div-mul n 256 (256 ^ i)))
 
-digits_are : (n : ℕ) (it : Provenance) (i : ℕ) → digits n it i ≡ byte (word_bytes n i) it
+pub digits_are : (n : ℕ) (it : Provenance) (i : ℕ) → digits n it i ≡ byte (word_bytes n i) it
 digits_are n it zero = ap (λ d. byte d it) omega
 digits_are n it (suc i) = digits_are (n / 256) it i ∙ ap (λ d. byte d it) (sym (word_bytes_suc n i))
 
@@ -68,6 +67,21 @@ bytes_from_low (suc count) a b same (suc i) less =
 pub whole_bytes : (ty : IntTy) → 256 ^ (width ty / 8) ≡ 2 ^ width ty
 whole_bytes u128 = refl
 whole_bytes _ = refl
+
+-- Widening keeps the value's own bytes.
+pub wide_keeps : (ty : IntTy) (n : ℕ)
+    → is_short ty ≡ true
+    → n < 2 ^ width ty
+    → wide ty n % 256 ^ (width ty / 8) ≡ n % 256 ^ (width ty / 8)
+wide_keeps ty n short small =
+    ap (λ m. wide ty n % m) (whole_bytes ty)
+    ∙ wide-mod ty n short (fits_word ty short small)
+    ∙ sym (ap (λ m. n % m) (whole_bytes ty))
+  where
+    fits_word : (ty : IntTy) → is_short ty ≡ true → {m : ℕ} → m < 2 ^ width ty → m < 2 ^ 64
+    fits_word u128 never _ = absurd (cc only never)
+    fits_word i128 never _ = absurd (cc only never)
+    fits_word _ _ less = omega less
 
 mod _ (declarations : Declarations) (is_little : declarations.target.endianness ≡ little_endian)
     (has_words : declarations.target.pointer_size ≡ bits64) (Describes : Provenance → Type 0)
@@ -129,20 +143,10 @@ mod _ (declarations : Declarations) (is_little : declarations.target.endianness 
     each = λ i less.
         subst (λ it. Encodes Describes memory it (word_bytes (word_of (int ty n)) i))
           (sym (made_is no_provenance (width ty / 8) (to_bits ty n) i))
-          (bytes_from_low (width ty / 8) (word_of (int ty n)) (to_bits ty n) (low ty n short) i
-              less,
+          (bytes_from_low (width ty / 8) (word_of (int ty n)) (to_bits ty n)
+              (wide_keeps ty (to_bits ty n) short (to_bits-lt ty n)) i less,
             tt);
   }
-    where
-      low : (ty : IntTy) (n : ℤ)
-          → is_short ty ≡ true
-          → wide ty (to_bits ty n) % 256 ^ (width ty / 8) ≡ to_bits ty n % 256 ^ (width ty / 8)
-      low ty n short =
-          ap (λ m. wide ty (to_bits ty n) % m) (whole_bytes ty)
-          ∙ word_low ty short n n n
-          ∙ sym (
-              ap (λ m. to_bits ty n % m) (whole_bytes ty)
-              ∙ native.Nat.mod-eq_of_lt (to_bits-lt ty n))
 
   held_number : (into : Provenance) (layout : Layout) (n : ℕ) (value : Value) (word : ℕ)
       → layout_of declarations (type_of value) ≡ some layout

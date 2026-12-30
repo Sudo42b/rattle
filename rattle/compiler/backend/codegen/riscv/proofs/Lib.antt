@@ -11,10 +11,11 @@ from Rattle.mir.specs.Meaning use int_ty_of, operand_of, term_of, ty_of
 from Rattle.mir.types use ty-Ty as Mir-Ty
 from Rattle.riscv_assembler.specs.Instructions use Addi, OpImm, Sp, T0
 use Rattle.riscv_backend.crate.needs {𝓁} as goal
-from Rattle.riscv_backend.specs.Emits use Emits, bytes_of
+from Rattle.riscv_backend.specs.Emits use Emits, bytes_of, kind_of
 from Rattle.riscv_backend.specs.Lemmas.Emits use
-    binary_code, both, cast_code, function_code, is_argument, is_number, is_scalar, known_code,
-    no_generics, nothing, on_bool, on_some, one, saturating_code, some-same, store_more, unary_code
+    binary_code, both, cast_code, function_code, is_argument, is_number, is_scalar, kind_has_code,
+    known_code, load_code, no_generics, no_projections, nothing, on_bool, on_some, one,
+    saturating_code, some-same, store_code, store_more, unary_code
 from Rattle.riscv_backend.specs.Lemmas.Puts use
     all_arms, arms_before, arms_before_last, before_last, element_of_map, fits_if_wide, from_end,
     joins_last, puts_arm, puts_block, puts_both, puts_cond, puts_key, puts_loop, puts_piece,
@@ -22,8 +23,8 @@ from Rattle.riscv_backend.specs.Lemmas.Puts use
 from Rattle.riscv_backend.specs.Puts use Puts, before, joined
 from Rattle.riscv_backend.types use ending-Ending as Ending
 from Rattle.riscv_refinement.specs.Code use
-    an_int, code_body, cross, frame_size, has_code, jump, load_operand, mask_byte, scalar_of,
-    store_home, store_parameters, unextend
+    an_int, code_body, code_load, code_store, cross, frame_size, has_code, jump, load_operand,
+    mask_byte, natural, scalar_of, store_home, store_parameters, unextend
 from RattleLanguage.Options use all
 from RattleLanguage.Syntax use arm, local_types, otherwise, ◌⨾◌
 from RattleLanguage.Value use width
@@ -682,11 +683,46 @@ statement-convert_saturating-returns known =
         both known.unextend.ensures.value
           (both known.extend.ensures.value known.clamp.ensures.value)))
 
+pub statement-load_from-returns : goal.statement-load_from-returns-goal
+statement-load_from-returns known =
+    let kind = known.in_ok-kind.field-0 in
+    let load =
+      rw (known.width_of-has_zeros.ensures.value.0, known.width_of-has_zeros.ensures.value.1) at
+        known.emit.ensures.value in
+    subst
+      (λ place.
+        Emits known.args.out.old (code_load natural known.args.count place) known.args.out.new)
+      (sym (
+        no_projections known.args.place
+          (omega only (known.if-len-gt0.is, known.len.ensures.value))))
+      (load_code known.args.count (operand_of known.args.place.pointer) (ty_of known.args.place.ty)
+        (kind_of kind) (rw known.in_ok-kind.is at known.scalar_of-kind.ensures.value)
+        (kind_has_code kind) (rw known.in_ok-load_operand.is at known.load_operand.ensures.value)
+        load)
+
+pub statement-store_to-returns : goal.statement-store_to-returns-goal
+statement-store_to-returns known =
+    let kind = known.in_ok-kind.field-0 in
+    let source = operand_of known.args.source in
+    subst
+      (λ place.
+        Emits known.args.out.old (code_store natural known.args.count place source)
+          known.args.out.new)
+      (sym (
+        no_projections known.args.place
+          (omega only (known.if-len-gt0.is, known.len.ensures.value))))
+      (store_code known.args.count (operand_of known.args.place.pointer) source
+        (ty_of known.args.place.ty) (kind_of kind)
+        (rw known.in_ok-kind.is at known.scalar_of-kind.ensures.value) (kind_has_code kind)
+        (rw known.in_ok-load_operand.is at known.load_operand.ensures.value)
+        (rw known.in_ok-load_operand-2.is at known.load_operand-2.ensures.value)
+        (rw known.width_of-width.ensures.value.1 at known.emit.ensures.value))
+
 pub statement-compute-returns : goal.statement-compute-returns-goal
 statement-compute-returns known = elim known.after-match-value.branch [
-  | inl way ↦ rw (way.value-is, way.in-Operand.is) way.load_operand.ensures.value
+  | inl way ↦ rw (way.value-2-is, way.in-Operand.is) way.load_operand.ensures.value
   | inr (inl way) ↦
-      rw (way.value-is, way.in-Binary.is)
+      rw (way.value-2-is, way.in-Binary.is)
         (on_some way.operate_on.result
           (binary_code known.args.count _ _ _ _ _
             (rw way.in_ok-kind.is at way.scalar_of-kind.ensures.value)
@@ -694,7 +730,7 @@ statement-compute-returns known = elim known.after-match-value.branch [
             (rw way.in_ok-load_operand-2.is at way.load_operand-in-Binary-2.ensures.value))
           way.operate_on.ensures.value)
   | inr (inr (inl way)) ↦
-      rw (way.value-is, way.in-Unary.is)
+      rw (way.value-2-is, way.in-Unary.is)
         (on_some way.operate_alone.result
           (unary_code known.args.count _ _ _ _
             (rw way.in_ok-kind-2.is at way.scalar_of-kind-in-Unary.ensures.value)
@@ -704,15 +740,17 @@ statement-compute-returns known = elim known.after-match-value.branch [
       let it = way.after-match-value-in-Cast-2 in
       elim it.branch [
         | inl this ↦
-            rw (way.value-is, this.in-Cast-value.is)
+            rw (way.value-2-is, this.in-Cast-value.is)
               (rw (this.from-is, this.to-is, this.source-is) at way.convert.ensures.value)
         | inr this ↦
-            rw (way.value-is, this.in-TruncatingCast.is)
+            rw (way.value-2-is, this.in-TruncatingCast.is)
               (rw (this.from-is, this.to-is, this.source-is) at way.convert.ensures.value)
       ]
   | inr (inr (inr (inr (inl way)))) ↦
-      rw (way.value-is, way.in-SaturatingCast.is) way.convert_saturating.ensures.value
-  | inr (inr (inr (inr (inr way)))) ↦ rw way.value-is tt
+      rw (way.value-2-is, way.in-SaturatingCast.is) way.convert_saturating.ensures.value
+  | inr (inr (inr (inr (inr (inl way))))) ↦
+      rw (way.value-2-is, way.in-Load.is) way.load_from.ensures.value
+  | inr (inr (inr (inr (inr (inr way))))) ↦ rw way.value-2-is tt
 ]
 
 pub function-store_parameters-loop-index-preserved :
@@ -768,7 +806,7 @@ function-compile-returns known = λ bytes same needs is_plain nest.
       ∙ ap₂ (λ xs ys. xs ++ ys) (known.collect-types.ensures.value ∙ known.clone-2.ensures.value)
           (known.collect.ensures.value ∙ known.clone-3.ensures.value) in
     let body : Emits known.borrow-store_parameters.new
-        (code_body (local_types (written_function_of function))
+        (code_body natural (local_types (written_function_of function))
           (frame_size (length (local_types (written_function_of function)))) 0 []
           (written_function_of function).body)
         known.borrow-compile_body.new =
@@ -778,7 +816,8 @@ function-compile-returns known = λ bytes same needs is_plain nest.
         (subst
           (λ them.
             Emits known.borrow-store_parameters.new
-              (code_body (map ty_of them) known.size.result 0 [] (body_of known.clone-4.result))
+              (code_body natural (map ty_of them) known.size.result 0 []
+                (body_of known.clone-4.result))
               known.borrow-compile_body.new)
           known.deref.ensures.value
           (rw known.in_ok-compile_body.is at known.compile_body.ensures.value)) in
@@ -903,7 +942,7 @@ body-compile_body-returns known =
           sym (
             ap
               (λ (e : Ending).
-                code_body (map ty_of known.args.types.now) known.args.size e.count
+                code_body natural (map ty_of known.args.types.now) known.args.size e.count
                   (reverse e.targets) (body_of known.args.body))
               empty)
           ∙ it.is_code;
@@ -1039,7 +1078,7 @@ body-put_statement-returns known =
               (rw way.ending-is at (
                 known.put.ensures.value _
                   (rw (known.new-piece.ensures.value, sym way.piece-is) at (known_code past)))))
-      | inr (inr (inr (inr (inr way)))) ↦
+      | inr (inr (inr (inr (inr (inl way))))) ↦
           let value = rw way.in_ok-load_operand-3.is at way.load_operand-in-Return.ensures.value in
           rw (way.in-Return.is, sym way.ending-is)
             (on_some known.put.result (λ it. wants _ it (rw (sym count, value.is_code) refl))
@@ -1047,6 +1086,13 @@ body-put_statement-returns known =
                 rw (known.new-piece.ensures.value, sym way.piece-is) at
                   (both (known_code value)
                     (both way.emit-in-Return.ensures.value way.emit-in-Return-2.ensures.value)))))
+      | inr (inr (inr (inr (inr (inr way))))) ↦
+          let stores = rw way.in_ok-store_to.is at way.store_to.ensures.value in
+          rw way.in-Store.is (
+            on_some known.put.result (λ it. wants _ it (rw (sym count, stores.is_code) refl))
+              (rw way.ending-is at (
+                known.put.ensures.value _
+                  (rw (known.new-piece.ensures.value, sym way.piece-is) at (known_code stores)))))
     ]
 
 pub body-put_arms-loop-arms-init : goal.body-put_arms-loop-arms-init-goal

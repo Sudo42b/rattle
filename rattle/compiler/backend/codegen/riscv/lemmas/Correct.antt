@@ -2,29 +2,35 @@
 -- a multiple of 4. Without compressed instructions, a jump to any other address traps.
 
 from Prim use omega
-from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
 from Rattle.base.specs.Text use Bytes
 from Rattle.object.specs.Code use little_endian
 from Rattle.riscv_assembler.specs.Encoding use encode
-from Rattle.riscv_assembler.specs.Instructions use Instruction
-from Rattle.riscv_backend.specs.Compiled use IsCompiled, plan_of
-from Rattle.riscv_backend.specs.Emits use AreSupported, bytes_of
+from Rattle.riscv_assembler.specs.Instructions use Addi, Instruction, OpImm, Sp
+from Rattle.riscv_backend.specs.Compiled use IsCompiled, accesses, plan_of
+from Rattle.riscv_backend.specs.Emits use AreSupported, Emits, bytes_of
+from Rattle.riscv_backend.specs.Lemmas.Unread use in_body
+from Rattle.riscv_refinement.specs.Code use
+    AreSound, Code, Nest, Plan, Shapes, code_of, frame_size, is_covered, natural, store_parameters
+from Rattle.riscv_refinement.specs.Lemmas.Contents use AlignsNaturally, natural_is_sound
 from Rattle.riscv_refinement.specs.Lemmas.Theorem use code_implements
+from Rattle.riscv_refinement.specs.Lemmas.Trees use own_context
 from Rattle.riscv_refinement.specs.Processor use
     Chip, Follows, HasBytes, HasCode, Interface, processor_of
 from RattleFunction.Function use ImplementsOwn
 from RattleFunction.Processor use Image, Setting, function
 from RattleLanguage.Bytes use in_range
-from RattleLanguage.Syntax use Function, FunctionId
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use Function, FunctionId, local_types
 from RattleLanguage.Target use bits64, little_endian as is_low_first
 from RattleLanguage.Types use Concrete
 from RattleLanguage.Value use Callee
 from RattleTables.Requests use Needs
 from RattleTables.Table use function_item
 from native.List use get_or, length, length-append
-from std.Bool use false, true
+from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Option use none, some
+from std.Option use none, none-ne-some, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub encode_length : (i : Instruction) → length (encode i) ≡ 4
@@ -86,12 +92,13 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
     (is_little : setting.program.declarations.target.endianness ≡ is_low_first) (id : FunctionId)
     (f : Function) (bytes : Bytes) (has_mir : setting.program.functions id ≡ some f)
     (compiled : IsCompiled f bytes)
+    (aligns : accesses f.body ≡ true → AlignsNaturally setting.program.declarations.target)
     (is_placed : (callee : Callee) (result : Concrete) (way address : ℕ)
       → callee.id ≡ id
       → way < 2
       → setting.image.entry (function callee result way) ≡ some address
       → HasBytes setting.image address bytes × (address % 4 ≡ 0)) where
-  no_needs : Needs
+  abbrev no_needs : Needs
   no_needs = record {
     generics = record { parameter_count = 0; terms = [] };
     within = none;
@@ -101,14 +108,55 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
     slot_count = 0;
   }
 
+  abbrev nest : Nest
+  nest = record { item = function_item id; scopes = λ _. none }
+
+  abbrev plan : Plan
+  plan = plan_of f no_needs false nest
+
+  -- Nothing depends on how scalars are aligned, so nothing is assumed of it.
+  abbrev unknown : Shapes
+  unknown = record { align = λ _. none }
+
+  same_code : accesses f.body ≡ false → code_of (record plan { shapes = unknown }) ≡ code_of plan
+  same_code none_do =
+      let types = local_types f in
+      let size = frame_size (length types) in
+      ap
+        (λ (code : Code).
+          cond (is_covered plan)
+            (bind code λ body.
+              some (
+                OpImm Addi Sp Sp (2 ^ 12 - size) ∷ store_parameters 0 (length f.parameters)
+                ++ body))
+            none)
+        (in_body unknown natural types size 0 [] f.body none_do)
+
   pub bytes_implement : ImplementsOwn (processor_of chip it) setting id
-  bytes_implement =
-      let made = compiled no_needs false (record { item = function_item id; scopes = λ _. none }) in
-      code_implements follows it setting has_words is_little id
-        (plan_of f no_needs false (record { item = function_item id; scopes = λ _. none }))
-        made.code has_mir made.is_code
-        λ callee result way address same less is.
-          has_code setting.image address made.code
-            (subst (HasBytes setting.image address) made.is_new
-              (is_placed callee result way address same less is).0)
-            made.are_supported (is_placed callee result way address same less is).1
+  bytes_implement = by_use (accesses f.body) refl
+    where
+      made : Emits [] (code_of plan) bytes
+      made = compiled no_needs false nest
+
+      with_shapes : (shapes : Shapes)
+          → AreSound shapes (own_context setting.program.declarations)
+          → code_of (record plan { shapes = shapes }) ≡ some made.code
+          → ImplementsOwn (processor_of chip it) setting id
+      with_shapes shapes sound is_code =
+          code_implements follows it setting has_words is_little id
+            (record plan { shapes = shapes }) made.code has_mir is_code sound
+            λ callee result way address same less is.
+              has_code setting.image address made.code
+                (subst (HasBytes setting.image address) made.is_new
+                  (is_placed callee result way address same less is).0)
+                made.are_supported (is_placed callee result way address same less is).1
+
+      by_use :
+          (test : Bool) → accesses f.body ≡ test → ImplementsOwn (processor_of chip it) setting id
+      by_use true some_do =
+          with_shapes natural
+            (natural_is_sound (own_context setting.program.declarations) has_words (aligns some_do))
+            made.is_code
+      by_use false none_do =
+          with_shapes unknown (λ _ align never. absurd (none-ne-some align never))
+            (same_code none_do ∙ made.is_code)

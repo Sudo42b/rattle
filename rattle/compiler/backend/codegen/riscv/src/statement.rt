@@ -2,7 +2,7 @@
 
 ghost {
     from Rattle.mir.specs.Meaning use
-        binary_op_of, int_ty_of, operand_of, rvalue_of, ty_of, unary_op_of
+        binary_op_of, int_ty_of, operand_of, place_of, rvalue_of, ty_of, unary_op_of
 };
 ghost { from Rattle.riscv_assembler.specs.Encoding use IsSupported };
 ghost { from Rattle.riscv_backend.specs.Emits use Emits, IsScalar, OnSome, kind_of };
@@ -18,12 +18,12 @@ use crate::emit::{emit, load_constant, load_home};
 use crate::saturation::{
     add_exactly, clamp, div_exactly, extend as extend_sign, mul_exactly, sub_exactly, unextend,
 };
-use mir::{BinaryOp, IntTy, Mode, Operand, Rvalue, Ty, UnaryOp};
+use mir::{BinaryOp, IntTy, Mode, Operand, Place, Rvalue, Ty, UnaryOp};
 use riscv_assembler::Instruction::{
-    Addiw, Div, Divw, Multiply, OpImm, Reg, RegWord, Rem, Remw, Shift,
+    Addiw, Div, Divw, Load, Multiply, OpImm, Reg, RegWord, Rem, Remw, Shift, Store,
 };
 use riscv_assembler::Register::{T0, T1, T2, Zero};
-use riscv_assembler::{ImmOp, Instruction, MulOp, Op, Register, ShiftOp, WordOp};
+use riscv_assembler::{ImmOp, Instruction, MulOp, Op, Register, ShiftOp, Width, WordOp};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Scalar {
@@ -406,10 +406,68 @@ fn convert_saturating(
     Some(())
 }
 
+/// How a load or store moves such a value, and whether a load widens it with zeros.
+fn width_of(kind: Scalar) -> (bool, Width)
+    ensures {
+        (result.0 ≡ Code.has_zeros (kind_of kind)) × (result.1 ≡ Code.width_of (kind_of kind))
+    }
+{
+    match kind {
+        Scalar::Bool | Scalar::Int(IntTy::U8) => (true, Width::Bits8),
+        Scalar::Int(IntTy::I8) => (false, Width::Bits8),
+        Scalar::Int(IntTy::U16) => (true, Width::Bits16),
+        Scalar::Int(IntTy::I16) => (false, Width::Bits16),
+        Scalar::Int(IntTy::U32 | IntTy::I32) => (false, Width::Bits32),
+        _ => (false, Width::Bits64),
+    }
+}
+
+/// Leaves the value there in `t0`.
+fn load_from(out: &mut Vec<u8>, count: u32, place: Place<'_>) -> Option<()>
+    requires { count ≤ 253 }
+    ensures {
+        OnSome result (Emits out.old (Code.code_load Code.natural count (place_of place)) out.new)
+    }
+{
+    if place.projections.len() > 0 {
+        return None;
+    }
+    let kind = scalar_of(place.ty)?;
+    load_operand(out, count, T0, place.pointer)?;
+    let (has_zeros, width) = width_of(kind);
+    emit(out, Load(T0, has_zeros, width, T0, 0));
+    Some(())
+}
+
+pub(crate) fn store_to(
+    out: &mut Vec<u8>,
+    count: u32,
+    place: Place<'_>,
+    source: Operand,
+) -> Option<()>
+    requires { count ≤ 253 }
+    ensures {
+        OnSome result (
+          Emits out.old
+            (Code.code_store Code.natural count (place_of place) (operand_of source))
+            out.new)
+    }
+{
+    if place.projections.len() > 0 {
+        return None;
+    }
+    let kind = scalar_of(place.ty)?;
+    load_operand(out, count, T0, place.pointer)?;
+    load_operand(out, count, T1, source)?;
+    let (_, width) = width_of(kind);
+    emit(out, Store(width, T1, T0, 0));
+    Some(())
+}
+
 /// Leaves the value in `t0`.
 pub(crate) fn compute(out: &mut Vec<u8>, count: u32, value: Rvalue<'_>) -> Option<()>
     requires { count ≤ 253 }
-    ensures { OnSome result (Emits out.old (Code.code_rvalue count (rvalue_of value)) out.new) }
+    ensures { OnSome result (Emits out.old (Code.code_value Code.natural count (rvalue_of value)) out.new) }
 {
     match value {
         Rvalue::Operand(source) => load_operand(out, count, T0, source),
@@ -430,6 +488,7 @@ pub(crate) fn compute(out: &mut Vec<u8>, count: u32, value: Rvalue<'_>) -> Optio
         Rvalue::SaturatingCast(from, to, source) => {
             convert_saturating(out, count, from, to, source)
         }
+        Rvalue::Load(place) => load_from(out, count, place),
         _ => None,
     }
 }

@@ -8,69 +8,87 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.riscv_assembler.specs.Encoding use number
-from Rattle.riscv_assembler.specs.Instructions use A0, Addi, Instruction, OpImm, Sp
-from Rattle.riscv_assembler.specs.Machine use Core, read, read_number
+from Rattle.riscv_assembler.specs.Instructions use
+    A0, Addi, Instruction, Load, OpImm, Sp, Store, T0, T1
+from Rattle.riscv_assembler.specs.Machine use
+    CanExecute, Core, access_of, destination, effective, execute, read, read_number, set, stored
 from Rattle.riscv_refinement.specs.Code use
-    Plan, Scalar, code_body, code_of, frame_size, has_code, is_covered, is_generic, scalar_of,
-    store_parameters
+    AreSound, Plan, Scalar, code_body, code_of, frame_size, has_code, has_zeros, is_covered,
+    is_generic, moved_bytes, scalar_of, store_home, store_parameters, width_of
 from Rattle.riscv_refinement.specs.Convention use
     HasReturned, Holds, IsStart, Passing, Signature, arguments_end, direct_passing, in_word,
     signature_by, signature_of, type_of, widened, word_bytes, word_passing, word_register
+from Rattle.riscv_refinement.specs.Lemmas.Accesses use
+    frame_after_access, loaded_stands, may_load, may_store, still_typed, store_reaches, with_bytes
 from Rattle.riscv_refinement.specs.Lemmas.Arguments use
     PassesWords, after, direct_words, in_registers, indirect_words, passings, pointer_is_direct,
     short_is_direct, takes_no_stack
-from Rattle.riscv_refinement.specs.Lemmas.Bodies use AreKnown
-from Rattle.riscv_refinement.specs.Lemmas.Bridge use runs_on_reach
+from Rattle.riscv_refinement.specs.Lemmas.Bodies use AreKnown, words
+from Rattle.riscv_refinement.specs.Lemmas.Bridge use one_step, runs_on_reach, runs_reach
+from Rattle.riscv_refinement.specs.Lemmas.Contents use
+    decodes, encodes, layout_for, loaded_word, moved_positive
 from Rattle.riscv_refinement.specs.Lemmas.Encodings use holds_word
 from Rattle.riscv_refinement.specs.Lemmas.Functions use
-    Finishes, IsDone, runs_from_head, runs_function
-from Rattle.riscv_refinement.specs.Lemmas.Places use AreTyped, IsHead
-from Rattle.riscv_refinement.specs.Lemmas.Runs use HasRoom, RunsOn, is_scratch, with_end
+    Finishes, IsDone, runs_from, runs_from_head, runs_from_load, runs_function
+from Rattle.riscv_refinement.specs.Lemmas.Places use AreTyped, IsHead, IsLoad, IsStore, Waits
+from Rattle.riscv_refinement.specs.Lemmas.Runs use
+    HasRest, HasRoom, InFrame, Runs, RunsOn, is_scratch, next_is, sets, stored_elsewhere, with_end
 from Rattle.riscv_refinement.specs.Lemmas.Trees use
     HaveCode, IsEntered, body_tree, entered, enters, known_arguments, own_context
 from Rattle.riscv_refinement.specs.Lemmas.Values use
     AnyProvenance, CanCarry, HasPublic, IsA, any_public, is_bool, is_int, is_ptr, type_of_scalar
 from Rattle.riscv_refinement.specs.Lemmas.Words use wide_from_low, word_low, word_of, word_small
 from Rattle.riscv_refinement.specs.Processor use
-    Chip, Follows, HasCode, Interface, Shows, core_of, processor_of
+    AllPass, Allows, Chip, Follows, HasCode, Interface, Shows, core_of, processor_of
 from RattleDenotation.Context use Context, has_type, have_types
-from RattleDenotation.Denotation use Flow, or_fault, reserving, returned_value
-from RattleDenotation.Operations use Call, Op, call, for_frame, for_tables, reserve
+from RattleDenotation.Denotation use
+    Flow, finish_with, normally, or_fault, reserving, returned_value
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use Call, Op, call, for_frame, for_tables, on_memory, reserve
 from RattleDenotation.Program use tree_for
 from RattleDenotation.Tables use builds_tables
-from RattleFunction.Agreement use Encodes, IsPublic, IsWellFormed, MayBecome, has_byte, is_private
+from RattleFunction.Agreement use
+    Agree, Encodes, IsPublic, IsWellFormed, MayBecome, has_byte, is_private
 from RattleFunction.Cache use no_updates
 from RattleFunction.Frames use frames_after
 from RattleFunction.Function use
     BothMoved, CallSite, CallsThen, HasOwnEntry, ImplementsOwn, IsExit, IsOwnEntry, routine_of
-from RattleFunction.Operations use HasFaulted, resumed
-from RattleFunction.Processor use Processor, Setting, function, program_in
-from RattleFunction.Proofs.Blocks use any_at
+from RattleFunction.Operations use
+    HasFaulted, IsLocal, IsShared, at_builtin, is_readable, is_writable, perform_local, resumed,
+    touched_after
+from RattleFunction.Processor use Processor, Setting, function, in_cache, program_in
+from RattleFunction.Proofs.Blocks use any_at, by_test, load_is_possible, store_is_possible
 use RattleFunction.Proofs.Frame
 from RattleFunction.Proofs.Frame use
     Start as Begun, frame_at_exit, frame_at_start, is_spill, no_slots
+from RattleFunction.Proofs.Moves use
+    frame_after_store, mapped_done, may_follow_shared, public_is_shared
 from RattleFunction.Simulation use
-    IsValid, Reaches, State, after_step, arrives, assumes, by_step, faults
+    IsValid, Reaches, State, after_step, arrives, assumes, by_memory, by_step, faults, plain_rights
 from RattleInstances.Thread use ThreadStep, chooses, reserves
-from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Bytes use Bytes, Range, end_of, in_range, range
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, load, store
 from RattleLanguage.Options use bind, only_if
 from RattleLanguage.Proofs.Options use bind_found
 from RattleLanguage.Syntax use FunctionId, Ty, local_types
 from RattleLanguage.Target use bits64, little_endian
 from RattleLanguage.Types use Concrete, Declarations
-from RattleLanguage.Value use BlockId, Callee, Provenance, Value, int
+from RattleLanguage.Value use BlockId, Callee, Pointer, Provenance, Value, int
 from RattleMachine.History use Access
 from RattleMachine.Thread use Thread, at_node
-from RattleMemory.Memory use Block, Memory
+from RattleMachine.World use access_at, plain_access
+from RattleMemory.Memory use Block, Memory, MemoryChoice, load_bytes, store_bytes
+use RattleMemory.Result
 from RattleTrees.Node use choose, fault, fin, op, ret, ◌⊕◌
-from RattleTrees.Proofs.Tree use root-node
-from RattleTrees.Tree use Tree, node, pure, root
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind, root-node
+from RattleTrees.Tree use Tree, node, pure, root, ◌>>=◌
+from SailRV64.Bits use add_bits, sign_extend, truncate
 from native.Bool use eqb, leb
 from native.List use get_elem?, length
-from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
-from std.Option use none, none-ne-some, some, some-injective
+from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- What `code_of` says when it gives code
@@ -83,7 +101,10 @@ pub record IsCovered (plan : Plan) (code : List Instruction) : Type 0 where
   pub have : HaveCode (local_types plan.f)
   pub body : List Instruction
   pub is_body :
-      code_body (local_types plan.f) (frame_size (length (local_types plan.f))) 0 [] plan.f.body
+      code_body plan.shapes
+        (local_types plan.f)
+        (frame_size (length (local_types plan.f)))
+        0 [] plan.f.body
       ≡ some body
   pub is_code :
       (OpImm Addi Sp Sp (2 ^ 12 - frame_size (length (local_types plan.f)))
@@ -107,7 +128,7 @@ covered plan code is = by_test (is_covered plan) refl is
         → is_covered plan ≡ test
         → cond test
             (bind
-              (code_body (local_types plan.f) (frame_size count) 0 [] plan.f.body)
+              (code_body plan.shapes (local_types plan.f) (frame_size count) 0 [] plan.f.body)
               λ body. some (whole body))
             none
           ≡ some code
@@ -115,7 +136,8 @@ covered plan code is = by_test (is_covered plan) refl is
     by_test false _ never = absurd (none-ne-some code never)
     by_test true passes same =
         let (body, is_body, made) =
-          bind_found (code_body (local_types plan.f) (frame_size count) 0 [] plan.f.body)
+          bind_found
+            (code_body plan.shapes (local_types plan.f) (frame_size count) 0 [] plan.f.body)
             (λ body. some (whole body)) same in
         record {
           is_plain = grind_qf only passes;
@@ -130,6 +152,13 @@ covered plan code is = by_test (is_covered plan) refl is
         }
 
 -- ## Small facts
+
+is_within : {A : Type 0} (list : List A) (index : ℕ) (a : A)
+    → get_elem? list index ≡ some a
+    → index < length list
+is_within [] _ a never = absurd (none-ne-some a never)
+is_within (_ ∷ _) zero _ _ = omega
+is_within (_ ∷ rest) (suc index) a found = omega only (is_within rest index a found)
 
 parameters_have :
     (parameters others : List Ty) → HaveCode (parameters ++ others) → HaveCode parameters
@@ -239,6 +268,7 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
     (is_little : setting.program.declarations.target.endianness ≡ little_endian) (id : FunctionId)
     (plan : Plan) (code : List Instruction) (has_mir : setting.program.functions id ≡ some plan.f)
     (is_code : code_of plan ≡ some code)
+    (are_sound : AreSound plan.shapes (own_context setting.program.declarations))
     (is_placed : (callee : Callee) (result : Concrete) (way address : ℕ)
       → callee.id ≡ id
       → way < 2
@@ -340,8 +370,8 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
     abbrev core_with : (seen : ℕ → ℕ) → Core
     core_with seen = record core { bytes = seen }
 
-    -- Both sides are at the end of a loop's body.
-    record AtHead (now : State processor) : Type 0 where
+    -- Both sides are where MIR goes first, as at the end of a loop's body.
+    record Waiting (now : State processor) : Type 0 where
       pub is_entered : Entered
       pub is_valid : IsValid processor setting base
       pub memory : Memory
@@ -356,9 +386,10 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
       pub last : Core
       pub is_now : now ≡ standing memory touched left steps registers last.bytes instructions
       pub shows : Shows chip registers here last
-      pub is_head :
-          IsHead context
+      pub waits :
+          Waits context
             (local_types plan.f)
+            plan.shapes
             (frame_size count)
             setting.image over ending
             (IsPublic Describes memory)
@@ -366,7 +397,7 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
             low top left here last
 
     abbrev Invariant : State processor → Type 0
-    Invariant now = (now ≡ start) ⊎ AtHead now
+    Invariant now = (now ≡ start) ⊎ Waiting now
 
     abbrev Goal : (from next : State processor) → Type 0
     Goal from next =
@@ -524,12 +555,25 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
               (grind_qf only (inside, is_inside_stack, room.is_size, c.have_homes))
               λ _ part never _. none-ne-some part never
 
+        not_ours : (id : BlockId) (block : Block) (address : ℕ)
+            → get_elem? memory id ≡ some block
+            → has_byte address block ≡ true
+            → in_range mine address ≡ false
+        not_ours id block address found has = by_test (in_range mine address) refl
+          where
+            by_test : (test : Bool) → in_range mine address ≡ test → in_range mine address ≡ false
+            by_test false outside = outside
+            by_test true inside =
+                let private = is_ours address inside in
+                let taken = any_at (has_byte address) memory id block found has in
+                grind_qf only (private, taken)
+
         -- ## The end
 
         exits :
             {left : Tree (Op ⊕ Call) Value} (steps : ℕ) (registers : chip.Registers)
             (there amount : ℕ) (last : Core)
-            (done : IsDone context has_words {Public = Public} tt plan.f
+            (done : IsDone context has_words {Public = Public} tt plan.f plan.shapes are_sound
               (core_with seen)
               low top ending left there last)
             → Shows chip registers there last
@@ -608,26 +652,12 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
                   subst (λ t. leb t address ≡ true) frame_ends_at above in
                 grind_qf only (past, is_inside_stack)
 
-            not_ours : (id : BlockId) (block : Block) (address : ℕ)
-                → get_elem? memory id ≡ some block
-                → has_byte address block ≡ true
-                → in_range mine address ≡ false
-            not_ours id block address found has = by_test (in_range mine address) refl
-              where
-                by_test :
-                    (test : Bool) → in_range mine address ≡ test → in_range mine address ≡ false
-                by_test false outside = outside
-                by_test true inside =
-                    let private = is_ours address inside in
-                    let taken = any_at (has_byte address) memory id block found has in
-                    grind_qf only (private, taken)
-
         finishes :
             (from : State processor) (left : Tree (Op ⊕ Call) Value) (steps : ℕ)
             (registers : chip.Registers) (amount there : ℕ) (last : Core)
             → from.steps < steps
             → from.instructions < amount
-            → Finishes context has_words {Public = Public} tt plan.f
+            → Finishes context has_words {Public = Public} tt plan.f plan.shapes are_sound
                 (core_with seen)
                 low top ending setting.image over left there last
             → Shows chip registers there last
@@ -670,13 +700,13 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
                   last = last;
                   is_now = refl;
                   shows = shows;
-                  is_head = at;
+                  waits = at;
                 }))))
 
         abbrev Goes : Tree (Op ⊕ Call) Value → ℕ → Core → Type 0
         Goes left = RunsOn setting.image mine (
-            Finishes context has_words {Public = Public} tt plan.f (core_with seen) low top ending
-              setting.image over left)
+            Finishes context has_words {Public = Public} tt plan.f plan.shapes are_sound
+              (core_with seen) low top ending setting.image over left)
 
         goes_on :
             (from : State processor) (left : Tree (Op ⊕ Call) Value) (steps : ℕ)
@@ -704,6 +734,7 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
             → from.instructions ≤ amount
             → IsHead context
                 (local_types plan.f)
+                plan.shapes
                 (frame_size count)
                 setting.image over ending Public
                 (core_with seen)
@@ -714,8 +745,9 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
                 (standing memory touched left steps registers now.bytes amount)
         goes_again from left steps registers amount here now more_steps more at shows =
             let (next, is_step, run) =
-              runs_from_head context has_words {Public = Public} tt plan.f (core_with seen) low top
-                ending is_low room refl s.can_return (number_is_word 1) c.have (λ _. refl) at in
+              runs_from_head context has_words {Public = Public} tt plan.f plan.shapes are_sound
+                (core_with seen) low top ending is_low room refl s.can_return (number_is_word 1)
+                c.have (λ _. refl) at in
             let is_root : root left ≡ choose (fin 0) (λ _. next) =
               ap root is_step ∙ root-node (choose (fin 0) λ _. next) in
             by_step
@@ -734,6 +766,377 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
                 (goes_on from next (suc steps) registers amount here now (omega only more_steps)
                   more run shows))
 
+      -- ## Accesses through pointers
+
+      -- MIR goes first.
+      makes_access :
+          {Done : State processor → Type 0} {memory : Memory} {touched : List Access}
+          {left : Tree (Op ⊕ Call) Value} {steps : ℕ} {registers : chip.Registers} {bytes : ℕ → ℕ}
+          {amount : ℕ} (o : MemoryOp) (next : MemoryAnswer o → Tree (Op ⊕ Call) Value)
+          → left ≡ node (op (inl (on_memory o)) next)
+          → frames_after (at_builtin (on_memory o) next site.callers) base.frames ≡ base.frames
+          → (choice : MemoryChoice o) → IsLocal setting memory o choice
+          → ((skipped : ℕ) → ¬ (perform_local memory o choice skipped ≡ Result.impossible))
+          → ((skipped : ℕ) (answer : MemoryAnswer o) (after : Memory)
+              → perform_local memory o choice skipped ≡ Result.done (answer, after)
+              → Reaches processor setting Done (
+                  standing after
+                    (touched_after (plain_access o answer) touched)
+                    (next answer)
+                    (suc steps)
+                    registers bytes amount))
+          → Reaches processor setting Done
+              (standing memory touched left steps registers bytes amount)
+      makes_access {Done} {touched = touched} {left} {steps} {registers} {bytes} {amount} o next
+            is_tree same_frames choice is_local can more =
+          let is_root = ap root is_tree ∙ root-node (op (inl (on_memory o)) next) in
+          by_memory (ap (λ node. at_node node site.callers) is_root) choice is_local can
+            λ skipped answer after went.
+              subst
+                (λ frames.
+                  Reaches processor setting Done
+                    (record (standing after (touched_after (plain_access o answer) touched)
+                      (next answer) (suc steps) registers bytes amount) { frames = frames }))
+                (sym (
+                  ap (λ node. frames_after (at_node node site.callers) base.frames) is_root
+                  ∙ same_frames))
+                (more skipped answer after went)
+
+      mod _ {memory : Memory} {seen : ℕ → ℕ} (touched : List Access) (holding : Holding memory seen)
+          {some_bytes : ℕ → ℕ} (well_formed : IsWellFormed setting memory some_bytes)
+          (from : State processor) (left : Tree (Op ⊕ Call) Value) (steps : ℕ)
+          (registers : chip.Registers) (amount here : ℕ) (now : Core)
+          (more_steps : from.steps ≤ steps) (more : from.instructions ≤ amount)
+          (shows : Shows chip registers here now) where
+        shared_by : (pointer : Pointer)
+            → IsPublic Describes memory pointer.provenance
+            → IsShared memory pointer
+        shared_by = public_is_shared Describes memory
+
+        address_is : (pointer : Pointer) (size : ℕ)
+            → 0 < size
+            → read T0 now ≡ pointer.address
+            → AllPass (λ _. true) (range pointer.address size)
+            → effective T0 0 now ≡ pointer.address
+        unfolding add_bits sign_extend
+        address_is pointer size positive is all =
+            let low = all.is_low in rw is (omega only (low, positive))
+
+        typed_are_few : (locals : Locals)
+            → AreTyped (IsPublic Describes memory) context (local_types plan.f) locals
+            → (local n : ℕ) → words locals local ≡ some n
+            → local < count
+        typed_are_few locals are local n = by_value (locals local) refl
+          where
+            by_value : (found : Option Value)
+                → locals local ≡ found
+                → elim found as (λ _. Option ℕ) [ some it ↦ some (word_of it) | none ↦ none ]
+                  ≡ some n
+                → local < count
+            by_value none _ never = absurd (none-ne-some n never)
+            by_value (some value) is _ =
+                let (ty, is_there, _, _) = are local value is in
+                is_within (local_types plan.f) local ty is_there
+
+        -- Once MIR has made its access, the code makes the same, and runs on.
+        goes_by : {after : Memory} {now_seen : ℕ → ℕ} (later : List Access)
+            → Holding after now_seen
+            → {bytes : ℕ → ℕ} → IsWellFormed setting after bytes
+            → (tree : Tree (Op ⊕ Call) Value) (i : Instruction) (last : Core)
+              (rest : List Instruction)
+            → HasRest setting.image over here (i ∷ rest)
+            → CanExecute i here now
+            → destination i here now ≡ add_bits 64 here 4
+            → Allows
+                (plain_rights processor setting
+                  (standing after later tree (suc steps) registers now.bytes amount))
+                (access_of i now)
+            → execute i here now ≡ last
+            → Runs setting.image mine
+                (Finishes context has_words {Public = IsPublic Describes after} tt plan.f
+                  plan.shapes are_sound
+                  (core_with now_seen)
+                  low top ending setting.image over tree)
+                (here + 4)
+                last
+            → Reaches processor setting
+                (Goal from)
+                (standing after later tree (suc steps) registers now.bytes amount)
+        goes_by {after} {now_seen} later now_holding now_formed tree i last rest has can is_next
+              allows same run =
+            let is_near : end_of mine < 2 ^ 47 = omega only (is_top_low, room.is_size) in
+            let state = standing after later tree (suc steps) registers now.bytes amount in
+            let Then : ℕ → Core → Type 0 = Runs setting.image mine (
+              Finishes context has_words {Public = IsPublic Describes after} tt plan.f plan.shapes
+                are_sound (core_with now_seen) low top ending setting.image over tree) in
+            one_step follows it setting mine is_near state i has.0.0 has.0.1 can registers amount
+              allows shows
+              λ moved now_shows.
+                runs_reach follows it setting mine is_near state
+                  (is_ours later now_holding now_formed) (suc amount)
+                  (λ last_registers amount there end enough done last_shows.
+                    finishes later now_holding now_formed from tree (suc steps) last_registers
+                      amount there end (omega only more_steps) (omega only (enough, more)) done
+                      last_shows)
+                  (subst (λ pc. Then pc (execute i here now))
+                    (next_is here is_low has ∙ sym is_next)
+                    (subst (Then (here + 4)) (sym same) run))
+                  moved (suc amount) omega now_shows
+
+        goes_load :
+            IsLoad context
+              (local_types plan.f)
+              plan.shapes
+              (frame_size count)
+              setting.image over ending
+              (IsPublic Describes memory)
+              (core_with seen)
+              low top left here now
+            → Reaches processor setting
+                (Goal from)
+                (standing memory touched left steps registers now.bytes amount)
+        goes_load at =
+            makes_access (load at.pointer (moved_bytes at.kind) (moved_bytes at.kind)) _ at.is_tree
+              refl tt (may_follow_shared setting memory at.pointer is_shared)
+              (λ _. load_is_possible memory at.pointer size size)
+              λ _ answer after gives.
+                let (loaded, loads, same) =
+                  mapped_done (load_bytes memory at.pointer size size)
+                    (λ (it : Bytes). (it, memory)) (answer, after) gives in
+                subst
+                  (λ (it : Bytes × Memory).
+                    Reaches processor setting (Goal from)
+                      (standing it.1 later (onward it.0) (suc steps) registers now.bytes amount))
+                  same (by_value loaded loads (decode loaded) refl)
+          where
+            size : ℕ
+            size = moved_bytes at.kind
+
+            is_shared : IsShared memory at.pointer
+            is_shared = shared_by at.pointer at.is_public
+
+            later : List Access
+            later = touched_after (access_at at.pointer size false false) touched
+
+            can_read : ℕ → Bool
+            can_read address =
+                is_readable setting memory later address
+                || in_cache setting.image address
+                  && (it.cache setting.program setting.image).is_fixed base.tables address
+
+            decode : Bytes → Option Value
+            decode = (layout_for context.declarations at.kind).decode
+
+            finishing : Value → Tree (Op ⊕ Call) Value
+            finishing value =
+                finish_with context (local_types plan.f) at.at.locals at.target value >>= at.at.next
+
+            onward : Bytes → Tree (Op ⊕ Call) Value
+            onward its =
+                or_fault (decode its)
+                >>= finish_with context (local_types plan.f) at.at.locals at.target
+                >>= at.at.next
+
+            frame : InFrame (core_with seen) low top (words at.at.locals) now
+            frame = at.at.has_frame
+
+            agrees : Agree Describes memory now.bytes
+            agrees id block address found has =
+                subst (Encodes Describes memory (block.contents address))
+                  (sym (
+                    frame.keeps_bytes address
+                      (not_ours touched holding well_formed id block address found has)))
+                  (holding.agree id block address found has)
+
+            by_value : (loaded : Bytes)
+                → load_bytes memory at.pointer size size ≡ Result.done loaded
+                → (found : Option Value) → decode loaded ≡ found
+                → Reaches processor setting
+                    (Goal from)
+                    (standing memory later (onward loaded) (suc steps) registers now.bytes amount)
+            by_value loaded _ none is = faults (has_faulted (
+                  ap
+                    (λ found.
+                      or_fault found
+                      >>= finish_with context (local_types plan.f) at.at.locals at.target
+                      >>= at.at.next)
+                    is
+                  ∙ ap (λ tree. tree >>= at.at.next) (fault-bind _)
+                  ∙ fault-bind at.at.next))
+            by_value loaded loads (some value) is =
+                let positive = moved_positive at.kind in
+                let stands =
+                  loaded_stands well_formed at.pointer is_shared size positive Describes now.bytes
+                    loaded loads agrees in
+                let (is_a, is_word) =
+                  decodes context.declarations is_little has_words Describes memory at.kind loaded
+                    value at.pointer.address now.bytes at.can frame.are_bytes stands is in
+                let same_tree : onward loaded ≡ finishing value =
+                  ap
+                    (λ found.
+                      or_fault found
+                      >>= finish_with context (local_types plan.f) at.at.locals at.target
+                      >>= at.at.next)
+                    is
+                  ∙ ap (λ tree. tree >>= at.at.next) (pure-bind value _) in
+                let passes =
+                  may_load well_formed at.pointer is_shared size positive can_read touched loaded
+                    loads λ address reached. grind_qf only reached in
+                let is_address = address_is at.pointer size positive at.has_address (record {
+                  each = λ _ _ _. refl;
+                  is_low = passes.is_low;
+                  is_aligned = passes.is_aligned;
+                }) in
+                let i = Load T0 (has_zeros at.kind) (width_of at.kind) T0 0 in
+                let word : execute i here now ≡ set T0 (word_of value) now =
+                  ap
+                    (λ a.
+                      set T0
+                        (loaded_word context.declarations is_little has_words Describes memory
+                          at.kind a now.bytes)
+                        now)
+                    is_address
+                  ∙ ap (λ w. set T0 w now) is_word in
+                let loads_it = sets T0 (word_of value) refl frame in
+                subst
+                  (λ tree.
+                    Reaches processor setting (Goal from)
+                      (standing memory later tree (suc steps) registers now.bytes amount))
+                  (sym same_tree)
+                  (goes_by later holding well_formed (finishing value) i
+                    (set T0 (word_of value) now) (store_home T0 at.target ∷ at.at.rest)
+                    at.at.is_here tt refl
+                    (subst (λ a. AllPass can_read (range a size)) (sym is_address) passes) word
+                    (runs_from_load context has_words {Public = IsPublic Describes memory} tt plan.f
+                      plan.shapes are_sound (core_with seen) low top ending is_low room refl
+                      s.can_return (number_is_word 1) c.have (λ _. refl) at value is_a
+                      (set T0 (word_of value) now) loads_it.0 loads_it.1))
+
+        goes_store :
+            IsStore context
+              (local_types plan.f)
+              plan.shapes
+              (frame_size count)
+              setting.image over ending
+              (IsPublic Describes memory)
+              (core_with seen)
+              low top left here now
+            → Reaches processor setting
+                (Goal from)
+                (standing memory touched left steps registers now.bytes amount)
+        goes_store at =
+            makes_access (store at.pointer size size at.its) _ at.is_tree refl tt
+              (may_follow_shared setting memory at.pointer is_shared)
+              (λ _. store_is_possible memory at.pointer size size at.its)
+              λ _ answer after gives.
+                let (changed, stores, same) =
+                  mapped_done {B = Unit {0} × Memory}
+                    (store_bytes memory at.pointer size size at.its) (λ it. (tt, it))
+                    (answer, after) gives in
+                assumes λ valid.
+                  catches_up after (stores ∙ ap (λ (it : Unit {0} × Memory). Result.done it.1) same)
+                    valid.0
+          where
+            size : ℕ
+            size = moved_bytes at.kind
+
+            positive : 0 < size
+            positive = moved_positive at.kind
+
+            is_shared : IsShared memory at.pointer
+            is_shared = shared_by at.pointer at.is_public
+
+            later : List Access
+            later = touched_after (access_at at.pointer size true false) touched
+
+            onward : Tree (Op ⊕ Call) Value
+            onward = at.at.next (normally at.at.locals)
+
+            word : ℕ
+            word = truncate (size * 8) (word_of at.value)
+
+            catches_up : (after : Memory)
+                → store_bytes memory at.pointer size size at.its ≡ Result.done after
+                → IsWellFormed setting after now.bytes
+                → Reaches processor setting
+                    (Goal from)
+                    (standing after later onward (suc steps) registers now.bytes amount)
+            catches_up after stores still_formed =
+                let address = at.pointer.address in
+                let now_seen : ℕ → ℕ = stored size address word seen in
+                let stands =
+                  encodes context.declarations is_little has_words Describes memory at.kind at.own
+                    at.value at.its address seen at.can at.is at.encodes in
+                let (now_holding, grows, _) =
+                  frame_after_store holding well_formed at.pointer size size at.its after now_seen
+                    is_shared positive stores
+                    (λ a inside.
+                      let same : address + (a - address) ≡ a = grind_qf only inside in
+                      subst (λ b. Encodes Describes memory (at.its (a - address)) (now_seen b)) same
+                        (stands (a - address) (grind_qf only inside)))
+                    (stored_elsewhere size address word seen) in
+                let passes =
+                  may_store well_formed at.pointer is_shared size positive
+                    (is_writable setting after later) touched at.its after stores
+                    λ a reached. grind_qf only reached in
+                let is_address = address_is at.pointer size positive at.has_address (record {
+                  each = λ _ _ _. refl;
+                  is_low = passes.is_low;
+                  is_aligned = passes.is_aligned;
+                }) in
+                let i = Store (width_of at.kind) T1 T0 0 in
+                let last = with_bytes now (stored size address word now.bytes) in
+                let stores_it : execute i here now ≡ last =
+                  ap
+                    (λ a.
+                      with_bytes now (stored size a (truncate (size * 8) (read T1 now)) now.bytes))
+                    is_address
+                  ∙ ap (λ w. with_bytes now (stored size address (truncate (size * 8) w) now.bytes))
+                      at.has_word in
+                let apart : (a : ℕ)
+                    → in_range mine a ≡ true
+                    → in_range (range address size) a ≡ false =
+                  λ a inside.
+                    by_test (in_range (range address size) a)
+                      (λ also.
+                        let private = is_ours touched holding well_formed a inside in
+                        let taken =
+                          store_reaches well_formed at.pointer is_shared size positive at.its after
+                            stores a also in
+                        absurd (grind_qf only (private, taken)))
+                      λ is. is in
+                let frame =
+                  frame_after_access size address word room
+                    (typed_are_few at.at.locals at.at.are_typed) apart at.at.has_frame in
+                goes_by later now_holding still_formed onward i last at.at.rest at.at.is_here tt
+                  refl
+                  (subst (λ a. AllPass (is_writable setting after later) (range a size))
+                    (sym is_address) passes)
+                  stores_it
+                  (runs_from context has_words {Public = IsPublic Describes after} tt plan.f
+                    plan.shapes are_sound (core_with now_seen) low top ending is_low room refl
+                    s.can_return (number_is_word 1) c.have (λ _. refl) at.at.place
+                    (still_typed Describes {context = context} grows at.at.are_typed)
+                    at.at.is_here.1 frame)
+
+        goes_waiting :
+            Waits context
+              (local_types plan.f)
+              plan.shapes
+              (frame_size count)
+              setting.image over ending
+              (IsPublic Describes memory)
+              (core_with seen)
+              low top left here now
+            → Reaches processor setting
+                (Goal from)
+                (standing memory touched left steps registers now.bytes amount)
+        goes_waiting (inl at) =
+            goes_again touched holding well_formed from left steps registers amount here now
+              more_steps more at shows
+        goes_waiting (inr (inl at)) = goes_load at
+        goes_waiting (inr (inr at)) = goes_store at
+
       goes : Reaches processor setting (Goal start) base
       goes =
           goes_on start.touched (frame_at_start entry.is_call.in_sync) valid.0 start tree
@@ -745,8 +1148,8 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
                   (chip.program_counter start.cpu.registers) core)
               (sym body_is)
               (runs_function context has_words {Public = IsPublic Describes start.memory} tt plan.f
-                core low top ending is_low room refl s.can_return (number_is_word 1) arguments
-                valid.0.has_bytes few counts known_here in_place c.body
+                plan.shapes are_sound core low top ending is_low room refl s.can_return
+                (number_is_word 1) arguments valid.0.has_bytes few counts known_here in_place c.body
                 {here = chip.program_counter start.cpu.registers}
                 (typed_arguments context arguments plan.f.parameters plan.f.variables e.are_typed
                   are_public)
@@ -777,11 +1180,11 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
     keeps now (inr at) =
         subst (λ from. Reaches processor setting (Goal from) from) (sym at.is_now)
           (assumes λ valid.
-            goes_again at.is_entered at.is_valid at.touched at.holding valid.0
+            goes_waiting at.is_entered at.is_valid at.touched at.holding valid.0
               (standing at.memory at.touched at.left at.steps at.registers at.last.bytes
                 at.instructions)
-              at.left at.steps at.registers at.instructions at.here at.last omega omega at.is_head
-              at.shows)
+              at.left at.steps at.registers at.instructions at.here at.last omega omega at.shows
+              at.waits)
 
   pub code_implements : ImplementsOwn processor setting id
   code_implements site start same_id is_own entry = record {

@@ -3,22 +3,23 @@
 from Prim use cc, grind_qf, omega, rw
 from Prim.Native.Nat use compare, suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.base.specs.Text use Bytes
-from Rattle.mir.specs.Meaning use binary_op_of
-from Rattle.mir.types use operator-BinaryOp as Mir-BinaryOp
+from Rattle.mir.specs.Meaning use binary_op_of, operand_of, place_of, project, ty_of
+from Rattle.mir.specs.Types.Rvalues.RvaluePlace use Place as Mir-Place
+from Rattle.mir.types use operator-BinaryOp as Mir-BinaryOp, rvalue-Projection as Projection
 from Rattle.riscv_assembler.specs.Encoding use IsSupported, encode, number
 from Rattle.riscv_assembler.specs.Instructions use
-    A0, A1, A2, A3, A4, A5, A6, A7, Addi, Instruction, OpImm, Register, T0
+    A0, A1, A2, A3, A4, A5, A6, A7, Addi, Instruction, Load, OpImm, Register, Store, T0
 from Rattle.riscv_backend.specs.Compiled use plan_of
-from Rattle.riscv_backend.specs.Emits use AreSupported, Emits, IsScalar, OnSome, bytes_of
+from Rattle.riscv_backend.specs.Emits use AreSupported, Emits, IsScalar, OnSome, bytes_of, kind_of
 from Rattle.riscv_backend.types use statement-Scalar as Scalar
 from Rattle.riscv_refinement.specs.Code use
-    Code, Nest, Scalar as Kind, a_bool, code_body, code_of, code_rvalue, convert,
-    convert_saturating, frame_size, has_code, load_operand, operate, operate_alone, operate_on,
-    scalar_of, store_home, store_parameters
+    Code, Nest, Scalar as Kind, a_bool, code_body, code_load, code_of, code_rvalue, code_store,
+    convert, convert_saturating, frame_size, has_code, has_zeros, load_operand, moved_whole,
+    natural, operate, operate_alone, operate_on, scalar_of, store_home, store_parameters, width_of
 from Rattle.riscv_refinement.specs.Convention use word_register
 from RattleLanguage.Options use all
 from RattleLanguage.Syntax use
-    BinaryOp, Function, Generics, Operand, Term, Ty, UnaryOp, binary, cast, local_types,
+    BinaryOp, Function, Generics, Operand, Term, Ty, UnaryOp, binary, cast, deref, local_types,
     saturating_cast, u8, unary
 from RattleTables.Requests use Needs
 from native.Bool use is_le, leb
@@ -137,6 +138,49 @@ mod _ (count : ℕ) where
       rw (is_from, is_to, first.is_code, second.is_code)
         (both (known_code first) (known_code second))
 
+  pub is_whole : (ty : Ty) (kind : Kind)
+      → scalar_of ty ≡ some kind
+      → has_code (some kind) ≡ true
+      → moved_whole natural ty ≡ some kind
+  is_whole ty kind is has = rw (is, has) grind_qf
+
+  pub load_code : (pointer : Operand) (ty : Ty) (kind : Kind) {a b c : Bytes}
+      → scalar_of ty ≡ some kind
+      → has_code (some kind) ≡ true
+      → Emits a (load_operand count T0 pointer) b
+      → Emits b (some [ Load T0 (has_zeros kind) (width_of kind) T0 0 ]) c
+      → Emits a (code_load natural count (deref pointer ty)) c
+  load_code pointer ty kind is has first second =
+      rw (first.is_code, is_whole ty kind is has) (both (known_code first) second)
+
+  pub store_code : (pointer source : Operand) (ty : Ty) (kind : Kind) {a b c d : Bytes}
+      → scalar_of ty ≡ some kind
+      → has_code (some kind) ≡ true
+      → Emits a (load_operand count T0 pointer) b
+      → Emits b (load_operand count Register.T1 source) c
+      → Emits c (some [ Store (width_of kind) Register.T1 T0 0 ]) d
+      → Emits a (code_store natural count (deref pointer ty) source) d
+  store_code pointer source ty kind is has first second third =
+      rw (first.is_code, second.is_code, is_whole ty kind is has)
+        (both (both (known_code first) (known_code second)) third)
+
+pub no_projections : (place : Mir-Place)
+    → length place.projections ≤ 0
+    → place_of place ≡ deref (operand_of place.pointer) (ty_of place.ty)
+no_projections place none_are = by_list place.projections none_are
+  where
+    by_list : (them : List Projection)
+        → length them ≤ 0
+        → project (deref (operand_of place.pointer) (ty_of place.ty)) them
+          ≡ deref (operand_of place.pointer) (ty_of place.ty)
+    by_list [] _ = refl
+    by_list (_ ∷ _) never = absurd (omega only never)
+
+pub kind_has_code : (kind : Scalar) → has_code (some (kind_of kind)) ≡ true
+kind_has_code Scalar.Bool = refl
+kind_has_code (Scalar.Int _) = refl
+kind_has_code (Scalar.Pointer _) = refl
+
 -- `bit_nand` alone has code of its own for a `bool`.
 pub on_bool : (op : Mir-BinaryOp)
     → (op ≡ Mir-BinaryOp.BitNand → ⊥)
@@ -219,7 +263,7 @@ mod _ (f : Function) (needs : Needs) (is_plain : Bool) (nest : Nest) where
       → types_have f.variables ≡ true
       → Emits [] (some [ OpImm Addi Register.Sp Register.Sp (2 ^ 12 - frame_size count) ]) a
       → Emits a (some (store_parameters 0 (length f.parameters))) b
-      → Emits b (code_body (local_types f) (frame_size count) 0 [] f.body) c
+      → Emits b (code_body natural (local_types f) (frame_size count) 0 [] f.body) c
       → Emits [] (code_of (plan_of f needs is_plain nest)) c
   function_code generics few small result parameters variables first second body =
       let is_few : leb (length f.parameters) 8 ≡ true = grind_qf only few in

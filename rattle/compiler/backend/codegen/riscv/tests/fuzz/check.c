@@ -1,20 +1,27 @@
-// Calls each function of the file that `riscv_fuzz` prints, and compares its result with the
-// interpreter's. It also checks that the function keeps the registers that a callee has to keep, and
+// Calls each function of the file that `riscv_fuzz` prints, and compares its result and the memory
+// that it leaves with the interpreter's. It also checks that the function keeps the registers that a callee has to keep, and
 // the caller's stack.
 //
 // It runs on QEMU's `virt` board with no firmware, and ends through its test device.
 
 typedef unsigned long word;
 
-// A kind is the type's width, plus 1 if it is signed.
+// A kind is the type's width, plus 1 if it is signed. It is 2 for a pointer this far into `memory`.
 struct value { word kind, bits; };
-struct call { void (*code)(void); struct value result; word count; struct value arguments[8]; };
+struct call {
+  void (*code)(void); struct value result; word count; struct value arguments[8];
+  word before[2], after[2];
+};
 extern const struct call calls[];
+
+// The functions have the middle two words.
+static _Alignas(16) word memory[6];
 
 // The conversions are GCC's, so what it does with a register is what the convention asks.
 static word widen(struct value v) {
   switch (v.kind) {
     case 1: return (_Bool)v.bits;
+    case 2: return (word)&memory[2] + v.bits;
     case 8: return (unsigned char)v.bits;
     case 9: return (long)(signed char)v.bits;
     case 16: return (unsigned short)v.bits;
@@ -68,11 +75,14 @@ void check(void) {
     word arguments[8], result;
     for (word i = 0; i < 8; i++)
       arguments[i] = i < it->count ? widen(it->arguments[i]) : 0x5a5a5a5a5a5a5a5a;
-    word changed = call(it->code, arguments, &result);
-    if (!changed && result == widen(it->result)) continue;
+    for (word i = 0; i < 6; i++) memory[i] = i / 2 == 1 ? it->before[i - 2] : ~i;
+    word changed = call(it->code, arguments, &result), wrong = 0;
+    for (word i = 0; i < 6; i++) wrong += memory[i] != (i / 2 == 1 ? it->after[i - 2] : ~i);
+    if (!changed && !wrong && result == widen(it->result)) continue;
     failed++;
     put("function "), put_number(done), put(" gives "), put_number(result);
-    put(", changed "), put_number(changed), put("\n");
+    put(", changed "), put_number(changed);
+    put(", wrong words "), put_number(wrong), put("\n");
   }
   put_number(done), put(" calls, "), put_number(failed), put(" failed\n");
   *(volatile unsigned *)0x100000 = failed || !done ? 0x13333 : 0x5555;

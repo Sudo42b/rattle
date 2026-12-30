@@ -2,16 +2,19 @@
 
 from Rattle.base.specs.Text use Bytes
 from Rattle.riscv_backend.specs.Emits use Emits
-from Rattle.riscv_refinement.specs.Code use Nest, Plan, code_of
-from RattleLanguage.Syntax use Function
+from Rattle.riscv_refinement.specs.Code use Nest, Plan, code_of, natural
+from RattleLanguage.Syntax use
+    Arms, Body, Function, Statement, arm, assign, block, load, loop, otherwise, skip, store, switch,
+    ◌⨾◌
 from RattleTables.Requests use Needs
-from std.Bool use Bool, false
+from std.Bool use Bool, false, true, ◌||◌
 from std.List use []
 
--- Its table isn't in its frame. Nothing else in a plan but the function matters yet.
+-- Its table isn't in its frame, and its scalars are aligned as LP64 has them. Nothing else in a plan but the function matters yet.
 abbrev pub plan_of : Function → Needs → (is_plain : Bool) → Nest → Plan
 plan_of f needs is_plain nest = record {
   f = f;
+  shapes = natural;
   instantiates = false;
   needs = needs;
   is_plain = is_plain;
@@ -22,3 +25,22 @@ abbrev pub IsCompiled : Function → Bytes → Type 0
 IsCompiled f bytes =
     (needs : Needs) (is_plain : Bool) (nest : Nest)
     → Emits [] (code_of (plan_of f needs is_plain nest)) bytes
+
+-- Whether some code goes through a pointer. Only then does it matter how the target aligns scalars.
+abbrev mutual
+  pub accesses_in : Statement → Bool
+  accesses_in (assign _ (load _)) = true
+  accesses_in (store _ _) = true
+  accesses_in (Statement.cond _ on_true on_false) = accesses on_true || accesses on_false
+  accesses_in (switch _ arms) = accesses_by arms
+  accesses_in (block body) = accesses body
+  accesses_in (loop body) = accesses body
+  accesses_in _ = false
+
+  pub accesses : Body → Bool
+  accesses skip = false
+  accesses (first ⨾ rest) = accesses rest || accesses_in first
+
+  pub accesses_by : Arms → Bool
+  accesses_by (otherwise body) = accesses body
+  accesses_by (arm _ body rest) = accesses_by rest || accesses body

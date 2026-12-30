@@ -12,7 +12,7 @@ from Rattle.riscv_backend.specs.Emits use Emits
 from Rattle.riscv_backend.specs.Lemmas.Puts use arms_before
 from Rattle.riscv_backend.specs.Puts use Puts, before, joined
 from Rattle.riscv_refinement.specs.Code use
-    code_arms, code_body, code_tests, has_code, scalar_of, store_parameters
+    code_arms, code_body, code_tests, has_code, natural, scalar_of, store_parameters
 from RattleLanguage.Options use all
 from RattleLanguage.Syntax use Arms, Body
 from std.Bool use true
@@ -50,7 +50,7 @@ body-put_body = record {
       (done : Body) × (before now.statements done ≡ body_of now.args.body)
       × Puts now.args.ending.old
           (λ below targets.
-            code_body (map ty_of now.args.types.now) now.args.size below targets done)
+            code_body natural (map ty_of now.args.types.now) now.args.size below targets done)
           now.ending.old;
 }
 
@@ -61,8 +61,8 @@ body-put_arms = record {
         ≡ arms_with body_of now.args.arms now.args.otherwise)
       × Puts now.args.ending.old
           (λ below targets.
-            code_arms (map ty_of now.args.types.now) now.args.size (int_ty_of now.args.own) below
-              targets done)
+            code_arms natural (map ty_of now.args.types.now) now.args.size (int_ty_of now.args.own)
+              below targets done)
           now.ending.old;
 }
 

@@ -1,0 +1,101 @@
+-- Code that goes through no pointer is the same however scalars are aligned.
+
+from Prim use grind_qf, rw
+from Prim.Native.Nat use suc, ℕ, ◌+◌
+from Rattle.riscv_assembler.specs.Instructions use Instruction, T0
+from Rattle.riscv_backend.specs.Compiled use accesses, accesses_by, accesses_in
+from Rattle.riscv_refinement.specs.Code use
+    Code, Never, Scalar, Shapes, a_bool, a_float, a_pointer, an_int, code_arms, code_body,
+    code_statement, jump, load_operand, operand_scalar
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use
+    Arms, Body, IntTy, Statement, Ty, arm, assign, block, load, loop, otherwise, skip, store,
+    switch, ◌⨾◌
+from native.List use length
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+neither : (a b : Bool) → (a || b) ≡ false → (a ≡ false) × (b ≡ false)
+neither false false _ = (refl, refl)
+neither false true never = absurd (grind_qf only never)
+neither true _ never = absurd (grind_qf only never)
+
+then_alike : {A B : Type 0} (found : Option A) {f g : A → Option B}
+    → ((a : A) → f a ≡ g a)
+    → bind found f ≡ bind found g
+then_alike (some a) alike = alike a
+then_alike none _ = refl
+
+mod _ (these those : Shapes) (types : List Ty) (size : ℕ) where
+  mutual
+    in_statement : (below : ℕ) (targets : List ℕ) (statement : Statement)
+        → accesses_in statement ≡ false
+        → code_statement these types size below targets statement
+          ≡ code_statement those types size below targets statement
+    in_statement _ _ (assign _ (load _)) never = absurd (grind_qf only never)
+    in_statement _ _ (store _ _) never = absurd (grind_qf only never)
+    in_statement below targets (Statement.cond condition on_true on_false) none_do =
+        let (first, second) = neither (accesses on_true) (accesses on_false) none_do in
+        rw (in_body below targets on_false second) (
+          then_alike (load_operand (length types) T0 condition) λ _.
+            then_alike (code_body those types size below targets on_false) λ other.
+              then_alike (jump (length other)) λ finish.
+                rw (in_body (length finish + (length other + below)) targets on_true first) refl)
+    in_statement below targets (switch source arms) none_do =
+        then_alike (load_operand (length types) T0 source) λ test.
+          by_kind (λ (own : IntTy). in_arms own below targets arms none_do) test
+            (operand_scalar those types size source)
+      where
+        by_kind :
+            ((own : IntTy)
+              → code_arms these types size own below targets arms
+                ≡ code_arms those types size own below targets arms)
+            → (test : List Instruction) (kind : Option Scalar)
+            → elim kind as (λ _. Code) [
+              | some (an_int own) ↦
+                  bind
+                    (code_arms these types size own below targets arms)
+                    λ rest. some (test ++ rest)
+              | _ ↦ Never
+            ]
+              ≡ elim kind as (λ _. Code) [
+                | some (an_int own) ↦
+                    bind
+                      (code_arms those types size own below targets arms)
+                      λ rest. some (test ++ rest)
+                | _ ↦ Never
+              ]
+        by_kind alike test (some (an_int own)) = rw (alike own) refl
+        by_kind _ _ (some a_bool) = refl
+        by_kind _ _ (some (a_float _)) = refl
+        by_kind _ _ (some (a_pointer _)) = refl
+        by_kind _ _ none = refl
+    in_statement below targets (block body) none_do = in_body below (below ∷ targets) body none_do
+    in_statement below targets (loop body) none_do =
+        rw (in_body (suc below) (suc below ∷ targets) body none_do) refl
+    in_statement _ _ _ _ = refl
+
+    pub in_body : (below : ℕ) (targets : List ℕ) (body : Body)
+        → accesses body ≡ false
+        → code_body these types size below targets body
+          ≡ code_body those types size below targets body
+    in_body _ _ skip _ = refl
+    in_body below targets (first ⨾ rest) none_do =
+        let (others, it) = neither (accesses rest) (accesses_in first) none_do in
+        rw (in_body below targets rest others) (
+          then_alike (code_body those types size below targets rest)
+            λ later. rw (in_statement (length later + below) targets first it) refl)
+
+    in_arms : (own : IntTy) (below : ℕ) (targets : List ℕ) (arms : Arms)
+        → accesses_by arms ≡ false
+        → code_arms these types size own below targets arms
+          ≡ code_arms those types size own below targets arms
+    in_arms _ below targets (otherwise body) none_do = in_body below targets body none_do
+    in_arms own below targets (arm _ body rest) none_do =
+        let (others, it) = neither (accesses_by rest) (accesses body) none_do in
+        rw (in_arms own below targets rest others) (
+          then_alike (code_arms those types size own below targets rest) λ later.
+            then_alike (jump (length later))
+              λ finish. rw (in_body (length finish + (length later + below)) targets body it) refl)

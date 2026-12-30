@@ -10,7 +10,7 @@ ghost { from std.List use map };
 
 use crate::emit::{emit, load_constant, store_home};
 use crate::ending::{Ending, emit_jump, emit_jump_back};
-use crate::statement::{Scalar, compute, load_operand, scalar_of, widen};
+use crate::statement::{Scalar, compute, load_operand, scalar_of, store_to, widen};
 use mir::{Arm, Body, Element, IntTy, List, Operand, Statement, Ty};
 use riscv_assembler::Instruction::{Branch, Jalr, OpImm};
 use riscv_assembler::Register::{A0, Ra, Sp, T0, T1, Zero};
@@ -21,7 +21,7 @@ pub(crate) fn compile_body(out: &mut Vec<u8>, types: &[Ty], size: u32, body: Bod
     requires { (length types.now ≤ 253) × (size < 2 ^ 11) }
     ensures {
         OnSome result (
-            Emits out.old (Code.code_body (map ty_of types.now) size 0 [] (body_of body)) out.new)
+            Emits out.old (Code.code_body Code.natural (map ty_of types.now) size 0 [] (body_of body)) out.new)
     }
 {
     let mut ending = Ending::new();
@@ -36,7 +36,7 @@ fn put_body(ending: &mut Ending, types: &[Ty], size: u32, body: Body<'_>) -> Opt
         OnSome result (
             Puts ending.old
               (λ below targets.
-                Code.code_body (map ty_of types.now) size below targets (body_of body))
+                Code.code_body Code.natural (map ty_of types.now) size below targets (body_of body))
               ending.new)
     }
 {
@@ -58,7 +58,7 @@ fn put_statement(
         OnSome result (
             Puts ending.old
               (λ below targets.
-                Code.code_statement (map ty_of types.now) size below targets
+                Code.code_statement Code.natural (map ty_of types.now) size below targets
                   (statement_of statement))
               ending.new)
     }
@@ -110,6 +110,7 @@ fn put_statement(
             emit(&mut piece, OpImm(ImmOp::Addi, Sp, Sp, size));
             emit(&mut piece, Jalr(Zero, Ra, 0));
         }
+        Statement::Store(place, source) => store_to(&mut piece, count, place, source)?,
         Statement::Unreachable => return Some(()),
         _ => return None,
     }
@@ -130,7 +131,7 @@ fn put_arms(
         OnSome result (
             Puts ending.old
               (λ below targets.
-                Code.code_arms (map ty_of types.now) size (int_ty_of own) below targets
+                Code.code_arms Code.natural (map ty_of types.now) size (int_ty_of own) below targets
                   (arms_with body_of arms otherwise))
               ending.new)
     }
@@ -178,7 +179,7 @@ fn integer_of(types: &[Ty], source: Operand) -> Option<IntTy>
         (own : _)
         → result ≡ Some own
         → (size : ℕ)
-        → Code.operand_scalar (map ty_of types.now) size (operand_of source)
+        → Code.operand_scalar Code.natural (map ty_of types.now) size (operand_of source)
           ≡ Some (Code.an_int (int_ty_of own))
     }
 {

@@ -8,7 +8,8 @@ Compiles MIR to RV64IM code, one function at a time, for the calling convention 
 | `refinement/specs/Convention.antt` | the calling convention |
 | `refinement/specs/Code.antt` | `code_of`, the instructions for each function |
 | `refinement/specs/Processor.antt` | `Follows`, what is assumed of a chip |
-| `refinement/lemmas/Places.antt` | where code is in its function, and what holds at the head of a loop |
+| `refinement/lemmas/Places.antt` | where code is in its function, and what holds where MIR goes first: at the head of a loop, a load or a store |
+| `refinement/lemmas/Contents.antt` | that a scalar's bytes in memory are those of its word |
 | `refinement/lemmas/Theorem.antt` | that code does what its MIR does |
 | `refinement/lemmas/Sail.antt` | a chip made of the [model after Sail](../../../../rv64-model), which meets `Follows` |
 | `src/`, `proofs/` | the generator, and that it writes that code |
@@ -17,7 +18,8 @@ Compiles MIR to RV64IM code, one function at a time, for the calling convention 
 
 `bytes_implement` says that the bytes from `compile`, wherever an image has them as the function's entry, implement the function on
 any chip that meets `Follows`. The target needs 64-bit pointers and little-endian memory. The entry has to be a multiple of 4, since
-a jump to any other address traps without compressed instructions.
+a jump to any other address traps without compressed instructions. If the body loads or stores, the target also has to align scalars as
+LP64 does (`AlignsNaturally`), since `compile` relies on that and a misaligned access may trap.
 
 Each instruction has four bytes, so the code is a function of the MIR here, where x86 has a relation. Where `code_of` is `none`,
 `compile` gives `None`.
@@ -35,18 +37,20 @@ compiler/backend/codegen/riscv/tests/fuzz/compare.sh bazel-bin/compiler/backend/
 ```
 
 What it takes: functions with no generics, up to 8 parameters and up to 253 locals, all of them `bool`s, pointers or integers of up to
-64 bits, whose body has assignments, `cond`, `switch`, `block`, `loop`, `exit`, `return` and `unreachable`. A value is one of:
+64 bits, whose body has assignments, stores, `cond`, `switch`, `block`, `loop`, `exit`, `return` and `unreachable`. A value is one of:
 
-- an operand, which is all that a pointer can be so far
+- an operand, or a load. These are all that a pointer can be so far
 - `+`, `-`, `*`, `/`, `%` or `abs` of integers, strict, wrapping or saturating, `<<` or `>>`, strict or wrapping, and rotations
 - `&`, `|`, `^`, NAND, NOT or a comparison, of integers or `bool`s, and `min`, `max`, `three_way` or a negation of integers
 - a count of the ones, the leading zeros or the trailing zeros of an integer, and its bytes or bits in reverse order
 - `bit_extract`, `bit_deposit` and `carryless_mul` of integers
 - a cast from an integer or a `bool` to an integer, strict or truncating, and a saturating cast from an integer to an integer
 
+A load or store goes through a pointer to a scalar of such a type, with no projections.
+
 What is left out:
 
-- Everything else: arithmetic with two results, memory, calls, 128-bit integers, floats and atomics.
+- Everything else: arithmetic with two results, other places in memory, structs, calls, 128-bit integers, floats and atomics.
 - A jump past more than 262,142 instructions, and a loop with more code than that. `compile` refuses both.
 - A proof that `compile` ends, as on x86.
 - A `Target` for RISC-V. The specs of functions still name x86-64's in places.
