@@ -54,9 +54,8 @@ keeps_arguments (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) _ less _ =
     absurd (omega only less)
 
 mod _ (context : Context) (has_words : context.declarations.target.pointer_size ≡ bits64)
-    {Public : Provenance → Type 0} (none_is : Public no_provenance) (f : Function)
-    (arguments : List Value) (start : Core) (low top : ℕ)
-    (next : Flow → Tree (Op ⊕ Call) Value) where
+    {Public : Provenance → Type 0} (none_is : Public no_provenance) (f : Function) (start : Core)
+    (low top : ℕ) (next : Flow → Tree (Op ⊕ Call) Value) where
   abbrev count : ℕ
   count = length (local_types f)
 
@@ -85,13 +84,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
   mod _ {image : Image} {over : ℕ}
       (is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47)
       (room : HasRoom count low top) (has_sp : read Sp start ≡ top)
-      (can_return : read Ra start % 4 ≡ 0) (is_word : read Ra start < 2 ^ 64)
-      (are_bytes : (a : ℕ) → start.bytes a < 256) (are_few : length arguments ≤ 8)
-      (same_count : length f.parameters ≡ length arguments)
-      (known : AreKnown Public (get_elem? arguments))
-      (in_registers : (local : ℕ) (value : Value)
-        → get_elem? arguments local ≡ some value
-        → read (word_register local) start ≡ word_of value) where
+      (can_return : read Ra start % 4 ≡ 0) (is_word : read Ra start < 2 ^ 64) where
     abbrev Goes : Tree (Op ⊕ Call) Value → ℕ → Core → Type 0
     Goes tree = Runs image (range low (top - low)) (Finishes image over tree)
 
@@ -139,39 +132,6 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
             ap (λ w. add_bits 64 w (sign_extend 12 64 0) / 2 * 2) same_ra
             ∙ omega only (can_return, is_word)
 
-    enters_frame : {tree : Tree (Op ⊕ Call) Value} {here : ℕ} (rest : List Instruction)
-        → HasRest image over here (OpImm Addi Sp Sp (2 ^ 12 - frame_size count) ∷ rest)
-        → ((s : Core)
-            → HasRest image over (here + 4) rest
-            → InFrame start low top (λ _. none) s
-            → ((r : ℕ) → r < 8 → read (word_register r) s ≡ read (word_register r) start)
-            → Goes tree (here + 4) s)
-        → GoesOn tree here start
-    unfolding iop_value add_bits sign_extend
-    enters_frame {tree} rest has go =
-        starts_on image (range low (top - low)) is_low
-          (OpImm Addi Sp Sp (2 ^ 12 - frame_size count)) rest has tt refl tt
-          λ more. subst (Goes tree _) (sym lowered) (
-            go (set Sp low start) more
-              (record {
-                has_sp = refl;
-                homes = λ _ n never. absurd (none-ne-some n never);
-                keeps_bytes = λ _ _. refl;
-                keeps_registers = λ n kept.
-                    let differs : eqb (suc n) 2 ≡ false = grind_qf only kept in rw differs refl;
-                are_bytes = are_bytes;
-              })
-              λ r small. keeps_arguments r low small start)
-      where
-        lowered : execute (OpImm Addi Sp Sp (2 ^ 12 - frame_size count)) 0 start ≡ set Sp low start
-        lowered =
-            ap (λ w. set Sp (add_bits 64 w (sign_extend 12 64 (2 ^ 12 - frame_size count))) start)
-              has_sp
-            ∙ ap (λ w. set Sp w start) (grind only (room.is_size, room.is_few, room.is_low))
-
-    have_homes : length arguments ≤ count
-    have_homes = omega only (native.List.length-append f.parameters f.variables, same_count)
-
     -- The ways on from the function's body
     ended :
         (have : HaveCode (local_types f))
@@ -194,30 +154,6 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
           leaves value kind others is at_leave kept in_a0;
     }
 
-    pub runs_function : (body : List Instruction) {here : ℕ}
-        → AreTyped Public context (local_types f) (get_elem? arguments)
-        → HaveCode (local_types f)
-        → ((last : Locals) → next (normally last) ≡ node fault)
-        → code_body (local_types f) (frame_size count) 0 [] f.body ≡ some body
-        → HasRest image over here (
-            OpImm Addi Sp Sp (2 ^ 12 - frame_size count) ∷ store_parameters 0 (length f.parameters)
-            ++ body)
-        → GoesOn (run_body context (local_types f) f.body (get_elem? arguments) >>= next) here start
-    runs_function body {here} are_typed have falls is_body has =
-        let whole : Tree (Op ⊕ Call) Value =
-          run_body context (local_types f) f.body (get_elem? arguments) >>= next in
-        enters_frame (store_parameters 0 (length f.parameters) ++ body) has λ s more frame same.
-          stores_arguments {is_low = is_low} {Goal = Finishes image over whole} room arguments
-            are_few have_homes in_registers known (length f.parameters) 0 body (λ _. none)
-            (omega only same_count) (λ _ never. absurd (omega only never)) same more frame
-            λ there last at_body stored.
-              runs_body context has_words none_is (local_types f) have (frame_size count) is_low
-                {Goal = Finishes image over} (λ _ _. inl refl) room next (λ _ _ _ at. inr (inr at))
-                f.body [] (get_elem? arguments) body [] next {here = there} {s = last} are_typed
-                (λ _ target never. absurd (none-ne-some target never)) is_body (ended have falls)
-                (subst (λ them. HasRest image over there them) (sym (append-nil body)) at_body)
-                stored
-
     pub runs_from_head : {tree : Tree (Op ⊕ Call) Value} {here : ℕ} {s : Core}
         → HaveCode (local_types f)
         → ((last : Locals) → next (normally last) ≡ node fault)
@@ -230,3 +166,71 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
         runs_again context has_words none_is (local_types f) have (frame_size count) is_low
           {Goal = Finishes image over} (λ _ _. inl refl) room next (λ _ _ _ at. inr (inr at))
           (ended have falls) at
+
+    mod _ (arguments : List Value) (are_bytes : (a : ℕ) → start.bytes a < 256)
+        (are_few : length arguments ≤ 8) (same_count : length f.parameters ≡ length arguments)
+        (known : AreKnown Public (get_elem? arguments))
+        (in_registers : (local : ℕ) (value : Value)
+          → get_elem? arguments local ≡ some value
+          → read (word_register local) start ≡ word_of value) where
+      enters_frame : {tree : Tree (Op ⊕ Call) Value} {here : ℕ} (rest : List Instruction)
+          → HasRest image over here (OpImm Addi Sp Sp (2 ^ 12 - frame_size count) ∷ rest)
+          → ((s : Core)
+              → HasRest image over (here + 4) rest
+              → InFrame start low top (λ _. none) s
+              → ((r : ℕ) → r < 8 → read (word_register r) s ≡ read (word_register r) start)
+              → Goes tree (here + 4) s)
+          → GoesOn tree here start
+      unfolding iop_value add_bits sign_extend
+      enters_frame {tree} rest has go =
+          starts_on image (range low (top - low)) is_low
+            (OpImm Addi Sp Sp (2 ^ 12 - frame_size count)) rest has tt refl tt
+            λ more. subst (Goes tree _) (sym lowered) (
+              go (set Sp low start) more
+                (record {
+                  has_sp = refl;
+                  homes = λ _ n never. absurd (none-ne-some n never);
+                  keeps_bytes = λ _ _. refl;
+                  keeps_registers = λ n kept.
+                      let differs : eqb (suc n) 2 ≡ false = grind_qf only kept in rw differs refl;
+                  are_bytes = are_bytes;
+                })
+                λ r small. keeps_arguments r low small start)
+        where
+          lowered :
+              execute (OpImm Addi Sp Sp (2 ^ 12 - frame_size count)) 0 start ≡ set Sp low start
+          lowered =
+              ap (λ w. set Sp (add_bits 64 w (sign_extend 12 64 (2 ^ 12 - frame_size count))) start)
+                has_sp
+              ∙ ap (λ w. set Sp w start) (grind only (room.is_size, room.is_few, room.is_low))
+
+      have_homes : length arguments ≤ count
+      have_homes = omega only (native.List.length-append f.parameters f.variables, same_count)
+
+      pub runs_function : (body : List Instruction) {here : ℕ}
+          → AreTyped Public context (local_types f) (get_elem? arguments)
+          → HaveCode (local_types f)
+          → ((last : Locals) → next (normally last) ≡ node fault)
+          → code_body (local_types f) (frame_size count) 0 [] f.body ≡ some body
+          → HasRest image over here (
+              OpImm Addi Sp Sp (2 ^ 12 - frame_size count)
+                ∷ store_parameters 0 (length f.parameters)
+              ++ body)
+          → GoesOn
+              (run_body context (local_types f) f.body (get_elem? arguments) >>= next)
+              here start
+      runs_function body {here} are_typed have falls is_body has =
+          let whole : Tree (Op ⊕ Call) Value =
+            run_body context (local_types f) f.body (get_elem? arguments) >>= next in
+          enters_frame (store_parameters 0 (length f.parameters) ++ body) has λ s more frame same.
+            stores_arguments {is_low = is_low} {Goal = Finishes image over whole} room arguments
+              are_few have_homes in_registers known (length f.parameters) 0 body (λ _. none)
+              (omega only same_count) (λ _ never. absurd (omega only never)) same more frame
+              λ there last at_body stored.
+                runs_body context has_words none_is (local_types f) have (frame_size count) is_low
+                  {Goal = Finishes image over} (λ _ _. inl refl) room next
+                  (λ _ _ _ at. inr (inr at)) f.body [] (get_elem? arguments) body [] next
+                  {here = there} {s = last} are_typed
+                  (λ _ target never. absurd (none-ne-some target never)) is_body (ended have falls)
+                  (subst (λ them. HasRest image over there them) (sym (append-nil body)) at_body)
+                  stored
