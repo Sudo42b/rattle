@@ -313,11 +313,20 @@ fn random_value(random: &mut Random, ty: Ty, types: &[Ty], ready: &[u32]) -> Rva
         0 => return random_cast(random, ty, types, ready),
         1 => {
             let mode = random.pick(&ARITHMETIC_MODES);
-            let ops = [UnaryOp::Not, UnaryOp::Neg, UnaryOp::Abs(mode)];
+            let ops = [
+                UnaryOp::Not,
+                UnaryOp::LeadingZeros,
+                UnaryOp::TrailingZeros,
+                UnaryOp::CountOnes,
+                UnaryOp::Neg,
+                UnaryOp::Abs(mode),
+            ];
             let op = if is_signed(ty) {
                 random.pick(&ops)
-            } else {
+            } else if ty == Ty::Bool {
                 UnaryOp::Not
+            } else {
+                random.pick(&ops[..4])
             };
             return Rvalue::Unary(op, ty, random_operand(random, ty, types, ready));
         }
@@ -457,7 +466,7 @@ fn check_refusals() {
 
     let saturating = Rvalue::Binary(BinaryOp::Shl(Mode::Saturating), word, zero, zero);
     let deposited = Rvalue::Binary(BinaryOp::BitDeposit, word, zero, zero);
-    let counted = Rvalue::Unary(UnaryOp::LeadingZeros, word, zero);
+    let reversed = Rvalue::Unary(UnaryOp::ReverseBits, word, zero);
     let widened = Rvalue::Cast(word, wide, zero);
     let to_bool = Rvalue::TruncatingCast(word, Ty::Bool, zero);
     let kept_bool = Rvalue::SaturatingCast(word, Ty::Bool, zero);
@@ -465,7 +474,7 @@ fn check_refusals() {
     let missing = Rvalue::Operand(Operand::Copy(1));
     assert!(is_refused(pack(&[], word, &[word], &assigning(saturating))));
     assert!(is_refused(pack(&[], word, &[word], &assigning(deposited))));
-    assert!(is_refused(pack(&[], word, &[word], &assigning(counted))));
+    assert!(is_refused(pack(&[], word, &[word], &assigning(reversed))));
     assert!(is_refused(pack(&[], word, &[word], &assigning(widened))));
     assert!(is_refused(pack(&[], word, &[word], &assigning(to_bool))));
     assert!(is_refused(pack(&[], word, &[word], &assigning(kept_bool))));

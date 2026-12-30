@@ -107,7 +107,7 @@ rotated_small count x amount small short =
 -- ## Words
 
 -- The bits of a word that are the type's
-cleared : (own : IntTy) (n : ℕ)
+pub cleared : (own : IntTy) (n : ℕ)
     → is_short own ≡ true
     → n < 2 ^ 64
     → shift_right (shift_left 64 n (64 - width own)) (64 - width own) ≡ n % 2 ^ width own

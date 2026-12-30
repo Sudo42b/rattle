@@ -13,6 +13,7 @@ ghost { from RattleLanguage.Types use scalar };
 ghost { from std.Option use some };
 
 use crate::bits::move_bits;
+use crate::counting::count as count_bits;
 use crate::emit::{emit, load_constant, load_home};
 use crate::saturation::{
     add_exactly, clamp, div_exactly, extend as extend_sign, mul_exactly, sub_exactly, unextend,
@@ -328,6 +329,7 @@ fn operate_alone(out: &mut Vec<u8>, op: UnaryOp, kind: Scalar) -> Option<()>
             emit(out, OpImm(ImmOp::Addi, T2, Zero, 0));
             clamp(out, own, false);
         }
+        (_, Scalar::Int(own)) => return count_bits(out, op, own),
         _ => return None,
     }
     Some(())

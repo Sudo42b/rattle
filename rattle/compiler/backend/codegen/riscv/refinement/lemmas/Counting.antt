@@ -1,0 +1,657 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The ones of a word are counted by adding its digits in pairs, first of one bit, then of two, and
+-- so on.
+
+use Prim.Native.Nat as N
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.riscv_assembler.specs.Instructions use
+    Addi, And, Instruction, OpImm, Reg, Sub, T0, T1, Xori, Zero
+from Rattle.riscv_assembler.specs.Machine use Core, read
+from Rattle.riscv_refinement.specs.Code use
+    add_halves, add_ones, clear, count_leading, count_trailing, smear, smear_down
+from Rattle.riscv_refinement.specs.Lemmas.Results use finish_both
+from Rattle.riscv_refinement.specs.Lemmas.Rotations use cleared
+from Rattle.riscv_refinement.specs.Lemmas.Shifts use flips, width_small
+from Rattle.riscv_refinement.specs.Lemmas.Straight use are_plain, finish
+use Rattle.riscv_refinement.specs.Lemmas.Words
+from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, wide, word_of
+from RattleIntegers.Integer use pos, ℤ
+from RattleLanguage.Bits use bit_at, count_places
+from RattleLanguage.Proofs.Value use to_bits-lt
+from RattleLanguage.Syntax use IntTy, i128, u128
+from RattleLanguage.Value use fits, int, to_bits, width
+from SailRV64.Bits use add_bits, shift_left, shift_right, sign_extend, sub_bits
+from SailRV64.Execute use iop_value, rop_value, sop_value
+use SailRV64.Syntax
+use native.Bits
+from native.Bits use test_bit, test_bit_def, two-pow-pos
+from native.Bool use eqb
+use native.Nat
+from native.Nat use div-div-eq-div-mul, mod-eq_of_lt, mul_assoc, pow-add, pow-suc
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Digits
+
+abbrev digit_sum : (base count n : ℕ) → ℕ
+digit_sum base zero _ = 0
+digit_sum base (suc count) n = n % base + digit_sum base count (n / base)
+
+-- Each pair of digits, added, as one digit
+abbrev paired : (base count n : ℕ) → ℕ
+paired base zero _ = 0
+paired base (suc count) n =
+    paired base count (n / base / base) * (base * base) + (n % base + n / base % base)
+
+digits_add : (base high low : ℕ)
+    → low < base
+    → ((high * base + low) % base ≡ low) × ((high * base + low) / base ≡ high)
+digits_add base high low small =
+    (native.Nat.mul-add-mod_self_right high base low ∙ mod-eq_of_lt small,
+      native.Nat.mul-add-div_right (omega only small) high low
+        ∙ ap (λ q. high + q) (native.Nat.div-eq_of_lt small)
+        ∙ omega only)
+
+pair_small : (base p q : ℕ) → 2 ≤ base → p < base → q < base → p + q < base * base
+pair_small base p q big small_p small_q =
+    let it : base * 2 ≤ base * base = native.Nat.mul-le-mul {n₁ = base} omega big in
+    omega only (it, small_p, small_q)
+
+keeps_sum : (base count n : ℕ)
+    → 2 ≤ base
+    → digit_sum (base * base) count (paired base count n) ≡ digit_sum base (count + count) n
+keeps_sum base zero n big = refl
+keeps_sum base (suc count) n big =
+    let q = n / base / base in
+    let low = n % base + n / base % base in
+    let it = digits_add (base * base) (paired base count q) low (
+      pair_small base (n % base) (n / base % base) big (native.Nat.mod-lt n (omega only big))
+        (native.Nat.mod-lt (n / base) (omega only big))) in
+    let twice : digit_sum base (suc count + suc count) n
+        ≡ n % base + (n / base % base + digit_sum base (count + count) q) =
+      ap (λ k. digit_sum base k n) {y = suc (suc (count + count))} (omega only) in
+    ap₂ (λ d rest. d + digit_sum (base * base) count rest) it.0 it.1
+    ∙ ap (λ rest. low + rest) (keeps_sum base count q big)
+    ∙ omega only
+    ∙ sym twice
+
+-- One digit of every two
+abbrev alternate : (bits count : ℕ) → ℕ
+alternate bits zero = 0
+alternate bits (suc count) = alternate bits count * (2 ^ bits * 2 ^ bits) + (2 ^ bits - 1)
+
+masks_one : (bits m n : ℕ)
+    → N.bit_and n (m * (2 ^ bits * 2 ^ bits) + (2 ^ bits - 1))
+      ≡ N.bit_and (n / 2 ^ bits / 2 ^ bits) m * (2 ^ bits * 2 ^ bits) + n % 2 ^ bits
+masks_one bits m n =
+    let base = 2 ^ bits in
+    let whole = 2 ^ (bits + bits) in
+    let r = base - 1 in
+    let square : whole ≡ base * base = pow-add 2 bits bits in
+    let positive : 0 < base = two-pow-pos bits in
+    let grows : base * 1 ≤ base * base = native.Nat.mul-le-mul {n₁ = base} omega positive in
+    let small : r < whole = omega only (square, positive, grows) in
+    let mask = m * whole + r in
+    let parts = digits_add whole m r small in
+    let above : N.bit_and n mask / whole ≡ N.bit_and (n / base / base) m =
+      native.Bits.bit_and-div-two-pow (bits + bits) n mask
+      ∙ ap₂ N.bit_and (ap (λ w. n / w) square ∙ sym (div-div-eq-div-mul n base base)) parts.1 in
+    let below : N.bit_and n mask % whole ≡ n % base =
+      native.Bits.bit_and-mod-two-pow (bits + bits) n mask
+      ∙ ap (N.bit_and (n % whole)) parts.0
+      ∙ native.Bits.bit_and-two-pow-sub-one bits (n % whole)
+      ∙ ap (λ w. n % w % base) square
+      ∙ native.Nat.mod-mod_of_dvd base n (native.Nat.dvd-mul_right base base) in
+    let split = native.Nat.div-add-mod (N.bit_and n mask) whole in
+    ap (λ w. N.bit_and n (m * w + r)) (sym square)
+    ∙ sym split
+    ∙ ap₂ (λ p q. whole * p + q) above below
+    ∙ ap (λ w. w * N.bit_and (n / base / base) m + n % base) square
+    ∙ ap (λ p. p + n % base) (native.Nat.mul_comm (base * base) _)
+
+adds_pairs : (bits count n : ℕ)
+    → N.bit_and n (alternate bits count) + N.bit_and (n / 2 ^ bits) (alternate bits count)
+      ≡ paired (2 ^ bits) count n
+adds_pairs bits zero n = rw (native.Bits.bit_and-zero, native.Bits.bit_and-zero) refl
+adds_pairs bits (suc count) n =
+    let base = 2 ^ bits in
+    let rest = alternate bits count in
+    let q = n / base / base in
+    let square = base * base in
+    let first = masks_one bits rest n in
+    let second = masks_one bits rest (n / base) in
+    let joined =
+      native.Nat.add-mul (N.bit_and q rest) (N.bit_and (n / base / base / base) rest) square in
+    let more = ap (λ p. p * square) (adds_pairs bits count q) in
+    omega only (first, second, joined, more)
+
+-- ## Places
+
+from_lowest : (total : ℕ) (test later : ℕ → Bool)
+    → ((place : ℕ) → test (suc place) ≡ later place)
+    → count_places (suc total) test ≡ cond (test 0) 1 0 + count_places total later
+from_lowest zero _ _ _ = refl
+from_lowest (suc total) test later same =
+    omega only
+      (from_lowest total test later same, ap (λ it. let one : ℕ = cond it 1 0 in one) (same total))
+
+same_places : (total : ℕ) (test other : ℕ → Bool)
+    → ((place : ℕ) → place < total → test place ≡ other place)
+    → count_places total test ≡ count_places total other
+same_places zero _ _ _ = refl
+same_places (suc total) test other same =
+    ap₂ (λ b rest. cond b 1 0 + rest) (same total omega)
+      (same_places total test other λ place below. same place omega)
+
+no_more : (total more : ℕ) (test : ℕ → Bool)
+    → ((place : ℕ) → total ≤ place → test place ≡ false)
+    → count_places (total + more) test ≡ count_places total test
+no_more total zero test _ = ap (λ k. count_places k test) {y = total} (omega only)
+no_more total (suc more) test none =
+    ap (λ k. count_places k test) {y = suc (total + more)} (omega only)
+    ∙ ap₂ (λ b rest. cond b 1 0 + rest) (none (total + more) omega) (no_more total more test none)
+    ∙ omega only
+
+others : (total : ℕ) (test : ℕ → Bool)
+    → count_places total (λ place. not (test place)) + count_places total test ≡ total
+others zero _ = refl
+others (suc total) test = grind_qf only (others total test)
+
+pub few : (total : ℕ) (test : ℕ → Bool) → count_places total test ≤ total
+few total test = omega only (others total test)
+
+sum_of_bits : (total n : ℕ) → digit_sum 2 total n ≡ count_places total (bit_at n)
+sum_of_bits zero _ = refl
+sum_of_bits (suc total) n =
+    let lowest : cond (bit_at n 0) 1 0 ≡ n % 2 = grind_qf in
+    omega only (lowest, sum_of_bits total (n / 2),
+      from_lowest total (bit_at n) (bit_at (n / 2)) λ place.
+        sym (test_bit_def n (suc place))
+        ∙ native.Bits.test_bit-suc n place
+        ∙ test_bit_def (n / 2) place)
+
+-- ## The place of the highest bit
+
+-- Whether one of the `size` bits from this place is set
+abbrev near : (n size place : ℕ) → Bool
+near n size place = not (eqb (n / 2 ^ place % 2 ^ size) 0)
+
+one_near : (n place : ℕ) → test_bit n place ≡ near n 1 place
+one_near n place = grind_qf (test_bit_def n place)
+
+two_digits : (a base : ℕ) → a % (base * base) ≡ a % base + base * (a / base % base)
+two_digits a base = omega only (native.Nat.div-add-mod a (base * base),
+    native.Nat.div-add-mod a base, ap (λ k. base * k) (native.Nat.div-add-mod (a / base) base),
+    native.Nat.mul-add base (base * (a / base / base)) (a / base % base),
+    sym (mul_assoc base base (a / base / base)),
+    ap (λ k. base * base * k) (div-div-eq-div-mul a base base))
+
+either_is_set :
+    (p q base : ℕ) → 0 < base → (not (eqb p 0) || not (eqb q 0)) ≡ not (eqb (p + base * q) 0)
+either_is_set p zero base _ = let same : p + base * 0 ≡ p = omega only in rw same grind_qf
+either_is_set p (suc q) base positive =
+    let more : 0 < p + base * suc q = omega only (native.Nat.mul-suc base q, positive) in
+    grind_qf only more
+
+spreads : (n size m : ℕ)
+    → ((place : ℕ) → test_bit m place ≡ near n size place)
+    → (place : ℕ) → test_bit (N.bit_or m (m / 2 ^ size)) place ≡ near n (size + size) place
+spreads n size m holds place =
+    let a = n / 2 ^ place in
+    let base = 2 ^ size in
+    let later : n / 2 ^ (size + place) ≡ a / base =
+      ap (λ k. n / 2 ^ k) (native.Nat.add_comm size place)
+      ∙ ap (λ k. n / k) (pow-add 2 place size)
+      ∙ sym (div-div-eq-div-mul n (2 ^ place) base) in
+    let whole : a % 2 ^ (size + size) ≡ a % base + base * (a / base % base) =
+      ap (λ k. a % k) (pow-add 2 size size) ∙ two_digits a base in
+    native.Bits.test_bit-bit_or m (m / base) place
+    ∙ ap₂ (λ p q. p || q) (holds place)
+        (native.Bits.test_bit-div-two-pow size m place
+          ∙ holds (size + place)
+          ∙ ap (λ k. not (eqb (k % base) 0)) later)
+    ∙ either_is_set (a % base) (a / base % base) base (two-pow-pos size)
+    ∙ ap (λ k. not (eqb k 0)) (sym whole)
+
+-- ## The place of the lowest bit
+
+abbrev under : (n place : ℕ) → Bool
+under n place = eqb (n % 2 ^ (place + 1)) 0
+
+-- The zeros below the lowest one, as ones
+abbrev below_lowest : (width n : ℕ) → ℕ
+below_lowest width n = N.bit_and ((n + (2 ^ width - 1)) % 2 ^ width) (2 ^ width - 1 - n)
+
+-- A number and its complement have no bit in common.
+apart : (width n place : ℕ)
+    → n < 2 ^ width
+    → (test_bit n place && test_bit (2 ^ width - 1 - n) place) ≡ false
+apart width n place small =
+    ap (λ m. test_bit n place && test_bit m place) (sym (native.Bits.bit_not_of_lt width n small))
+    ∙ rw (native.Bits.test_bit-bit_not width n place) grind_qf
+
+doubled : (x k : ℕ) → x % (2 * k) ≡ x % 2 + 2 * (x / 2 % k)
+doubled x k = omega only (native.Nat.mod-add-div x (2 * k), native.Nat.mod-add-div (x / 2) k,
+    ap (λ it. 2 * k * it) (div-div-eq-div-mul x 2 k), mul_assoc 2 k (x / 2 / k))
+
+under_half : (n place : ℕ) → n % 2 ^ (suc place + 1) ≡ n % 2 + 2 * (n / 2 % 2 ^ (place + 1))
+under_half n place =
+    ap (λ k. n % k) (omega only (pow-suc 2 (place + 1))) ∙ doubled n (2 ^ (place + 1))
+
+after_one : (width k place : ℕ)
+    → suc k < 2 ^ width
+    → (test_bit k place && test_bit (2 ^ width - 1 - suc k) place) ≡ under (suc k) place
+after_one zero _ _ never = absurd (omega only never)
+after_one (suc width) k zero small =
+    let double = pow-suc 2 width in
+    let parity : (2 ^ suc width - 1 - suc k) % 2 ≡ k % 2 = omega only (double, small) in
+    rw (native.Bits.test_bit-zero k, native.Bits.test_bit-zero (2 ^ suc width - 1 - suc k), parity)
+      grind_qf
+after_one (suc width) k (suc place) small = by_parity (k % 2) refl (after_one width (k / 2) place)
+  where
+    double : 2 ^ suc width ≡ 2 ^ width * 2
+    double = pow-suc 2 width
+
+    rest : ℕ
+    rest = 2 ^ suc width - 1 - suc k
+
+    halves :
+        (test_bit k (suc place) && test_bit rest (suc place))
+        ≡ (test_bit (k / 2) place && test_bit (rest / 2) place)
+    halves =
+        ap₂ (λ p q. p && q) (native.Bits.test_bit-suc k place) (native.Bits.test_bit-suc rest place)
+
+    by_parity : (r : ℕ)
+        → k % 2 ≡ r
+        → (suc (k / 2) < 2 ^ width
+            → (test_bit (k / 2) place && test_bit (2 ^ width - 1 - suc (k / 2)) place)
+              ≡ under (suc (k / 2)) place)
+        → (test_bit k (suc place) && test_bit (2 ^ suc width - 1 - suc k) (suc place))
+          ≡ under (suc k) (suc place)
+    by_parity zero even _ =
+        let half : rest / 2 ≡ 2 ^ width - 1 - k / 2 = omega only (double, even, small) in
+        let odd : suc k % 2 ≡ 1 = omega only even in
+        halves
+        ∙ ap (λ m. test_bit (k / 2) place && test_bit m place) half
+        ∙ apart width (k / 2) place (omega only (double, small))
+        ∙ grind_qf only (under_half (suc k) place, odd)
+    by_parity (suc zero) odd smaller =
+        let half : rest / 2 ≡ 2 ^ width - 1 - suc (k / 2) = omega only (double, odd, small) in
+        let next : suc k / 2 ≡ suc (k / 2) = omega only odd in
+        let even : suc k % 2 ≡ 0 = omega only odd in
+        halves
+        ∙ ap (λ m. test_bit (k / 2) place && test_bit m place) half
+        ∙ smaller (omega only (double, odd, small))
+        ∙ ap (λ m. under m place) (sym next)
+        ∙ grind_qf only (under_half (suc k) place, even)
+    by_parity (suc (suc r)) never _ = absurd (omega only never)
+
+lowest_place : (width n place : ℕ)
+    → n < 2 ^ width
+    → place < width
+    → test_bit (below_lowest width n) place ≡ under n place
+lowest_place width zero place small inside =
+    let positive = two-pow-pos width in
+    let all : (0 + (2 ^ width - 1)) % 2 ^ width ≡ 2 ^ width - 1 =
+      mod-eq_of_lt {n = 0 + (2 ^ width - 1)} (omega only positive) ∙ omega only in
+    let untouched : 2 ^ width - 1 - 0 ≡ 2 ^ width - 1 = omega only in
+    ap (λ m. test_bit m place)
+      (ap₂ N.bit_and all untouched ∙ native.Bits.bit_and_self (2 ^ width - 1))
+    ∙ native.Bits.test_bit-two-pow-sub-one width place
+    ∙ grind_qf (native.Nat.zero-mod (2 ^ (place + 1)), inside)
+lowest_place width (suc k) place small _ =
+    let positive = two-pow-pos width in
+    let less : (suc k + (2 ^ width - 1)) % 2 ^ width ≡ k =
+      ap (λ m. m % 2 ^ width) {y = k + 2 ^ width} (omega only positive)
+      ∙ native.Nat.add-mod_right k (2 ^ width)
+      ∙ mod-eq_of_lt {n = k} (omega only small) in
+    rw less (native.Bits.test_bit-bit_and k (2 ^ width - 1 - suc k) place)
+    ∙ after_one width k place small
+
+-- ## Words
+
+-- What one step of the count leaves
+abbrev pub halved : (bits mask x : ℕ) → ℕ
+halved bits mask x = add_bits 64 (N.bit_and x mask) (N.bit_and (shift_right x bits) mask)
+
+abbrev pub mask_of : (bits : ℕ) → ℕ
+mask_of bits = alternate bits (32 / bits)
+
+abbrev pub counted : (x : ℕ) → ℕ
+counted x = halved 32 (mask_of 32) (
+    halved 16 (mask_of 16)
+      (halved 8 (mask_of 8) (halved 4 (mask_of 4) (halved 2 (mask_of 2) (halved 1 (mask_of 1) x)))))
+
+halved_is : (bits count x : ℕ)
+    → 2 * alternate bits count < 2 ^ 64
+    → halved bits (alternate bits count) x ≡ paired (2 ^ bits) count x
+unfolding add_bits shift_right
+halved_is bits count x small =
+    let m = alternate bits count in
+    mod-eq_of_lt (
+      omega only
+        (native.Bits.bit_and-le_right x m, native.Bits.bit_and-le_right (x / 2 ^ bits) m, small))
+    ∙ adds_pairs bits count x
+
+halves : (bits count x : ℕ)
+    → 0 < bits
+    → 2 * alternate bits count < 2 ^ 64
+    → digit_sum (2 ^ bits * 2 ^ bits) count (halved bits (alternate bits count) x)
+      ≡ digit_sum (2 ^ bits) (count + count) x
+halves bits count x positive small =
+    let big : 2 ≤ 2 ^ bits = native.Bits.two-pow-le-two-pow 1 bits positive in
+    ap (digit_sum (2 ^ bits * 2 ^ bits) count) (halved_is bits count x small)
+    ∙ keeps_sum (2 ^ bits) count x big
+
+halved_small : (bits mask x : ℕ) → halved bits mask x < 2 ^ 64
+unfolding add_bits
+halved_small bits mask x = omega
+
+whole : (n : ℕ) → n < 2 ^ 64 → n ≡ digit_sum (2 ^ 32 * 2 ^ 32) 1 n
+whole n small = omega
+
+pub counts : (x : ℕ) → counted x ≡ count_places 64 (bit_at x)
+counts x =
+    let a = halved 1 (mask_of 1) x in
+    let b = halved 2 (mask_of 2) a in
+    let c = halved 4 (mask_of 4) b in
+    let d = halved 8 (mask_of 8) c in
+    let e = halved 16 (mask_of 16) d in
+    let f = halved 32 (mask_of 32) e in
+    let all : f ≡ digit_sum (2 ^ 32 * 2 ^ 32) 1 f = whole f (halved_small 32 (mask_of 32) e) in
+    all
+    ∙ halves 32 1 e omega omega
+    ∙ halves 16 2 d omega omega
+    ∙ halves 8 4 c omega omega
+    ∙ halves 4 8 b omega omega
+    ∙ halves 2 16 a omega omega
+    ∙ halves 1 32 x omega omega
+    ∙ sum_of_bits 64 x
+
+-- The ones of a number that has fewer bits than a word
+pub counts_within : (total n : ℕ) (test : ℕ → Bool)
+    → total ≤ 64
+    → n < 2 ^ total
+    → ((place : ℕ) → place < total → test_bit n place ≡ test place)
+    → counted n ≡ count_places total test
+counts_within total n test few_bits small same =
+    let split : 64 ≡ total + (64 - total) = omega only few_bits in
+    counts n
+    ∙ ap (λ k. count_places k (bit_at n)) split
+    ∙ no_more total (64 - total) (bit_at n) (λ place past.
+      sym (test_bit_def n place) ∙ native.Bits.test_bit_of_lt-two-pow total n place small past)
+    ∙ same_places total (bit_at n) test
+        λ place inside. sym (test_bit_def n place) ∙ same place inside
+
+-- Sets the bits below each one
+abbrev pub spread : (by x : ℕ) → ℕ
+spread by x = N.bit_or x (shift_right x by)
+
+abbrev pub smeared : ℕ → ℕ
+smeared x = spread 32 (spread 16 (spread 8 (spread 4 (spread 2 (spread 1 x)))))
+
+abbrev pub is_above : (n place : ℕ) → Bool
+is_above n place = eqb (n / 2 ^ place) 0
+
+smears : (x place : ℕ) → x < 2 ^ 64 → test_bit (smeared x) place ≡ not (is_above x place)
+unfolding shift_right
+smears x place small =
+    let a = spread 1 x in
+    let b = spread 2 a in
+    let c = spread 4 b in
+    let d = spread 8 c in
+    let e = spread 16 d in
+    let is_a = spreads x 1 x (one_near x) in
+    let is_b = spreads x 2 a is_a in
+    let is_c = spreads x 4 b is_b in
+    let is_d = spreads x 8 c is_c in
+    let is_e = spreads x 16 d is_d in
+    spreads x 32 e is_e place
+    ∙ ap (λ k. not (eqb k 0))
+        (mod-eq_of_lt {n = x / 2 ^ place} {m = 2 ^ 64}
+          (omega only (native.Nat.div-le_self x (2 ^ place), small)))
+
+smeared_small : (total x : ℕ) → x < 2 ^ total → smeared x < 2 ^ total
+unfolding shift_right
+smeared_small total x small =
+    keeps 32 _ (keeps 16 _ (keeps 8 _ (keeps 4 _ (keeps 2 _ (keeps 1 x small)))))
+  where
+    keeps : (by m : ℕ) → m < 2 ^ total → spread by m < 2 ^ total
+    keeps by m less =
+        native.Bits.bit_or-lt-two-pow total m (m / 2 ^ by) less
+          (omega only (native.Nat.div-le_self m (2 ^ by), less))
+
+pub counts_leading : (total n : ℕ)
+    → total ≤ 64
+    → n < 2 ^ total
+    → counted (smeared n) + count_places total (is_above n) ≡ total
+counts_leading total n few_bits small =
+    let word : n < 2 ^ 64 = omega only (small, native.Bits.two-pow-le-two-pow total 64 few_bits) in
+    ap (λ k. k + count_places total (is_above n))
+      (counts_within total (smeared n) (λ place. not (is_above n place)) few_bits
+        (smeared_small total n small) λ place _. smears n place word)
+    ∙ others total (is_above n)
+
+divides : (i j : ℕ) → i ≤ j → 2 ^ i N.∣ 2 ^ j
+divides i j less =
+    subst (λ m. 2 ^ i N.∣ m) (sym (pow-add 2 i (j - i)) ∙ ap (λ k. 2 ^ k) {y = j} (omega only less))
+      (native.Nat.dvd-mul_right (2 ^ i) (2 ^ (j - i)))
+
+-- The zeros below the lowest one of a word
+pub counts_trailing : (total x n : ℕ)
+    → total ≤ 64
+    → x < 2 ^ 64
+    → x % 2 ^ total ≡ n
+    → counted (N.bit_and ((x + (2 ^ 64 - 1)) % 2 ^ 64) (2 ^ 64 - 1 - x) % 2 ^ total)
+      ≡ count_places total λ place. eqb (n % 2 ^ (place + 1)) 0
+counts_trailing total x n few_bits small low =
+    let y = below_lowest 64 x in
+    counts_within total (y % 2 ^ total) (under n) few_bits (native.Nat.mod-lt y (two-pow-pos total))
+      λ place inside.
+        native.Bits.test_bit-mod-two-pow total y place
+        ∙ grind_qf only inside
+        ∙ lowest_place 64 x place small (omega only (inside, few_bits))
+        ∙ ap (λ k. eqb k 0)
+            (sym (
+                native.Nat.mod-mod_of_dvd (2 ^ (place + 1)) x
+                  (divides (place + 1) total (omega only inside)))
+              ∙ ap (λ k. k % 2 ^ (place + 1)) low)
+
+-- ## Code
+
+-- One step at each size
+steps : (s : Core)
+    → (read T0 (finish (add_halves 1) s) ≡ halved 1 (mask_of 1) (read T0 s))
+      × (read T0 (finish (add_halves 2) s) ≡ halved 2 (mask_of 2) (read T0 s))
+      × (read T0 (finish (add_halves 4) s) ≡ halved 4 (mask_of 4) (read T0 s))
+      × (read T0 (finish (add_halves 8) s) ≡ halved 8 (mask_of 8) (read T0 s))
+      × (read T0 (finish (add_halves 16) s) ≡ halved 16 (mask_of 16) (read T0 s))
+      × (read T0 (finish (add_halves 32) s) ≡ halved 32 (mask_of 32) (read T0 s))
+unfolding rop_value sop_value iop_value sign_extend add_bits shift_right shift_left
+steps s = (refl, refl, refl, refl, refl, refl)
+
+abbrev Makes : (code : List Instruction) (f : ℕ → ℕ) → Type 0
+Makes code f = (s : Core) → read T0 (finish code s) ≡ f (read T0 s)
+
+both_make : (first second : List Instruction) (f g : ℕ → ℕ)
+    → Makes first f
+    → Makes second g
+    → Makes (first ++ second) λ n. g (f n)
+both_make first second f g one two s =
+    ap (read T0) (finish_both first second s) ∙ two (finish first s) ∙ ap g (one s)
+
+adds_ones : Makes add_ones counted
+adds_ones =
+    let from_16 =
+      both_make (add_halves 16) (add_halves 32) (halved 16 (mask_of 16)) (halved 32 (mask_of 32))
+        (λ s. (steps s).4) λ s. (steps s).5 in
+    let from_8 =
+      both_make (add_halves 8) (add_halves 16 ++ (add_halves 32)) (halved 8 (mask_of 8))
+        (λ n. halved 32 (mask_of 32) (halved 16 (mask_of 16) n)) (λ s. (steps s).3) from_16 in
+    let from_4 =
+      both_make (add_halves 4) (add_halves 8 ++ (add_halves 16 ++ (add_halves 32)))
+        (halved 4 (mask_of 4))
+        (λ n. halved 32 (mask_of 32) (halved 16 (mask_of 16) (halved 8 (mask_of 8) n)))
+        (λ s. (steps s).2) from_8 in
+    let from_2 =
+      both_make (add_halves 2)
+        (add_halves 4 ++ (add_halves 8 ++ (add_halves 16 ++ (add_halves 32))))
+        (halved 2 (mask_of 2))
+        (λ n.
+          halved 32 (mask_of 32)
+            (halved 16 (mask_of 16) (halved 8 (mask_of 8) (halved 4 (mask_of 4) n))))
+        (λ s. (steps s).1) from_4 in
+    both_make (add_halves 1)
+      (add_halves 2 ++ (add_halves 4 ++ (add_halves 8 ++ (add_halves 16 ++ (add_halves 32)))))
+      (halved 1 (mask_of 1))
+      (λ n. halved 32 (mask_of 32) (
+        halved 16 (mask_of 16)
+          (halved 8 (mask_of 8) (halved 4 (mask_of 4) (halved 2 (mask_of 2) n)))))
+      (λ s. (steps s).0) from_2
+
+smears_by : (by : ℕ) → Makes (smear by) (spread by)
+unfolding rop_value sop_value
+smears_by by s = refl
+
+smears_down : Makes smear_down smeared
+smears_down =
+    let from_16 =
+      both_make (smear 16) (smear 32) (spread 16) (spread 32) (smears_by 16) (smears_by 32) in
+    let from_8 =
+      both_make (smear 8) (smear 16 ++ (smear 32)) (spread 8) (λ n. spread 32 (spread 16 n))
+        (smears_by 8) from_16 in
+    let from_4 =
+      both_make (smear 4) (smear 8 ++ (smear 16 ++ (smear 32))) (spread 4)
+        (λ n. spread 32 (spread 16 (spread 8 n))) (smears_by 4) from_8 in
+    let from_2 =
+      both_make (smear 2) (smear 4 ++ (smear 8 ++ (smear 16 ++ (smear 32)))) (spread 2)
+        (λ n. spread 32 (spread 16 (spread 8 (spread 4 n)))) (smears_by 2) from_4 in
+    both_make (smear 1) (smear 2 ++ (smear 4 ++ (smear 8 ++ (smear 16 ++ (smear 32))))) (spread 1)
+      (λ n. spread 32 (spread 16 (spread 8 (spread 4 (spread 2 n))))) (smears_by 1) from_2
+
+pub ones_are_plain : (own : IntTy) → are_plain (clear own ++ add_ones) ≡ true
+ones_are_plain own = refl
+
+pub leading_is_plain : (own : IntTy) → are_plain (count_leading own) ≡ true
+leading_is_plain own = refl
+
+pub trailing_is_plain : (own : IntTy) → are_plain (count_trailing own) ≡ true
+trailing_is_plain own = refl
+
+-- A count fits every type.
+count_word :
+    (own : IntTy) (n : ℕ) → is_short own ≡ true → n ≤ width own → n ≡ word_of (int own (pos n))
+unfolding sign_extend
+count_word u128 _ never _ = absurd (cc only never)
+count_word i128 _ never _ = absurd (cc only never)
+count_word _ n _ less = grind only less
+
+width_word : (own : IntTy)
+    → is_short own ≡ true
+    → iop_value SailRV64.Syntax.ADDI 0 (sign_extend 12 64 (width own)) ≡ width own
+unfolding iop_value sign_extend add_bits
+width_word u128 never = absurd (cc only never)
+width_word i128 never = absurd (cc only never)
+width_word _ _ = refl
+
+pub count_fits : (own : IntTy) (total : ℕ) (test : ℕ → Bool)
+    → is_short own ≡ true
+    → total ≡ width own
+    → fits own (pos (count_places total test)) ≡ true
+count_fits own total test short is_width =
+    fits_small own _ short (omega only (few total test, is_width))
+  where
+    fits_small :
+        (own : IntTy) (n : ℕ) → is_short own ≡ true → n ≤ width own → fits own (pos n) ≡ true
+    fits_small u128 _ never _ = absurd (cc only never)
+    fits_small i128 _ never _ = absurd (cc only never)
+    fits_small _ n _ less = grind only less
+
+clears : (own : IntTy) (s : Core)
+    → is_short own ≡ true
+    → read T0 s < 2 ^ 64
+    → read T0 (finish (clear own) s) ≡ read T0 s % 2 ^ width own
+unfolding sop_value
+clears own s short small = cleared own (read T0 s) short small
+
+mod _ (own : IntTy) (short : is_short own ≡ true) (a : ℤ) (s : Core)
+    (is_x : read T0 s ≡ wide own (to_bits own a)) where
+  few_bits : width own ≤ 64
+  few_bits = width_small own short
+
+  is_word : read T0 s < 2 ^ 64
+  is_word = subst (λ n. n < 2 ^ 64) (sym is_x) (Words.word_small own short a a a)
+
+  low : read T0 s % 2 ^ width own ≡ to_bits own a
+  low = ap (λ n. n % 2 ^ width own) is_x ∙ Words.word_low own short a a a
+
+  is_bits : read T0 (finish (clear own) s) ≡ to_bits own a
+  is_bits = clears own s short is_word ∙ low
+
+  pub ones_result :
+      read T0 (finish (clear own ++ add_ones) s)
+      ≡ word_of (int own (pos (count_places (width own) (bit_at (to_bits own a)))))
+  ones_result =
+      let test = bit_at (to_bits own a) in
+      ap (read T0) (finish_both (clear own) add_ones s)
+      ∙ adds_ones (finish (clear own) s)
+      ∙ ap counted is_bits
+      ∙ counts_within (width own) (to_bits own a) test few_bits (to_bits-lt own a)
+          (λ place _. test_bit_def (to_bits own a) place)
+      ∙ count_word own _ short (few (width own) test)
+
+  -- The count isn't above the width, but the subtraction doesn't know.
+  takes : (s : Core) (n : ℕ)
+      → read T0 s ≡ n
+      → n ≤ width own
+      → read T0 (finish [ OpImm Addi T1 Zero (width own), Reg Sub T0 T1 T0 ] s) ≡ width own - n
+  unfolding rop_value sub_bits
+  takes s n is less = ap₂ (sub_bits 64) (width_word own short) is ∙ omega only (few_bits, less)
+
+  pub leading_result :
+      read T0 (finish (count_leading own) s)
+      ≡ word_of (int own (pos (count_places (width own) (is_above (to_bits own a)))))
+  leading_result =
+      let z = to_bits own a in
+      let w = width own in
+      let end = [ OpImm Addi T1 Zero w, Reg Sub T0 T1 T0 ] in
+      let sum = counts_leading w z few_bits (to_bits-lt own a) in
+      let t = finish (clear own) s in
+      let smeared_is : read T0 (finish smear_down t) ≡ smeared z =
+        smears_down t ∙ ap smeared is_bits in
+      ap (read T0) (finish_both (clear own) (smear_down ++ (add_ones ++ end)) s)
+      ∙ ap (read T0) (finish_both smear_down (add_ones ++ end) t)
+      ∙ ap (read T0) (finish_both add_ones end (finish smear_down t))
+      ∙ takes (finish add_ones (finish smear_down t)) (counted (smeared z))
+          (adds_ones (finish smear_down t) ∙ ap counted smeared_is) (omega only sum)
+      ∙ omega only sum
+      ∙ count_word own _ short (few w (is_above z))
+
+  pub trailing_result :
+      read T0 (finish (count_trailing own) s)
+      ≡ word_of (
+          int own (pos (count_places (width own) λ place. eqb (to_bits own a % 2 ^ (place + 1)) 0)))
+  unfolding rop_value iop_value add_bits sign_extend
+  trailing_result =
+      let z = to_bits own a in
+      let w = width own in
+      let x = read T0 s in
+      let first = [ OpImm Addi T1 T0 4095, OpImm Xori T0 T0 4095, Reg And T0 T0 T1 ] in
+      let y = below_lowest 64 x in
+      let test = λ (place : ℕ). eqb (z % 2 ^ (place + 1)) 0 in
+      let is_y : read T0 (finish first s) ≡ y =
+        ap (λ n. N.bit_and n ((x + (2 ^ 64 - 1)) % 2 ^ 64)) (flips x is_word)
+        ∙ native.Bits.bit_and_comm _ _ in
+      let word : y < 2 ^ 64 =
+        omega only (native.Bits.bit_and-le_right ((x + (2 ^ 64 - 1)) % 2 ^ 64) (2 ^ 64 - 1 - x)) in
+      ap (read T0) (finish_both first (clear own ++ add_ones) s)
+      ∙ ap (read T0) (finish_both (clear own) add_ones (finish first s))
+      ∙ adds_ones (finish (clear own) (finish first s))
+      ∙ ap counted (
+          clears own (finish first s) short (subst (λ n. n < 2 ^ 64) (sym is_y) word)
+          ∙ ap (λ n. n % 2 ^ w) is_y)
+      ∙ counts_trailing w x z few_bits is_word low
+      ∙ count_word own _ short (few w test)

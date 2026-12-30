@@ -22,8 +22,8 @@ from Rattle.riscv_backend.specs.Lemmas.Puts use
 from Rattle.riscv_backend.specs.Puts use Puts, before, joined
 from Rattle.riscv_backend.types use ending-Ending as Ending
 from Rattle.riscv_refinement.specs.Code use
-    an_int, code_body, cross, frame_size, has_code, jump, load_operand, scalar_of, store_home,
-    store_parameters, unextend
+    an_int, code_body, cross, frame_size, has_code, jump, load_operand, mask_byte, scalar_of,
+    store_home, store_parameters, unextend
 from RattleLanguage.Options use all
 from RattleLanguage.Syntax use arm, local_types, otherwise, ◌⨾◌
 from RattleLanguage.Value use width
@@ -335,6 +335,88 @@ bits-move_bits-returns known = elim known.match-op.branch [
         (both way.emit.ensures.value (both way.rotate-in-RotateLeft.ensures.value narrowed))
 ]
 
+pub counting-clear-returns : goal.counting-clear-returns-goal
+counting-clear-returns known =
+    let is_unused : known.saturating_sub-unused.result ≡ 64 - width (int_ty_of known.args.own) =
+      known.saturating_sub-unused.ensures.value ∙ ap (λ n. 64 - n) known.width.ensures.value in
+    let code = both known.emit.ensures.value known.emit-2.ensures.value in rw is_unused at code
+
+pub counting-double_mask-returns : goal.counting-double_mask-returns-goal
+counting-double_mask-returns known = elim known.if-size-by.branch [
+  | inl way ↦
+      let less : ltb known.args.size known.args.by ≡ true = grind_qf only way.if-size-by.is in
+      rw less (both way.emit.ensures.value way.emit-then-size-by.ensures.value)
+  | inr way ↦
+      let more : ltb known.args.size known.args.by ≡ false = grind_qf only way.if-size-by.is in
+      rw more (nothing _ _ way.end-out)
+]
+
+pub counting-start_mask-returns : goal.counting-start_mask-returns-goal
+counting-start_mask-returns known = elim known.if-size-lt16.branch [
+  | inl way ↦
+      let less : ltb known.args.size 16 ≡ true = grind_qf only way.if-size-lt16.is in
+      let is_byte : way.match-size.byte ≡ mask_byte known.args.size = elim way.match-size.branch [
+        | inl it ↦ it.byte-is ∙ grind_qf only it.in_1.is
+        | inr (inl it) ↦ it.byte-is ∙ grind_qf only it.in_2.is
+        | inr (inr (inl it)) ↦ it.byte-is ∙ grind_qf only it.in_4.is
+        | inr (inr (inr it)) ↦ it.byte-is ∙ grind_qf only it.in_default.is
+      ] in
+      rw less (rw is_byte at way.emit.ensures.value)
+  | inr way ↦
+      let more : ltb known.args.size 16 ≡ false = grind_qf only way.if-size-lt16.is in
+      let code =
+        both way.emit-else-size-lt16.ensures.value way.emit-else-size-lt16-2.ensures.value in
+      rw more (rw way.saturating_sub.ensures.value at code)
+]
+
+pub counting-load_mask-returns : goal.counting-load_mask-returns-goal
+counting-load_mask-returns known = both known.start_mask.ensures.value (
+    both known.double_mask.ensures.value
+      (both known.double_mask-2.ensures.value known.double_mask-3.ensures.value))
+
+pub counting-add_halves-returns : goal.counting-add_halves-returns-goal
+counting-add_halves-returns known = both known.load_mask.ensures.value (
+    both
+      (both (both known.emit.ensures.value known.emit-2.ensures.value) known.emit-3.ensures.value)
+      known.emit-4.ensures.value)
+
+pub counting-add_ones-returns : goal.counting-add_ones-returns-goal
+counting-add_ones-returns known = both known.add_halves.ensures.value (
+    both known.add_halves-2.ensures.value (
+      both known.add_halves-3.ensures.value (
+        both known.add_halves-4.ensures.value
+          (both known.add_halves-5.ensures.value known.add_halves-6.ensures.value))))
+
+pub counting-smear-returns : goal.counting-smear-returns-goal
+counting-smear-returns known = both known.emit.ensures.value known.emit-2.ensures.value
+
+pub counting-smear_down-returns : goal.counting-smear_down-returns-goal
+counting-smear_down-returns known = both known.smear.ensures.value (
+    both known.smear-2.ensures.value (
+      both known.smear-3.ensures.value (
+        both known.smear-4.ensures.value
+          (both known.smear-5.ensures.value known.smear-6.ensures.value))))
+
+pub counting-count_leading-returns : goal.counting-count_leading-returns-goal
+counting-count_leading-returns known =
+    let end =
+      rw known.width.ensures.value at (both known.emit.ensures.value known.emit-2.ensures.value) in
+    both known.clear.ensures.value
+      (both known.smear_down.ensures.value (both known.add_ones.ensures.value end))
+
+pub counting-count_trailing-returns : goal.counting-count_trailing-returns-goal
+counting-count_trailing-returns known =
+    both
+      (both (both known.emit.ensures.value known.emit-2.ensures.value) known.emit-3.ensures.value)
+      (both known.clear.ensures.value known.add_ones.ensures.value)
+
+pub counting-count-returns : goal.counting-count-returns-goal
+counting-count-returns known = elim known.match-op.branch [
+  | inl way ↦ rw way.in-CountOnes.is (both way.clear.ensures.value way.add_ones.ensures.value)
+  | inr (inl way) ↦ rw way.in-LeadingZeros.is way.count_leading.ensures.value
+  | inr (inr way) ↦ rw way.in-TrailingZeros.is way.count_trailing.ensures.value
+]
+
 pub statement-saturate-returns-2 : goal.statement-saturate-returns-2-goal
 statement-saturate-returns-2 known =
     let signs = known.is_signed-signed.ensures.value in
@@ -374,8 +456,8 @@ statement-operate_on-returns known = elim known.match-kind.branch [
   ]
 ]
 
-pub statement-operate_alone-returns-2 : goal.statement-operate_alone-returns-2-goal
-statement-operate_alone-returns-2 known = elim known.after-match.branch [
+pub statement-operate_alone-returns : goal.statement-operate_alone-returns-goal
+statement-operate_alone-returns known = elim known.after-match.branch [
   | inl way ↦ rw (way.in-Neg.is, way.in-Int.is) way.arithmetic.ensures.value
   | inr (inl way) ↦ rw (way.in-Not.is, way.in-Int-2.is) way.arithmetic-in-Int.ensures.value
   | inr (inr (inl way)) ↦ rw (way.in-Not.is, way.in-Bool-2.is) way.emit.ensures.value

@@ -3,17 +3,20 @@
 
 -- What operands and expressions leave in their registers.
 
-from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
 from Rattle.riscv_assembler.specs.Encoding use number
 from Rattle.riscv_assembler.specs.Instructions use
     Addi, Instruction, OpImm, Reg, Register, Shift, Srai, Sub, T0, T1, T2, Xor, Xori, Zero
 from Rattle.riscv_assembler.specs.Machine use Core, read
 use Rattle.riscv_refinement.specs.Code
 from Rattle.riscv_refinement.specs.Code use
-    Code, Scalar, a_bool, a_float, an_int, code_rvalue, convert, convert_saturating, cross, extend,
-    flip, has_code, load_constant, load_home, load_operand, narrow, operate, operate_alone,
-    operate_on, scalar_of, unextend
+    Code, Scalar, a_bool, a_float, add_ones, an_int, clear, code_rvalue, convert,
+    convert_saturating, count_leading, count_trailing, cross, extend, flip, has_code, load_constant,
+    load_home, load_operand, narrow, operate, operate_alone, operate_on, scalar_of, unextend
 from Rattle.riscv_refinement.specs.Convention use widened
+from Rattle.riscv_refinement.specs.Lemmas.Counting use
+    count_fits, is_above, leading_is_plain, leading_result, ones_are_plain, ones_result,
+    trailing_is_plain, trailing_result
 from Rattle.riscv_refinement.specs.Lemmas.Kinds use clamp_fits, result_is, settled
 from Rattle.riscv_refinement.specs.Lemmas.Operators use operates, shifts_by
 from Rattle.riscv_refinement.specs.Lemmas.Results use
@@ -35,6 +38,7 @@ from RattleDenotation.Expressions use
 from RattleDenotation.Tables use late_method
 from RattleFunction.Processor use Image
 from RattleIntegers.Integer use magnitude, neg_ℤ, pos, ℤ
+from RattleLanguage.Bits use bit_at, count_places
 from RattleLanguage.Bytes use range
 from RattleLanguage.Operators use
     binary_mode, binary_value, bool_binary, cast_value, clamp, exact, int_binary, int_result,
@@ -45,7 +49,8 @@ from RattleLanguage.Proofs.Value use
     eq_of_eqb_IntTy, eqb_IntTy_refl, fits-from_bits, to_bits-from_bits, to_bits-lt
 from RattleLanguage.Syntax use
     BinaryOp, IntTy, Local, Operand, Rvalue, Ty, UnaryOp, abs, assign, binary, cast, constant, copy,
-    neg, operand, saturating, saturating_cast, strict, truncating_cast, unary, wrapping
+    count_ones, leading_zeros, neg, operand, saturating, saturating_cast, strict, trailing_zeros,
+    truncating_cast, unary, wrapping
 from RattleLanguage.Target use Target, bits64
 from RattleLanguage.Types use Concrete, scalar
 from RattleLanguage.Value use
@@ -495,6 +500,26 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
   alone UnaryOp.not _ _ code (is_bool b) is_code = inr (
       becomes (bool b) (bool (not b)) a_bool [ OpImm Xori T0 T0 1 ] code _ refl (is_bool (not b))
         refl is_code λ s in_t0. not_result b s in_t0)
+  alone count_ones _ _ code (is_int {ty} a short fits_a) is_code =
+      let test = bit_at (to_bits ty a) in
+      inr (
+        becomes (int ty a) (int ty (pos (count_places (width ty) test))) (an_int ty)
+          (clear ty ++ add_ones) code _ refl
+          (is_int _ short (count_fits ty (width ty) test short refl)) (ones_are_plain ty) is_code
+          λ s in_t0. ones_result ty short a s in_t0)
+  alone leading_zeros _ _ code (is_int {ty} a short fits_a) is_code =
+      let test = is_above (to_bits ty a) in
+      inr (
+        becomes (int ty a) (int ty (pos (count_places (width ty) test))) (an_int ty)
+          (count_leading ty) code _ refl (is_int _ short (count_fits ty (width ty) test short refl))
+          (leading_is_plain ty) is_code λ s in_t0. leading_result ty short a s in_t0)
+  alone trailing_zeros _ _ code (is_int {ty} a short fits_a) is_code =
+      let test = λ (place : ℕ). eqb (to_bits ty a % 2 ^ (place + 1)) 0 in
+      inr (
+        becomes (int ty a) (int ty (pos (count_places (width ty) test))) (an_int ty)
+          (count_trailing ty) code _ refl
+          (is_int _ short (count_fits ty (width ty) test short refl)) (trailing_is_plain ty) is_code
+          λ s in_t0. trailing_result ty short a s in_t0)
   alone {locals} (abs strict) _ _ code (is_int {ty} a short fits_a) is_code =
       by_sign (is_signed ty) refl
     where

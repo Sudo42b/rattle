@@ -1,0 +1,149 @@
+//! The code that counts bits. It adds the digits of a word in pairs, first of one bit and then of
+//! twice as many, so six steps leave the count.
+
+ghost { from Prim.Native.Nat use ◌<◌, ◌≤◌ };
+ghost { from Rattle.mir.specs.Meaning use int_ty_of, unary_op_of };
+ghost { from Rattle.riscv_backend.specs.Emits use Emits, OnSome };
+ghost { use Rattle.riscv_refinement.specs.Code };
+ghost { from native.Bool use ltb };
+ghost { from std.Bool use cond };
+ghost { from std.List use [] };
+ghost { from std.Option use some };
+
+use crate::emit::emit;
+use mir::{IntTy, UnaryOp};
+use riscv_assembler::Instruction::{OpImm, Reg, Shift};
+use riscv_assembler::Register::{T0, T1, T2, Zero};
+use riscv_assembler::{ImmOp, Op, ShiftOp};
+
+/// Leaves the bits that are the type's.
+fn clear(out: &mut Vec<u8>, own: IntTy)
+    ensures { Emits out.old (some (Code.clear (int_ty_of own))) out.new }
+{
+    let unused = 64u32.saturating_sub(own.width());
+    emit(out, Shift(ShiftOp::Slli, T0, T0, unused));
+    emit(out, Shift(ShiftOp::Srli, T0, T0, unused));
+}
+
+/// Repeats the mask, unless it is as long as that already.
+fn double_mask(out: &mut Vec<u8>, size: u32, by: u32)
+    requires { by < 64 }
+    ensures { Emits out.old (some (cond (ltb size by) (Code.double_mask by) [])) out.new }
+{
+    if size < by {
+        emit(out, Shift(ShiftOp::Slli, T2, T1, by));
+        emit(out, Reg(Op::Or, T1, T1, T2));
+    }
+}
+
+fn start_mask(out: &mut Vec<u8>, size: u32)
+    ensures { Emits out.old (some (Code.start_mask size)) out.new }
+{
+    if size < 16 {
+        let byte = match size {
+            1 => 0x55,
+            2 => 0x33,
+            4 => 0x0f,
+            _ => 0xff,
+        };
+        emit(out, OpImm(ImmOp::Addi, T1, Zero, byte));
+    } else {
+        emit(out, OpImm(ImmOp::Addi, T1, Zero, 4095));
+        emit(
+            out,
+            Shift(ShiftOp::Srli, T1, T1, 64u32.saturating_sub(size)),
+        );
+    }
+}
+
+/// The lower `size` bits of every `2 * size`, to `t1`
+fn load_mask(out: &mut Vec<u8>, size: u32)
+    ensures { Emits out.old (some (Code.load_mask size)) out.new }
+{
+    start_mask(out, size);
+    double_mask(out, size, 8);
+    double_mask(out, size, 16);
+    double_mask(out, size, 32);
+}
+
+/// Adds the digits of `size` bits in pairs.
+fn add_halves(out: &mut Vec<u8>, size: u32)
+    requires { size < 64 }
+    ensures { Emits out.old (some (Code.add_halves size)) out.new }
+{
+    load_mask(out, size);
+    emit(out, Shift(ShiftOp::Srli, T2, T0, size));
+    emit(out, Reg(Op::And, T0, T0, T1));
+    emit(out, Reg(Op::And, T2, T2, T1));
+    emit(out, Reg(Op::Add, T0, T0, T2));
+}
+
+fn add_ones(out: &mut Vec<u8>)
+    ensures { Emits out.old (some Code.add_ones) out.new }
+{
+    add_halves(out, 1);
+    add_halves(out, 2);
+    add_halves(out, 4);
+    add_halves(out, 8);
+    add_halves(out, 16);
+    add_halves(out, 32);
+}
+
+/// Sets the bits below each one that is set.
+fn smear(out: &mut Vec<u8>, by: u32)
+    requires { by < 64 }
+    ensures { Emits out.old (some (Code.smear by)) out.new }
+{
+    emit(out, Shift(ShiftOp::Srli, T1, T0, by));
+    emit(out, Reg(Op::Or, T0, T0, T1));
+}
+
+fn smear_down(out: &mut Vec<u8>)
+    ensures { Emits out.old (some Code.smear_down) out.new }
+{
+    smear(out, 1);
+    smear(out, 2);
+    smear(out, 4);
+    smear(out, 8);
+    smear(out, 16);
+    smear(out, 32);
+}
+
+fn count_leading(out: &mut Vec<u8>, own: IntTy)
+    ensures { Emits out.old (some (Code.count_leading (int_ty_of own))) out.new }
+{
+    clear(out, own);
+    smear_down(out);
+    add_ones(out);
+    emit(out, OpImm(ImmOp::Addi, T1, Zero, own.width()));
+    emit(out, Reg(Op::Sub, T0, T1, T0));
+}
+
+fn count_trailing(out: &mut Vec<u8>, own: IntTy)
+    ensures { Emits out.old (some (Code.count_trailing (int_ty_of own))) out.new }
+{
+    emit(out, OpImm(ImmOp::Addi, T1, T0, 4095));
+    emit(out, OpImm(ImmOp::Xori, T0, T0, 4095));
+    emit(out, Reg(Op::And, T0, T0, T1));
+    clear(out, own);
+    add_ones(out);
+}
+
+pub(crate) fn count(out: &mut Vec<u8>, op: UnaryOp, own: IntTy) -> Option<()>
+    ensures {
+        OnSome result
+          (Emits out.old (Code.operate_alone (unary_op_of op) (some (Code.an_int (int_ty_of own))))
+            out.new)
+    }
+{
+    match op {
+        UnaryOp::CountOnes => {
+            clear(out, own);
+            add_ones(out);
+        }
+        UnaryOp::LeadingZeros => count_leading(out, own),
+        UnaryOp::TrailingZeros => count_trailing(out, own),
+        _ => return None,
+    }
+    Some(())
+}

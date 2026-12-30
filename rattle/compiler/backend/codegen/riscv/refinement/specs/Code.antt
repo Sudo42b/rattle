@@ -32,15 +32,16 @@ from RattleLanguage.Options use all, bind, only_if
 from RattleLanguage.Syntax use
     Arms, BinaryOp, Body, Function, Generics, IntTy, Local, Operand, Rvalue, Statement, Ty, UnaryOp,
     abs, add, arm, assign, binary, bit_and, bit_nand, bit_or, bit_xor, block, cast, constant, copy,
-    div, eq, exit, float, ge, gt, i128, i16, i32, i64, i8, int, isize, le, local_types, loop, lt,
-    max, maybe_nan, min, mul, ne, neg, operand, otherwise, rem, return, rotate_left, rotate_right,
-    saturating, saturating_cast, shl, shr, skip, strict, sub, switch, three_way, truncating_cast,
-    u128, u16, u32, u64, u8, unary, unreachable, usize, wrapping, ◌⨾◌
+    count_ones, div, eq, exit, float, ge, gt, i128, i16, i32, i64, i8, int, isize, le,
+    leading_zeros, local_types, loop, lt, max, maybe_nan, min, mul, ne, neg, operand, otherwise,
+    rem, return, rotate_left, rotate_right, saturating, saturating_cast, shl, shr, skip, strict,
+    sub, switch, three_way, trailing_zeros, truncating_cast, u128, u16, u32, u64, u8, unary,
+    unreachable, usize, wrapping, ◌⨾◌
 from RattleLanguage.Types use scalar
 from RattleLanguage.Value use is_signed, width
 from RattleTables.Requests use Needs
 from RattleTables.Table use Item
-from native.Bool use leb, ltb
+from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, length
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -256,6 +257,56 @@ operate_on bit_nand (some a_bool) = some [ Reg And T0 T0 T1, OpImm Xori T0 T0 1 
 operate_on op (some a_bool) = operate op u8
 operate_on _ _ = Never
 
+-- The bits of a word that are the type's
+abbrev pub clear : IntTy → List Instruction
+clear ty = [ Shift Slli T0 T0 (64 - width ty), Shift Srli T0 T0 (64 - width ty) ]
+
+abbrev pub double_mask : (by : ℕ) → List Instruction
+double_mask by = [ Shift Slli T2 T1 by, Reg Or T1 T1 T2 ]
+
+abbrev pub mask_byte : (size : ℕ) → ℕ
+mask_byte size = cond (eqb size 1) 85 (cond (eqb size 2) 51 (cond (eqb size 4) 15 255))
+
+-- The lowest byte, or the lower half of what is repeated
+abbrev pub start_mask : (size : ℕ) → List Instruction
+start_mask size =
+    cond (ltb size 16) [ OpImm Addi T1 Zero (mask_byte size) ]
+      [ OpImm Addi T1 Zero 4095, Shift Srli T1 T1 (64 - size) ]
+
+-- The lower `size` bits of every `2 * size`, to `t1`
+abbrev pub load_mask : (size : ℕ) → List Instruction
+load_mask size =
+    start_mask size
+    ++ (cond (ltb size 8) (double_mask 8) []
+        ++ (cond (ltb size 16) (double_mask 16) [] ++ cond (ltb size 32) (double_mask 32) []))
+
+-- Adds the digits of `size` bits in pairs.
+abbrev pub add_halves : (size : ℕ) → List Instruction
+add_halves size =
+    load_mask size
+    ++ [ Shift Srli T2 T0 size, Reg And T0 T0 T1, Reg And T2 T2 T1, Reg Add T0 T0 T2 ]
+
+abbrev pub add_ones : List Instruction
+add_ones =
+    add_halves 1
+    ++ (add_halves 2 ++ (add_halves 4 ++ (add_halves 8 ++ (add_halves 16 ++ add_halves 32))))
+
+-- Sets the bits below each one that is set.
+abbrev pub smear : (by : ℕ) → List Instruction
+smear by = [ Shift Srli T1 T0 by, Reg Or T0 T0 T1 ]
+
+abbrev pub smear_down : List Instruction
+smear_down = smear 1 ++ (smear 2 ++ (smear 4 ++ (smear 8 ++ (smear 16 ++ smear 32))))
+
+abbrev pub count_leading : IntTy → List Instruction
+count_leading ty =
+    clear ty ++ (smear_down ++ (add_ones ++ [ OpImm Addi T1 Zero (width ty), Reg Sub T0 T1 T0 ]))
+
+-- The zeros below the lowest one are the ones of `(x - 1) & !x`.
+abbrev pub count_trailing : IntTy → List Instruction
+count_trailing ty =
+    [ OpImm Addi T1 T0 4095, OpImm Xori T0 T0 4095, Reg And T0 T0 T1 ] ++ (clear ty ++ add_ones)
+
 abbrev pub operate_alone : UnaryOp → Option Scalar → Code
 operate_alone neg (some (an_int ty)) = some (Reg Sub T0 Zero T0 ∷ narrow ty)
 operate_alone UnaryOp.not (some (an_int ty)) = some (flip ∷ narrow ty)
@@ -267,6 +318,9 @@ operate_alone (abs wrapping) (some (an_int ty)) =
 operate_alone (abs saturating) (some (an_int ty)) = some (
     [ Shift Srai T1 T0 63, Reg Xor T0 T0 T1, Reg Sub T0 T0 T1, OpImm Addi T2 Zero 0 ]
     ++ clamp ty false)
+operate_alone count_ones (some (an_int ty)) = some (clear ty ++ add_ones)
+operate_alone leading_zeros (some (an_int ty)) = some (count_leading ty)
+operate_alone trailing_zeros (some (an_int ty)) = some (count_trailing ty)
 operate_alone _ _ = Never
 
 -- A wider type needs the number of a `u32`, whose word is sign-extended.
