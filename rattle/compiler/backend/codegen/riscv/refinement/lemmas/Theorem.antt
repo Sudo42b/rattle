@@ -23,7 +23,7 @@ from Rattle.riscv_refinement.specs.Lemmas.Accesses use
 from Rattle.riscv_refinement.specs.Lemmas.Arguments use
     PassesWords, after, direct_words, in_registers, indirect_words, passings, pointer_is_direct,
     short_is_direct, takes_no_stack
-from Rattle.riscv_refinement.specs.Lemmas.Bodies use AreKnown, words
+from Rattle.riscv_refinement.specs.Lemmas.Bodies use AreKnown, keeps
 from Rattle.riscv_refinement.specs.Lemmas.Bridge use one_step, runs_on_reach, runs_reach
 from Rattle.riscv_refinement.specs.Lemmas.Contents use
     decodes, encodes, layout_for, loaded_word, moved_positive
@@ -924,7 +924,8 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
                 >>= finish_with context (local_types plan.f) at.at.locals at.target
                 >>= at.at.next
 
-            frame : InFrame homes (core_with seen) low top (words at.at.locals) now
+            frame :
+                InFrame homes (core_with seen) low top (keeps context.declarations at.at.locals) now
             frame = at.at.has_frame
 
             agrees : Agree Describes memory now.bytes
@@ -1155,10 +1156,10 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
               | inr e ↦ assumes λ valid. goes e valid
             ])
 
-    keeps : (now : State processor) → Invariant now → Reaches processor setting (Goal now) now
-    keeps now (inl same) =
+    steps_on : (now : State processor) → Invariant now → Reaches processor setting (Goal now) now
+    steps_on now (inl same) =
         subst (λ from. Reaches processor setting (Goal from) from) (sym same) reaches
-    keeps now (inr at) =
+    steps_on now (inr at) =
         subst (λ from. Reaches processor setting (Goal from) from) (sym at.is_now)
           (assumes λ valid.
             goes_waiting at.is_entered at.is_valid at.touched at.holding valid.0
@@ -1171,5 +1172,5 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
   code_implements site start same_id is_own entry = record {
     Invariant = Invariant site start same_id is_own entry;
     at_start = inl refl;
-    is_kept = keeps site start same_id is_own entry;
+    is_kept = steps_on site start same_id is_own entry;
   }

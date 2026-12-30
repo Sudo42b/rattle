@@ -13,11 +13,12 @@ from Rattle.riscv_assembler.specs.Machine use
 from Rattle.riscv_refinement.specs.Code use load_constant, load_home, store_home
 from Rattle.riscv_refinement.specs.Processor use HasBytes, HasCode
 from RattleFunction.Processor use Access, Image, reads, writes
-from RattleLanguage.Bytes use Range, in_range, is_inside, range
+from RattleLanguage.Bytes use Bytes, Range, in_range, is_inside, range
+from RattleLanguage.Value use Byte, byte, uninit
 from SailRV64.Bits use add_bits, shift_left, sign_extend
 from SailRV64.Execute use iop_value, sop_value
 from native.Bool use eqb, ltb
-from native.List use get_elem?, length
+from native.List use get_elem?, get_or, length
 use native.Nat
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -214,26 +215,59 @@ is_scratch n =
     || eqb n 30
     || eqb n 31
 
--- Every home has a word's room in a frame of this size, and no two share any.
+-- Where the home after this one starts, or the frame's end
+abbrev pub next_of : (homes : List ℕ) (size local : ℕ) → ℕ
+next_of homes size local = get_or homes (suc local) size
+
+-- Every home has a word's room at least, in a frame of this size, and no two share any.
 pub record AreHomes (homes : List ℕ) (size : ℕ) : Type 0 where
-  pub each :
-      (local home : ℕ) → get_elem? homes local ≡ some home → (home % 8 ≡ 0) × (home + 8 ≤ size)
+  pub each : (local home : ℕ)
+      → get_elem? homes local ≡ some home
+      → (home % 8 ≡ 0) × (home + 8 ≤ next_of homes size local) × (next_of homes size local ≤ size)
   pub apart : (local other home there : ℕ)
       → get_elem? homes local ≡ some home
       → get_elem? homes other ≡ some there
       → local < other
-      → home + 8 ≤ there
+      → next_of homes size local ≤ there
 
-pub record HasHome (homes : List ℕ) (low local n : ℕ) (bytes : ℕ → ℕ) : Type 0 where
+-- What a home holds: a scalar's word, or the bytes that a value has in memory
+pub data Kept : Type 0 where
+  a_word : ℕ → Kept
+  some_bytes : (size : ℕ) → Bytes → Kept
+
+abbrev pub kept_size : Kept → ℕ
+kept_size (a_word _) = 8
+kept_size (some_bytes size _) = size
+
+abbrev pub IsByte : Byte → (actual : ℕ) → Type 0
+IsByte uninit _ = Unit
+IsByte (byte n _) actual = actual ≡ n
+
+abbrev pub Shows : Kept → (address : ℕ) (bytes : ℕ → ℕ) → Type 0
+Shows (a_word n) address bytes = load 8 address bytes ≡ n
+Shows (some_bytes size its) address bytes =
+    (i : ℕ) → i < size → IsByte (its i) (bytes (address + i))
+
+pub shows_same : (kept : Kept) (address : ℕ) (old new : ℕ → ℕ)
+    → ((i : ℕ) → i < kept_size kept → new (address + i) ≡ old (address + i))
+    → Shows kept address old
+    → Shows kept address new
+shows_same (a_word _) address old new same is = load_same 8 address old new same ∙ is
+shows_same (some_bytes _ its) address old new same is =
+    λ i less. subst (IsByte (its i)) (sym (same i less)) (is i less)
+
+pub record HasHome (homes : List ℕ) (low top local : ℕ) (kept : Kept) (bytes : ℕ → ℕ) : Type 0 where
   pub home : ℕ
   pub is_home : get_elem? homes local ≡ some home
-  pub is_there : load 8 (low + home) bytes ≡ n
+  pub fits : home + kept_size kept ≤ next_of homes (top - low) local
+  pub is_there : Shows kept (low + home) bytes
 
 -- The state inside a function that started at `start`, with a frame from `low` up to `top`
-pub record InFrame (homes : List ℕ) (start : Core) (low top : ℕ) (word : (local : ℕ) → Option ℕ)
+pub record InFrame (homes : List ℕ) (start : Core) (low top : ℕ) (kept : (local : ℕ) → Option Kept)
     (s : Core) : Type 0 where
   pub has_sp : read Sp s ≡ low
-  pub has_homes : (local n : ℕ) → word local ≡ some n → HasHome homes low local n s.bytes
+  pub has_homes :
+      (local : ℕ) (it : Kept) → kept local ≡ some it → HasHome homes low top local it s.bytes
   pub keeps_bytes : (a : ℕ) → in_range (range low (top - low)) a ≡ false → s.bytes a ≡ start.bytes a
   pub keeps_registers :
       (n : ℕ) → is_scratch (suc n) ≡ false → s.register (suc n) ≡ start.register (suc n)
@@ -242,11 +276,11 @@ pub record InFrame (homes : List ℕ) (start : Core) (low top : ℕ) (word : (lo
 abbrev pub IsScratch : Register → Type 0
 IsScratch r = is_scratch (number r) && not (eqb (number r) 2) ≡ true
 
-mod _ {homes : List ℕ} {start : Core} {low top : ℕ} {word : ℕ → Option ℕ} {s : Core} where
+mod _ {homes : List ℕ} {start : Core} {low top : ℕ} {kept : ℕ → Option Kept} {s : Core} where
   sets_number : (m n : ℕ)
       → is_scratch m && not (eqb m 2) ≡ true
-      → InFrame homes start low top word s
-      → InFrame homes start low top word (write_number m n s)
+      → InFrame homes start low top kept s
+      → InFrame homes start low top kept (write_number m n s)
         × (read_number m (write_number m n s) ≡ n)
         × ((other : ℕ)
             → eqb other m ≡ false
@@ -268,8 +302,8 @@ mod _ {homes : List ℕ} {start : Core} {low top : ℕ} {word : ℕ → Option �
 
   pub sets : (r : Register) (n : ℕ)
       → IsScratch r
-      → InFrame homes start low top word s
-      → InFrame homes start low top word (set r n s)
+      → InFrame homes start low top kept s
+      → InFrame homes start low top kept (set r n s)
         × (read r (set r n s) ≡ n)
         × ((other : Register)
             → eqb (number other) (number r) ≡ false
@@ -282,8 +316,8 @@ pub same_register : (m : ℕ) (s : Core) (bytes : ℕ → ℕ)
 same_register zero _ _ = refl
 same_register (suc _) _ _ = refl
 
-abbrev pub with_word : (ℕ → Option ℕ) → (local n : ℕ) → ℕ → Option ℕ
-with_word word local n other = cond (eqb other local) (some n) (word other)
+abbrev pub with_kept : (ℕ → Option Kept) → (local : ℕ) → Kept → ℕ → Option Kept
+with_kept kept local it other = cond (eqb other local) (some it) (kept other)
 
 -- A frame for these homes, below `top`
 pub record HasRoom (homes : List ℕ) (size low top : ℕ) : Type 0 where
@@ -300,17 +334,17 @@ pub home_address : (homes : List ℕ) (size low top local home : ℕ) (s : Core)
     → effective Sp home s ≡ low + home
 unfolding add_bits sign_extend
 home_address homes size low top local home s room is_home has_sp =
-    let inside = (room.are_homes.each local home is_home).1 in
-    rw has_sp (grind only (room.is_small, room.is_size, room.is_low, inside))
+    let (_, inside, is_end) = room.are_homes.each local home is_home in
+    rw has_sp (grind only (room.is_small, room.is_size, room.is_low, inside, is_end))
 
 pub home_is_mine : (homes : List ℕ) (size low top local home : ℕ)
     → HasRoom homes size low top
     → get_elem? homes local ≡ some home
     → IsMine (range low (top - low)) (range (low + home) 8)
 home_is_mine homes size low top local home room is_home =
-    let (is_word, inside) = room.are_homes.each local home is_home in
+    let (is_word, inside, is_end) = room.are_homes.each local home is_home in
     record {
-      is_in = grind_qf only (room.is_size, inside);
+      is_in = grind_qf only (room.is_size, inside, is_end);
       is_aligned = omega only (room.is_aligned, is_word);
     }
 
@@ -322,17 +356,17 @@ mod _ {image : Image} {over : ℕ}
   mine = range low (top - low)
 
   pub loads_home :
-      {word : ℕ → Option ℕ} {here : ℕ} {s : Core} {rest : List Instruction} (d : Register)
+      {kept : ℕ → Option Kept} {here : ℕ} {s : Core} {rest : List Instruction} (d : Register)
       (local home n : ℕ)
       → IsScratch d
       → get_elem? homes local ≡ some home
-      → word local ≡ some n
+      → kept local ≡ some (a_word n)
       → n < 2 ^ 64
       → HasRest image over here (load_home d home ∷ rest)
-      → InFrame homes start low top word s
+      → InFrame homes start low top kept s
       → ((after : Core)
           → HasRest image over (here + 4) rest
-          → InFrame homes start low top word after
+          → InFrame homes start low top kept after
           → read d after ≡ n
           → ((other : Register)
               → eqb (number other) (number d) ≡ false
@@ -342,7 +376,7 @@ mod _ {image : Image} {over : ℕ}
   unfolding sign_extend
   loads_home {s} {rest} d local home n scratch is_home is_word small has frame next =
       let at = home_address homes size low top local home s room is_home frame.has_sp in
-      let held = frame.has_homes local n is_word in
+      let held = frame.has_homes local (a_word n) is_word in
       let same : held.home ≡ home = some-injective held.home home (sym held.is_home ∙ is_home) in
       let is_there : load 8 (low + home) s.bytes ≡ n =
         subst (λ it. load 8 (low + it) s.bytes ≡ n) same held.is_there in
@@ -358,21 +392,21 @@ mod _ {image : Image} {over : ℕ}
           subst (Runs image mine Goal _) (sym loaded) (next (set d n s) more it.0 it.1 it.2)
 
   pub stores_home :
-      {word : ℕ → Option ℕ} {here : ℕ} {s : Core} {rest : List Instruction} (from : Register)
+      {kept : ℕ → Option Kept} {here : ℕ} {s : Core} {rest : List Instruction} (from : Register)
       (local home : ℕ)
       → get_elem? homes local ≡ some home
       → read from s < 2 ^ 64
       → HasRest image over here (store_home from home ∷ rest)
-      → InFrame homes start low top word s
+      → InFrame homes start low top kept s
       → ((after : Core)
           → HasRest image over (here + 4) rest
-          → InFrame homes start low top (with_word word local (read from s)) after
+          → InFrame homes start low top (with_kept kept local (a_word (read from s))) after
           → ((other : Register) → read other after ≡ read other s)
           → Runs image mine Goal (here + 4) after)
       → Runs image mine Goal here s
-  stores_home {word} {s} {rest} from local home is_home small has frame next =
+  stores_home {kept} {s} {rest} from local home is_home small has frame next =
       let at = home_address homes size low top local home s room is_home frame.has_sp in
-      let inside = (room.are_homes.each local home is_home).1 in
+      let (_, inside, is_end) = room.are_homes.each local home is_home in
       let after = record s { bytes = stored 8 (low + home) (read from s) s.bytes } in
       let same : execute (store_home from home) 0 s ≡ after =
         ap (λ a. record s { bytes = stored 8 a (read from s % 2 ^ 64) s.bytes }) at
@@ -385,58 +419,75 @@ mod _ {image : Image} {over : ℕ}
           next after more
             (record {
               has_sp = frame.has_sp;
-              has_homes = λ other n is_word. either other n (eqb other local) refl is_word;
+              has_homes = λ other it is_kept. either other it (eqb other local) refl is_kept;
               keeps_bytes = λ a outside.
                   stored_elsewhere 8 (low + home) (read from s) s.bytes a
-                    (grind_qf only (outside, room.is_size, inside))
+                    (grind_qf only (outside, room.is_size, inside, is_end))
                   ∙ frame.keeps_bytes a outside;
               keeps_registers = frame.keeps_registers;
               are_bytes = stored_are_bytes 8 (low + home) (read from s) s.bytes frame.are_bytes;
             })
             λ other. same_register (number other) s _)
     where
-      either : (other n : ℕ) (test : Bool)
+      either : (other : ℕ) (it : Kept) (test : Bool)
           → eqb other local ≡ test
-          → cond test (some (read from s)) (word other) ≡ some n
-          → HasHome homes low other n (stored 8 (low + home) (read from s) s.bytes)
-      either other n true same found = record {
-        home = home;
-        is_home = ap (get_elem? homes) {x = other} {y = local} (grind_qf only same) ∙ is_home;
-        is_there =
-            load_stored 8 (low + home) (read from s) s.bytes
-            ∙ native.Nat.mod-eq_of_lt small
-            ∙ some-injective (read from s) n found;
-      }
-      either other n false differs found =
-          let apart : (held.home + 8 ≤ home) ⊎ (home + 8 ≤ held.home) =
+          → cond test (some (a_word (read from s))) (kept other) ≡ some it
+          → HasHome homes low top other it (stored 8 (low + home) (read from s) s.bytes)
+      either other it true same found =
+          subst
+            (λ kept. HasHome homes low top other kept (stored 8 (low + home) (read from s) s.bytes))
+            (some-injective (a_word (read from s)) it found)
+            (record {
+              home = home;
+              is_home = ap (get_elem? homes) {x = other} {y = local} (grind_qf only same) ∙ is_home;
+              fits =
+                  let is : other ≡ local = grind_qf only same in
+                  let long : top - low ≡ size = omega only room.is_size in
+                  rw (is, long) (room.are_homes.each local home is_home).1;
+              is_there =
+                  load_stored 8 (low + home) (read from s) s.bytes ∙ native.Nat.mod-eq_of_lt small;
+            })
+      either other it false differs found =
+          let apart : (held.home + kept_size it ≤ home) ⊎ (home + 8 ≤ held.home) =
             sides (ltb other local) refl in
           record {
             home = held.home;
             is_home = held.is_home;
+            fits = held.fits;
             is_there =
-                load_same 8 (low + held.home) s.bytes (stored 8 (low + home) (read from s) s.bytes)
+                shows_same it (low + held.home) s.bytes
+                  (stored 8 (low + home) (read from s) s.bytes)
                   (λ i below.
                     stored_elsewhere 8 (low + home) (read from s) s.bytes (low + held.home + i)
                       (grind_qf only (apart, below)))
-                ∙ held.is_there;
+                  held.is_there;
           }
         where
-          held : HasHome homes low other n s.bytes
-          held = frame.has_homes other n found
+          held : HasHome homes low top other it s.bytes
+          held = frame.has_homes other it found
+
+          fits : held.home + kept_size it ≤ next_of homes size other
+          fits =
+              let long : top - low ≡ size = omega only room.is_size in
+              subst (λ size. held.home + kept_size it ≤ next_of homes size other) long held.fits
 
           sides : (test : Bool)
               → ltb other local ≡ test
-              → (held.home + 8 ≤ home) ⊎ (home + 8 ≤ held.home)
-          sides true less = inl (
-              room.are_homes.apart other local held.home home held.is_home is_home
-                (grind_qf only less))
-          sides false more = inr (
-              room.are_homes.apart local other home held.home is_home held.is_home
-                (grind_qf only (differs, more)))
+              → (held.home + kept_size it ≤ home) ⊎ (home + 8 ≤ held.home)
+          sides true less =
+              let before =
+                room.are_homes.apart other local held.home home held.is_home is_home
+                  (grind_qf only less) in
+              inl (omega only (fits, before))
+          sides false more =
+              let before =
+                room.are_homes.apart local other home held.home is_home held.is_home
+                  (grind_qf only (differs, more)) in
+              inr (omega only ((room.are_homes.each local home is_home).1, before))
 
   -- An instruction whose only effect is a scratch register's new word
   pub computes :
-      {word : ℕ → Option ℕ} {here : ℕ} {s : Core} {rest : List Instruction} (i : Instruction)
+      {kept : ℕ → Option Kept} {here : ℕ} {s : Core} {rest : List Instruction} (i : Instruction)
       (d : Register) (n : ℕ)
       → IsScratch d
       → HasRest image over here (i ∷ rest)
@@ -444,10 +495,10 @@ mod _ {image : Image} {over : ℕ}
       → destination i here s ≡ add_bits 64 here 4
       → StaysIn mine (access_of i s)
       → execute i here s ≡ set d n s
-      → InFrame homes start low top word s
+      → InFrame homes start low top kept s
       → ((after : Core)
           → HasRest image over (here + 4) rest
-          → InFrame homes start low top word after
+          → InFrame homes start low top kept after
           → read d after ≡ n
           → ((other : Register)
               → eqb (number other) (number d) ≡ false
@@ -461,17 +512,17 @@ mod _ {image : Image} {over : ℕ}
 
   -- `d` has the bits of `n` from `k + 11` up, and gets the 11 below.
   takes_bits :
-      {word : ℕ → Option ℕ} {here : ℕ} {s : Core} {rest : List Instruction} (d : Register)
+      {kept : ℕ → Option Kept} {here : ℕ} {s : Core} {rest : List Instruction} (d : Register)
       (above now : ℕ)
       → IsScratch d
       → now < 2 ^ 64
       → above ≡ now / 2 ^ 11
       → HasRest image over here (Shift Slli d d 11 ∷ OpImm Addi d d (now % 2 ^ 11) ∷ rest)
-      → InFrame homes start low top word s
+      → InFrame homes start low top kept s
       → read d s ≡ above
       → ((there : ℕ) (after : Core)
           → HasRest image over there rest
-          → InFrame homes start low top word after
+          → InFrame homes start low top kept after
           → read d after ≡ now
           → ((other : Register)
               → eqb (number other) (number d) ≡ false
@@ -495,14 +546,15 @@ mod _ {image : Image} {over : ℕ}
                 λ other differs. more_others other differs ∙ others other differs
 
   pub loads_constant :
-      {word : ℕ → Option ℕ} {here : ℕ} {s : Core} (rest : List Instruction) (d : Register) (n : ℕ)
+      {kept : ℕ → Option Kept} {here : ℕ} {s : Core} (rest : List Instruction) (d : Register)
+      (n : ℕ)
       → IsScratch d
       → n < 2 ^ 64
       → HasRest image over here (load_constant d n ++ rest)
-      → InFrame homes start low top word s
+      → InFrame homes start low top kept s
       → ((there : ℕ) (after : Core)
           → HasRest image over there rest
-          → InFrame homes start low top word after
+          → InFrame homes start low top kept after
           → read d after ≡ n
           → ((other : Register)
               → eqb (number other) (number d) ≡ false
@@ -510,7 +562,7 @@ mod _ {image : Image} {over : ℕ}
           → Runs image mine Goal there after)
       → Runs image mine Goal here s
   unfolding iop_value add_bits sign_extend
-  loads_constant {word} {here} {s} rest d n scratch small has frame next =
+  loads_constant {kept} {here} {s} rest d n scratch small has frame next =
       either (ltb n (2 ^ 11)) refl has
     where
       first : (k : ℕ) → k < 2 ^ 11 → execute (OpImm Addi d Zero k) 0 s ≡ set d k s

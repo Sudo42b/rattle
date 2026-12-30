@@ -26,7 +26,8 @@ from Rattle.riscv_refinement.specs.Lemmas.Results use
 from Rattle.riscv_refinement.specs.Lemmas.Reversing use
     bits_are_plain, bits_result, bytes_are_plain, bytes_result, fits_places
 from Rattle.riscv_refinement.specs.Lemmas.Runs use
-    HasRest, HasRoom, InFrame, IsScratch, Runs, loads_constant, loads_home, with_word
+    HasRest, HasRoom, InFrame, IsScratch, Kept, Runs, a_word, loads_constant, loads_home,
+    some_bytes, with_kept
 use Rattle.riscv_refinement.specs.Lemmas.Saturated
 from Rattle.riscv_refinement.specs.Lemmas.Saturated use
     cast_saturated, clamp_is_plain, magnitude_saturated
@@ -44,6 +45,7 @@ from RattleFunction.Processor use Image
 from RattleIntegers.Integer use magnitude, neg_ℤ, pos, ℤ
 from RattleLanguage.Bits use bit_at, bits_reversed, bytes_swapped, count_places
 from RattleLanguage.Bytes use range
+from RattleLanguage.Layout use layout_of
 from RattleLanguage.Operators use
     binary_mode, binary_value, bool_binary, cast_value, clamp, exact, int_binary, int_result,
     is_shift, saturated_value, truncated_value, unary_mode, unary_value, wrap
@@ -56,10 +58,10 @@ from RattleLanguage.Syntax use
     count_ones, leading_zeros, neg, operand, reverse_bits, saturating, saturating_cast, strict,
     swap_bytes, trailing_zeros, truncating_cast, unary, wrapping
 from RattleLanguage.Target use Target, bits64
-from RattleLanguage.Types use Concrete, scalar
+from RattleLanguage.Types use Concrete, Declarations, scalar
 from RattleLanguage.Value use
-    Provenance, Value, bool, eqb_IntTy, fits, from_bits, int, is_signed, no_provenance, to_bits,
-    width
+    Provenance, Value, aggregate, bool, eqb_IntTy, fits, from_bits, int, is_signed, no_provenance,
+    to_bits, width
 use native.Bits
 from native.Bool use eqb
 from native.List use get_elem?
@@ -69,8 +71,22 @@ from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
-abbrev pub words : Locals → (local : ℕ) → Option ℕ
-words locals local = elim (locals local) [ some value ↦ some (word_of value) | none ↦ none ]
+-- What a home holds for such a value, if that can be encoded
+abbrev pub kept_of : Declarations → Value → Option Kept
+kept_of declarations (aggregate own variant fields) = bind (layout_of declarations own) λ layout.
+    bind (layout.encode 0 (aggregate own variant fields)) λ its. some (some_bytes layout.size its)
+kept_of _ value = some (a_word (word_of value))
+
+abbrev pub keeps : Declarations → Locals → (local : ℕ) → Option Kept
+keeps declarations locals local = bind (locals local) (kept_of declarations)
+
+pub kept_word :
+    (declarations : Declarations) {Public : Provenance → Type 0} {kind : Scalar} {value : Value}
+    → IsA Public kind value
+    → kept_of declarations value ≡ some (a_word (word_of value))
+kept_word _ (is_bool _) = refl
+kept_word _ (is_int _ _ _) = refl
+kept_word _ (is_ptr _ _ _ _) = refl
 
 -- Each local's value is one that a word holds.
 abbrev pub AreKnown : (Public : Provenance → Type 0) → Locals → Type 0
@@ -79,18 +95,18 @@ AreKnown Public locals =
     → locals local ≡ some value
     → (kind : Scalar) × IsA Public kind value
 
-pub words_after : (locals : Locals) (target : Local) (value : Value) (local : ℕ)
-    → words (update locals target value) local
-      ≡ with_word (words locals) target (word_of value) local
-words_after locals target value local = either (eqb local target)
+pub keeps_after :
+    (declarations : Declarations) (locals : Locals) (target : Local) (value : Value) (it : Kept)
+    (local : ℕ)
+    → kept_of declarations value ≡ some it
+    → keeps declarations (update locals target value) local
+      ≡ with_kept (keeps declarations locals) target it local
+keeps_after declarations locals target value it local is = either (eqb local target)
   where
     either : (test : Bool)
-        → (elim (cond test (some value) (locals local)) as (λ _. Option ℕ) [
-          | some it ↦ some (word_of it)
-          | none ↦ none
-        ])
-          ≡ cond test (some (word_of value)) (words locals local)
-    either true = refl
+        → bind (cond test (some value) (locals local)) (kept_of declarations)
+          ≡ cond test (some it) (keeps declarations locals local)
+    either true = is
     either false = refl
 
 pub run_covered :
@@ -190,10 +206,10 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
   Loads d locals code value =
       (rest : List Instruction) (here : ℕ) (s : Core)
       → HasRest image over here (code ++ rest)
-      → InFrame homes start low top (words locals) s
+      → InFrame homes start low top (keeps context.declarations locals) s
       → ((there : ℕ) (after : Core)
           → HasRest image over there rest
-          → InFrame homes start low top (words locals) after
+          → InFrame homes start low top (keeps context.declarations locals) after
           → read d after ≡ word_of value
           → ((other : Register)
               → eqb (number other) (number d) ≡ false
@@ -233,12 +249,8 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
             is = has_kind.1;
             loads = λ rest here s has frame next.
                 loads_home {is_low = is_low} room d local home (word_of value) scratch is_home
-                  (ap
-                    (λ (found : Option Value). elim found as (λ _. Option ℕ) [
-                      | some it ↦ some (word_of it)
-                      | none ↦ none
-                    ])
-                    is)
+                  (ap (λ found. bind found (kept_of context.declarations)) is
+                    ∙ kept_word context.declarations has_kind.1)
                   (word_fits has_kind.0 value has_kind.1)
                   (subst (λ them. HasRest image over here (them ++ rest))
                     (sym (some-injective [ load_home d home ] code made)) has)
@@ -317,10 +329,10 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
     pub is : IsA Public kind value
     pub computes : (rest : List Instruction) (here : ℕ) (s : Core)
         → HasRest image over here (code ++ rest)
-        → InFrame homes start low top (words locals) s
+        → InFrame homes start low top (keeps context.declarations locals) s
         → ((there : ℕ) (after : Core)
             → HasRest image over there rest
-            → InFrame homes start low top (words locals) after
+            → InFrame homes start low top (keeps context.declarations locals) after
             → read T0 after ≡ word_of value
             → Goes there after)
         → Goes here s
@@ -333,12 +345,12 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       × IsA Public kind value
       × ((rest : List Instruction) (here : ℕ) (s : Core)
           → HasRest image over here (code ++ rest)
-          → InFrame homes start low top (words locals) s
+          → InFrame homes start low top (keeps context.declarations locals) s
           → read T0 s ≡ word_of left
           → read T1 s ≡ word_of right
           → ((there : ℕ) (after : Core)
               → HasRest image over there rest
-              → InFrame homes start low top (words locals) after
+              → InFrame homes start low top (keeps context.declarations locals) after
               → read T0 after ≡ word_of value
               → Goes there after)
           → Goes here s)
@@ -370,12 +382,12 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
               → int_binary op own a b ≡ some value
               → (rest : List Instruction) (here : ℕ) (s : Core)
               → HasRest image over here (code ++ rest)
-              → InFrame homes start low top (words locals) s
+              → InFrame homes start low top (keeps context.declarations locals) s
               → read T0 s ≡ word_of (int own a)
               → read T1 s ≡ word_of (int it b)
               → ((there : ℕ) (after : Core)
                   → HasRest image over there rest
-                  → InFrame homes start low top (words locals) after
+                  → InFrame homes start low top (keeps context.declarations locals) after
                   → read T0 after ≡ word_of value
                   → Goes there after)
               → Goes here s)
@@ -457,11 +469,11 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       × IsA Public kind value
       × ((rest : List Instruction) (here : ℕ) (s : Core)
           → HasRest image over here (code ++ rest)
-          → InFrame homes start low top (words locals) s
+          → InFrame homes start low top (keeps context.declarations locals) s
           → read T0 s ≡ word_of v
           → ((there : ℕ) (after : Core)
               → HasRest image over there rest
-              → InFrame homes start low top (words locals) after
+              → InFrame homes start low top (keeps context.declarations locals) after
               → read T0 after ≡ word_of value
               → Goes there after)
           → Goes here s)
@@ -475,7 +487,8 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       → some mine ≡ some code
       → ((s : Core) → read T0 s ≡ word_of v → read T0 (finish mine s) ≡ word_of value)
       → Becomes locals v found code
-  becomes v value kind mine code found is_found is are same result = (value, kind, is_found, is,
+  becomes {locals = locals} v value kind mine code found is_found is are same result = (value, kind,
+      is_found, is,
       λ rest here s has frame in_t0 next.
         runs_straight {is_low = is_low} room mine rest are
           (subst (λ it. HasRest image over here (it ++ rest)) (sym (some-injective mine code same))
@@ -496,7 +509,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
           → (bind (exact own n) gives ≡ none) ⊎ Becomes locals v (bind (exact own n) gives) code
       go false wrong = inl (ap (λ t. bind (only_if t (int own n)) gives) wrong)
       go true right = inr (
-          becomes v (int own n) (an_int own) mine code _
+          becomes {locals = locals} v (int own n) (an_int own) mine code _
             (ap (λ t. bind (only_if t (int own n)) gives) right) (is_int n short right) are same
             result)
 
@@ -507,8 +520,8 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       → some mine ≡ some code
       → ((s : Core) → read T0 s ≡ word_of v → read T0 (finish mine s) ≡ word_of (int own n))
       → Becomes locals v (gives (int own (wrap own n))) code
-  wrapping_to own n v mine code short are same result =
-      becomes v (int own (wrap own n)) (an_int own) mine code _ refl
+  wrapping_to {locals = locals} own n v mine code short are same result =
+      becomes {locals = locals} v (int own (wrap own n)) (an_int own) mine code _ refl
         (is_int (wrap own n) short (fits-from_bits own (to_bits own n) (to_bits-lt own n))) are same
         λ s in_t0.
           result s in_t0
@@ -519,49 +532,51 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       → operate_alone op (some kind) ≡ some code
       → (bind (unary_value op v) (gives_in (unary_mode op)) ≡ none)
         ⊎ Becomes locals v (bind (unary_value op v) (gives_in (unary_mode op))) code
-  alone neg _ _ code (is_int {ty} a short fits_a) is_code =
-      fitting ty (neg_ℤ a) (int ty a) (Reg Sub T0 Zero T0 ∷ narrow ty) code short
+  alone {locals = locals} neg _ _ code (is_int {ty} a short fits_a) is_code =
+      fitting {locals = locals} ty (neg_ℤ a) (int ty a) (Reg Sub T0 Zero T0 ∷ narrow ty) code short
         (narrow_is_plain ty) is_code λ s in_t0. negated_result ty short a fits_a s in_t0
-  alone UnaryOp.not _ _ code (is_int {ty} a short fits_a) is_code = inr (
-      becomes (int ty a) (int ty (from_bits ty (2 ^ width ty - 1 - to_bits ty a))) (an_int ty)
-        (flip ∷ narrow ty) code _ refl
+  alone {locals = locals} UnaryOp.not _ _ code (is_int {ty} a short fits_a) is_code = inr (
+      becomes {locals = locals} (int ty a) (int ty (from_bits ty (2 ^ width ty - 1 - to_bits ty a)))
+        (an_int ty) (flip ∷ narrow ty) code _ refl
         (is_int _ short (
           fits-from_bits ty (2 ^ width ty - 1 - to_bits ty a)
             (omega (native.Bits.two-pow-pos (width ty)))))
         (narrow_is_plain ty) is_code λ s in_t0. flipped_result ty short a fits_a s in_t0)
-  alone UnaryOp.not _ _ code (is_bool b) is_code = inr (
-      becomes (bool b) (bool (not b)) a_bool [ OpImm Xori T0 T0 1 ] code _ refl (is_bool (not b))
-        refl is_code λ s in_t0. not_result b s in_t0)
-  alone count_ones _ _ code (is_int {ty} a short fits_a) is_code =
+  alone {locals = locals} UnaryOp.not _ _ code (is_bool b) is_code = inr (
+      becomes {locals = locals} (bool b) (bool (not b)) a_bool [ OpImm Xori T0 T0 1 ] code _ refl
+        (is_bool (not b)) refl is_code λ s in_t0. not_result b s in_t0)
+  alone {locals = locals} count_ones _ _ code (is_int {ty} a short fits_a) is_code =
       let test = bit_at (to_bits ty a) in
       inr (
-        becomes (int ty a) (int ty (pos (count_places (width ty) test))) (an_int ty)
-          (clear ty ++ add_ones) code _ refl
+        becomes {locals = locals} (int ty a) (int ty (pos (count_places (width ty) test)))
+          (an_int ty) (clear ty ++ add_ones) code _ refl
           (is_int _ short (count_fits ty (width ty) test short refl)) (ones_are_plain ty) is_code
           λ s in_t0. ones_result ty short a s in_t0)
-  alone leading_zeros _ _ code (is_int {ty} a short fits_a) is_code =
+  alone {locals = locals} leading_zeros _ _ code (is_int {ty} a short fits_a) is_code =
       let test = is_above (to_bits ty a) in
       inr (
-        becomes (int ty a) (int ty (pos (count_places (width ty) test))) (an_int ty)
-          (count_leading ty) code _ refl (is_int _ short (count_fits ty (width ty) test short refl))
-          (leading_is_plain ty) is_code λ s in_t0. leading_result ty short a s in_t0)
-  alone trailing_zeros _ _ code (is_int {ty} a short fits_a) is_code =
+        becomes {locals = locals} (int ty a) (int ty (pos (count_places (width ty) test)))
+          (an_int ty) (count_leading ty) code _ refl
+          (is_int _ short (count_fits ty (width ty) test short refl)) (leading_is_plain ty) is_code
+          λ s in_t0. leading_result ty short a s in_t0)
+  alone {locals = locals} trailing_zeros _ _ code (is_int {ty} a short fits_a) is_code =
       let test = λ (place : ℕ). eqb (to_bits ty a % 2 ^ (place + 1)) 0 in
       inr (
-        becomes (int ty a) (int ty (pos (count_places (width ty) test))) (an_int ty)
-          (count_trailing ty) code _ refl
+        becomes {locals = locals} (int ty a) (int ty (pos (count_places (width ty) test)))
+          (an_int ty) (count_trailing ty) code _ refl
           (is_int _ short (count_fits ty (width ty) test short refl)) (trailing_is_plain ty) is_code
           λ s in_t0. trailing_result ty short a s in_t0)
-  alone swap_bytes _ _ code (is_int {ty} a short fits_a) is_code = inr (
-      becomes (int ty a) (int ty (from_bits ty (bytes_swapped (width ty) (to_bits ty a))))
-        (an_int ty) (swap_bytes_of_word ++ take_top ty) code _ refl
-        (is_int _ short (fits_places ty _)) (bytes_are_plain ty) is_code
-        λ s in_t0. bytes_result ty short a s in_t0)
-  alone reverse_bits _ _ code (is_int {ty} a short fits_a) is_code = inr (
-      becomes (int ty a) (int ty (from_bits ty (bits_reversed (width ty) (to_bits ty a))))
-        (an_int ty) (reverse_word ++ take_top ty) code _ refl (is_int _ short (fits_places ty _))
+  alone {locals = locals} swap_bytes _ _ code (is_int {ty} a short fits_a) is_code = inr (
+      becomes {locals = locals} (int ty a)
+        (int ty (from_bits ty (bytes_swapped (width ty) (to_bits ty a)))) (an_int ty)
+        (swap_bytes_of_word ++ take_top ty) code _ refl (is_int _ short (fits_places ty _))
+        (bytes_are_plain ty) is_code λ s in_t0. bytes_result ty short a s in_t0)
+  alone {locals = locals} reverse_bits _ _ code (is_int {ty} a short fits_a) is_code = inr (
+      becomes {locals = locals} (int ty a)
+        (int ty (from_bits ty (bits_reversed (width ty) (to_bits ty a)))) (an_int ty)
+        (reverse_word ++ take_top ty) code _ refl (is_int _ short (fits_places ty _))
         (bits_are_plain ty) is_code λ s in_t0. bits_result ty short a s in_t0)
-  alone {locals} (abs strict) _ _ code (is_int {ty} a short fits_a) is_code =
+  alone {locals = locals} (abs strict) _ _ code (is_int {ty} a short fits_a) is_code =
       by_sign (is_signed ty) refl
     where
       Result : Bool → Type 0
@@ -572,10 +587,10 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       by_sign : (signed : Bool) → is_signed ty ≡ signed → Result (is_signed ty)
       by_sign false is = subst Result (sym is) (inl refl)
       by_sign true is = subst Result (sym is) (
-          fitting ty (pos (magnitude a)) (int ty a)
+          fitting {locals = locals} ty (pos (magnitude a)) (int ty a)
             (Shift Srai T1 T0 63 ∷ Reg Xor T0 T0 T1 ∷ Reg Sub T0 T0 T1 ∷ narrow ty) code short
             (narrow_is_plain ty) is_code λ s in_t0. magnitude_result ty short a fits_a s in_t0 is)
-  alone {locals} (abs wrapping) _ _ code (is_int {ty} a short fits_a) is_code =
+  alone {locals = locals} (abs wrapping) _ _ code (is_int {ty} a short fits_a) is_code =
       by_sign (is_signed ty) refl
     where
       Result : Bool → Type 0
@@ -587,11 +602,11 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       by_sign false is = subst Result (sym is) (inl refl)
       by_sign true is = subst Result (sym is) (
           inr (
-            wrapping_to ty (pos (magnitude a)) (int ty a)
+            wrapping_to {locals = locals} ty (pos (magnitude a)) (int ty a)
               (Shift Srai T1 T0 63 ∷ Reg Xor T0 T0 T1 ∷ Reg Sub T0 T0 T1 ∷ narrow ty) code short
               (narrow_is_plain ty) is_code
               λ s in_t0. magnitude_result ty short a fits_a s in_t0 is))
-  alone {locals} (abs saturating) _ _ code (is_int {ty} a short fits_a) is_code =
+  alone {locals = locals} (abs saturating) _ _ code (is_int {ty} a short fits_a) is_code =
       by_sign (is_signed ty) refl
     where
       Result : Bool → Type 0
@@ -604,13 +619,13 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       by_sign false is = subst Result (sym is) (inl refl)
       by_sign true is = subst Result (sym is) (
           inr (
-            becomes (int ty a) (int ty (clamp ty (pos (magnitude a)))) (an_int ty)
+            becomes {locals = locals} (int ty a) (int ty (clamp ty (pos (magnitude a)))) (an_int ty)
               ([ Shift Srai T1 T0 63, Reg Xor T0 T0 T1, Reg Sub T0 T0 T1, OpImm Addi T2 Zero 0 ]
                 ++ Code.clamp ty false)
               code _ refl (is_int _ short (clamp_fits ty (pos (magnitude a)) short))
               (clamp_is_plain ty false) is_code
               λ s in_t0. magnitude_saturated ty short a fits_a s in_t0 is))
-  alone _ _ _ code _ never = absurd (none-ne-some code never)
+  alone {locals = locals} _ _ _ code _ never = absurd (none-ne-some code never)
 
   one_operand :
       (ty : Ty) (source : Operand) (kind : Scalar) (locals : Locals)
@@ -691,7 +706,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       → Becomes locals (bool b) (gives (int own (pos (cond b 1 0)))) code
   from_bool locals own b code short is_code =
       let it = bool_number own b short in
-      becomes (bool b) (int own (pos (cond b 1 0))) (an_int own) [] code _ refl
+      becomes {locals = locals} (bool b) (int own (pos (cond b 1 0))) (an_int own) [] code _ refl
         (is_int (pos (cond b 1 0)) short it.0) refl is_code λ s in_t0. in_t0 ∙ it.1
 
   exactly : Converts convert cast_value
@@ -699,22 +714,24 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
   exactly locals own _ _ code (is_bool b) short is_code =
       inr (from_bool locals own b code short is_code)
   exactly locals own _ _ code (is_int {ty} a short_from fits_a) short is_code =
-      fitting own a (int ty a) (cross ty own ++ narrow own) code short (cast_is_plain ty own)
-        is_code λ s in_t0. cast_result ty own a s short_from short fits_a in_t0
+      fitting {locals = locals} own a (int ty a) (cross ty own ++ narrow own) code short
+        (cast_is_plain ty own) is_code
+        λ s in_t0. cast_result ty own a s short_from short fits_a in_t0
 
   truncates : Converts convert truncated_value
   truncates _ _ _ _ code (is_ptr _ _ _ _) _ never = absurd (none-ne-some code never)
   truncates locals own _ _ code (is_bool b) short is_code =
       inr (from_bool locals own b code short is_code)
   truncates locals own _ _ code (is_int {ty} a short_from fits_a) short is_code = inr (
-      wrapping_to own a (int ty a) (cross ty own ++ narrow own) code short (cast_is_plain ty own)
-        is_code λ s in_t0. cast_result ty own a s short_from short fits_a in_t0)
+      wrapping_to {locals = locals} own a (int ty a) (cross ty own ++ narrow own) code short
+        (cast_is_plain ty own) is_code
+        λ s in_t0. cast_result ty own a s short_from short fits_a in_t0)
 
   saturates : Converts convert_saturating saturated_value
   saturates _ _ _ _ code (is_ptr _ _ _ _) _ never = absurd (none-ne-some code never)
   saturates locals own _ _ code (is_bool b) short is_code = inl refl
   saturates locals own _ _ code (is_int {ty} a short_from fits_a) short is_code = inr (
-      becomes (int ty a) (int own (clamp own a)) (an_int own)
+      becomes {locals = locals} (int ty a) (int own (clamp own a)) (an_int own)
         (unextend ty ++ (extend (is_signed ty) T2 T0 ∷ Code.clamp own (is_signed ty))) code _ refl
         (is_int _ short (clamp_fits own a short)) (Saturated.cast_is_plain ty own) is_code
         λ s in_t0. cast_saturated ty short_from a fits_a s in_t0 own short)
@@ -942,7 +959,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
           one_operand ty source kind locals first others code
             (λ found. bind (bind found (unary_value op)) (gives_in (unary_mode op))) refl is
             (operated_alone op kind others is_others) last known is_first
-            λ v is_a. alone op kind v others is_a is_others
+            λ v is_a. alone {locals = locals} op kind v others is_a is_others
   computes_rvalue (cast from to source) locals code known is_code =
       casts_operand convert cast_value converts_ints exactly from to source locals code known
         is_code

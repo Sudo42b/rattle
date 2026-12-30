@@ -11,7 +11,7 @@ from Rattle.riscv_refinement.specs.Code use
     AreSound, Scalar, Shapes, code_body, frame_size, homes_of, leave, store_parameters
 from Rattle.riscv_refinement.specs.Convention use word_register
 from Rattle.riscv_refinement.specs.Lemmas.Arguments use stores_arguments
-from Rattle.riscv_refinement.specs.Lemmas.Bodies use AreKnown, words
+from Rattle.riscv_refinement.specs.Lemmas.Bodies use AreKnown, keeps
 from Rattle.riscv_refinement.specs.Lemmas.Homes use has_home
 from Rattle.riscv_refinement.specs.Lemmas.Places use AreTyped, At, IsHead, IsLoad, Waits, at_end
 from Rattle.riscv_refinement.specs.Lemmas.Runs use
@@ -179,7 +179,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
             shapes size image over next Public start low top tree here s)
           (value : Value)
         → IsA Public at.kind value
-        → (now : Core) → InFrame homes start low top (words at.at.locals) now
+        → (now : Core) → InFrame homes start low top (keeps context.declarations at.at.locals) now
         → read T0 now ≡ word_of value
         → Goes
             (finish_with context (local_types f) at.at.locals at.target value >>= at.at.next)
@@ -199,7 +199,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
         → At context (local_types f) shapes size image over next then targets rest
         → AreTyped Public context (local_types f) locals
         → HasRest image over there rest
-        → InFrame homes start low top (words locals) now
+        → InFrame homes start low top (keeps context.declarations locals) now
         → Goes (then (normally locals)) there now
     runs_from {locals = locals} {there = there} {now = now} have falls place =
         (ways_on context has_words none_is (local_types f) have shapes sound size is_low
@@ -264,9 +264,10 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
             run_body context (local_types f) f.body (get_elem? arguments) >>= next in
           enters_frame (store_parameters homes 0 (length f.parameters) ++ body) has
             λ s more frame same.
-              stores_arguments {is_low = is_low} {Goal = Finishes image over whole} room arguments
-                are_few have_homes in_registers known (length f.parameters) 0 body (λ _. none)
-                (omega only same_count) (λ _ never. absurd (omega only never)) same more frame
+              stores_arguments {is_low = is_low} {Goal = Finishes image over whole}
+                context.declarations room arguments are_few have_homes in_registers known
+                (length f.parameters) 0 body (λ _. none) (omega only same_count)
+                (λ _ never. absurd (omega only never)) same more frame
                 λ there last at_body stored.
                   runs_body context has_words none_is (local_types f) have shapes sound size is_low
                     {Goal = Finishes image over} (λ _ _. inl refl) room next

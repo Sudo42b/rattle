@@ -17,7 +17,7 @@ are_near types frame is local home found =
     let each =
       (are_homes natural types).each local home
         (subst (λ them. get_elem? them local ≡ some home) is.are_homes found) in
-    omega only (each.1, is.is_size, is.is_small)
+    omega only (each.1, each.2, is.is_size, is.is_small)
 
 -- Every scalar's home is one word.
 pub one_word : (ty : Ty) → home_bytes (natural.bytes ty) ≡ 8

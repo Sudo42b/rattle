@@ -11,16 +11,18 @@ from Rattle.riscv_refinement.specs.Convention use
     HasArgument, HasArguments, Holds, Passing, Signature, Taken, after_argument, after_arguments,
     direct_passing, in_word, slot_word, stack_slot, type_of, widened, word_bytes, word_passing,
     word_register, word_slot
-from Rattle.riscv_refinement.specs.Lemmas.Bodies use AreKnown, words
+from Rattle.riscv_refinement.specs.Lemmas.Bodies use AreKnown, keeps, kept_of, kept_word
 from Rattle.riscv_refinement.specs.Lemmas.Encodings use held_public, held_word
 from Rattle.riscv_refinement.specs.Lemmas.Runs use
-    HasRest, HasRoom, InFrame, Runs, stores_home, with_word
+    HasRest, HasRoom, InFrame, Kept, Runs, a_word, stores_home, with_kept
 from Rattle.riscv_refinement.specs.Lemmas.Values use
     AnyProvenance, HasPublic, IsA, is_bool, is_int, is_ptr, type_of_scalar, word_fits
 from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, word_of
 from RattleFunction.Agreement use Encodes, IsPublic
 from RattleFunction.Processor use Image, Setting
 from RattleLanguage.Bytes use range
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
 from RattleLanguage.Syntax use IntTy, i128, u128
 from RattleLanguage.Target use bits64, little_endian
 from RattleLanguage.Types use Concrete, Declarations
@@ -30,7 +32,7 @@ from native.Bool use eqb, ltb
 from native.List use get_elem?, get_or, length
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], map, ◌++◌, ◌∷◌
-from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Option use Option, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ## Every covered value goes in one word
@@ -196,17 +198,12 @@ found_within (_ ∷ _) zero _ _ = omega
 found_within (_ ∷ rest) (suc index) value found =
     let less = found_within rest index value found in omega only less
 
-word_within :
-    (list : List Value) (index n : ℕ) → words (get_elem? list) index ≡ some n → index < length list
-word_within list index n is_word = by_value (get_elem? list index) refl is_word
-  where
-    by_value : (found : Option Value)
-        → get_elem? list index ≡ found
-        → (elim found as (λ _. Option ℕ) [ some value ↦ some (word_of value) | none ↦ none ])
-          ≡ some n
-        → index < length list
-    by_value (some value) is _ = found_within list index value is
-    by_value none _ never = absurd (none-ne-some n never)
+kept_within : (declarations : Declarations) (list : List Value) (index : ℕ) (it : Kept)
+    → keeps declarations (get_elem? list) index ≡ some it
+    → index < length list
+kept_within declarations list index it is_kept =
+    let (value, is, _) = bind_found (get_elem? list index) (kept_of declarations) is_kept in
+    found_within list index value is
 
 pub found_or : (homes : List ℕ) (index home : ℕ)
     → get_elem? homes index ≡ some home
@@ -218,7 +215,8 @@ found_or (_ ∷ rest) (suc index) home is = found_or rest index home is
 mod _ {image : Image} {over : ℕ}
     {is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47}
     {Goal : ℕ → Core → Type 0} {start : Core} {homes : List ℕ} {size low top : ℕ}
-    (room : HasRoom homes size low top) (arguments : List Value) (are_few : length arguments ≤ 8)
+    (declarations : Declarations) (room : HasRoom homes size low top) (arguments : List Value)
+    (are_few : length arguments ≤ 8)
     (have_homes : (local : ℕ)
       → local < length arguments
       → (home : ℕ) × (get_elem? homes local ≡ some home))
@@ -227,35 +225,35 @@ mod _ {image : Image} {over : ℕ}
       → read (word_register local) start ≡ word_of value)
     {Public : Provenance → Type 0} (known : AreKnown Public (get_elem? arguments)) where
   pub stores_arguments :
-      (left index : ℕ) (rest : List Instruction) (word : ℕ → Option ℕ) {here : ℕ} {s : Core}
+      (left index : ℕ) (rest : List Instruction) (kept : ℕ → Option Kept) {here : ℕ} {s : Core}
       → index + left ≡ length arguments
-      → ((local : ℕ) → local < index → word local ≡ words (get_elem? arguments) local)
+      → ((local : ℕ) → local < index → kept local ≡ keeps declarations (get_elem? arguments) local)
       → ((r : ℕ) → r < 8 → read (word_register r) s ≡ read (word_register r) start)
       → HasRest image over here (store_parameters homes index left ++ rest)
-      → InFrame homes start low top word s
+      → InFrame homes start low top kept s
       → ((there : ℕ) (last : Core)
           → HasRest image over there rest
-          → InFrame homes start low top (words (get_elem? arguments)) last
+          → InFrame homes start low top (keeps declarations (get_elem? arguments)) last
           → Runs image (range low (top - low)) Goal there last)
       → Runs image (range low (top - low)) Goal here s
-  stores_arguments zero index rest word {here} {s} is_end stored _ has frame next =
+  stores_arguments zero index rest kept {here} {s} is_end stored _ has frame next =
       next here s has (record {
         has_sp = frame.has_sp;
-        has_homes = λ local n is_word.
-            let less = word_within arguments local n is_word in
-            frame.has_homes local n (stored local (omega only (less, is_end)) ∙ is_word);
+        has_homes = λ local it is_kept.
+            let less = kept_within declarations arguments local it is_kept in
+            frame.has_homes local it (stored local (omega only (less, is_end)) ∙ is_kept);
         keeps_bytes = frame.keeps_bytes;
         keeps_registers = frame.keeps_registers;
         are_bytes = frame.are_bytes;
       })
-  stores_arguments (suc left) index rest word {here} {s} is_end stored same has frame next =
+  stores_arguments (suc left) index rest kept {here} {s} is_end stored same has frame next =
       stores_home {is_low = is_low} room (word_register index) index (get_or homes index 0) is_home
         (subst (λ n. n < 2 ^ 64) (sym in_place) (word_fits is.0 at.0 is.1)) has frame
-        λ last more kept others.
+        λ last more now others.
           stores_arguments left (index + 1) rest
-            (with_word word index (read (word_register index) s)) (omega only is_end)
+            (with_kept kept index (a_word (read (word_register index) s))) (omega only is_end)
             (λ local less. by_local local (eqb local index) refl less)
-            (λ r small. others (word_register r) ∙ same r small) more kept next
+            (λ r small. others (word_register r) ∙ same r small) more now next
     where
       is_home : get_elem? homes index ≡ some (get_or homes index 0)
       is_home =
@@ -274,17 +272,11 @@ mod _ {image : Image} {over : ℕ}
       by_local : (local : ℕ) (test : Bool)
           → eqb local index ≡ test
           → local < index + 1
-          → cond test (some (read (word_register index) s)) (word local)
-            ≡ words (get_elem? arguments) local
+          → cond test (some (a_word (read (word_register index) s))) (kept local)
+            ≡ keeps declarations (get_elem? arguments) local
       by_local local true equal _ =
           let is_same : index ≡ local = grind_qf only equal in
-          ap some in_place
-          ∙ sym (
-              ap
-                (λ (found : Option Value). elim found as (λ _. Option ℕ) [
-                  | some value ↦ some (word_of value)
-                  | none ↦ none
-                ])
-                at.1)
-          ∙ ap (words (get_elem? arguments)) is_same
+          ap (λ n. some (a_word n)) in_place
+          ∙ sym (ap (λ found. bind found (kept_of declarations)) at.1 ∙ kept_word declarations is.1)
+          ∙ ap (keeps declarations (get_elem? arguments)) is_same
       by_local local false differs less = stored local (grind_qf only (differs, less))

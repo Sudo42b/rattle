@@ -10,7 +10,7 @@ from Rattle.riscv_assembler.specs.Instructions use
     Addiw, Div, Divw, Instruction, Multiply, OpImm, Reg, RegWord, Register, Rem, Remw, Shift
 from Rattle.riscv_assembler.specs.Machine use CanExecute, Core, access_of, destination, execute
 from Rattle.riscv_refinement.specs.Lemmas.Runs use
-    HasRest, HasRoom, InFrame, Runs, StaysIn, goes_on, is_scratch, sets
+    HasRest, HasRoom, InFrame, Kept, Runs, StaysIn, goes_on, is_scratch, sets
 from RattleFunction.Processor use Image
 from RattleLanguage.Bytes use Range, range
 from SailRV64.Bits use add_bits
@@ -46,17 +46,17 @@ abbrev pub finish : List Instruction → Core → Core
 finish [] s = s
 finish (i ∷ rest) s = finish rest (execute i 0 s)
 
-mod _ {homes : List ℕ} {start : Core} {low top : ℕ} {word : ℕ → Option ℕ} where
+mod _ {homes : List ℕ} {start : Core} {low top : ℕ} {kept : ℕ → Option Kept} where
   record IsPlain (mine : Range) (i : Instruction) (here : ℕ) (s : Core) : Type 0 where
     can : CanExecute i here s
     goes_on : destination i here s ≡ add_bits 64 here 4
     stays : StaysIn mine (access_of i s)
     is_same : execute i here s ≡ execute i 0 s
-    frame : InFrame homes start low top word (execute i here s)
+    frame : InFrame homes start low top kept (execute i here s)
 
   plain : (mine : Range) (i : Instruction) (here : ℕ) (s : Core)
       → is_plain i ≡ true
-      → InFrame homes start low top word s
+      → InFrame homes start low top kept s
       → IsPlain mine i here s
   plain mine (OpImm _ d _ _) here s is frame = record {
     can = tt;
@@ -133,14 +133,14 @@ mod _ {homes : List ℕ} {start : Core} {low top : ℕ} {word : ℕ → Option �
 mod _ {image : Image} {over : ℕ}
     {is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47}
     {Goal : ℕ → Core → Type 0} {start : Core} {homes : List ℕ} {size low top : ℕ}
-    (room : HasRoom homes size low top) {word : ℕ → Option ℕ} where
+    (room : HasRoom homes size low top) {kept : ℕ → Option Kept} where
   pub runs_straight : (code rest : List Instruction) {here : ℕ} {s : Core}
       → are_plain code ≡ true
       → HasRest image over here (code ++ rest)
-      → InFrame homes start low top word s
+      → InFrame homes start low top kept s
       → ((there : ℕ)
           → HasRest image over there rest
-          → InFrame homes start low top word (finish code s)
+          → InFrame homes start low top kept (finish code s)
           → Runs image (range low (top - low)) Goal there (finish code s))
       → Runs image (range low (top - low)) Goal here s
   runs_straight [] rest _ has frame next = next _ has frame
@@ -149,4 +149,4 @@ mod _ {image : Image} {over : ℕ}
       goes_on image (range low (top - low)) is_low i (code ++ rest) has it.can it.goes_on it.stays
         λ more. subst (Runs image (range low (top - low)) Goal (here + 4)) (sym it.is_same) (
           runs_straight code rest (grind_qf only are) more
-            (subst (InFrame homes start low top word) it.is_same it.frame) next)
+            (subst (InFrame homes start low top kept) it.is_same it.frame) next)

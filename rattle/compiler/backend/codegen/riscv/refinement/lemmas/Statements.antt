@@ -17,14 +17,16 @@ from Rattle.riscv_refinement.specs.Code use
     scalar_of, store_home, width_of
 from Rattle.riscv_refinement.specs.Convention use widened
 from Rattle.riscv_refinement.specs.Lemmas.Bodies use
-    AreKnown, IsComputed, IsLoaded, computes_rvalue, loads_operand, run_covered, words, words_after
+    AreKnown, IsComputed, IsLoaded, computes_rvalue, keeps, keeps_after, kept_word, loads_operand,
+    run_covered
 from Rattle.riscv_refinement.specs.Lemmas.Contents use IsMoved, is_moved, layout_for
 from Rattle.riscv_refinement.specs.Lemmas.Jumps use drop-past, goes_back, jumps, passes_unless
 from Rattle.riscv_refinement.specs.Lemmas.Places use
     AreBelow, AreTyped, At, IsHead, IsLoad, Waits, are_below, at_end, in_block, in_loop, iteration,
     opened, round, still_below, then_body, then_jump
 from Rattle.riscv_refinement.specs.Lemmas.Runs use
-    HasRest, HasRoom, InFrame, Runs, RunsOn, ends, loads_constant, starts, stores_home, with_word
+    HasRest, HasRoom, InFrame, Runs, RunsOn, a_word, ends, loads_constant, starts, stores_home,
+    with_kept
 from Rattle.riscv_refinement.specs.Lemmas.Trees use HaveCode, is_a
 from Rattle.riscv_refinement.specs.Lemmas.Values use
     HasPublic, IsA, carried, constant_word, is_bool, is_int, is_ptr, public_of, typed, word_fits
@@ -183,7 +185,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
   Works tree = Runs image (range low (top - low)) (Goal tree)
 
   abbrev pub In : Locals → Core → Type 0
-  In locals = InFrame homes start low top (words locals)
+  In locals = InFrame homes start low top (keeps context.declarations locals)
 
   -- Every way on, with this code after it
   pub record After (next : Flow → Tree (Op ⊕ Call) Value) (targets : List ℕ)
@@ -585,8 +587,13 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
                   has_rest
                   (subst (λ them. InFrame homes start low top them stored)
                     (λ i local.
-                      (ap (λ n. with_word (words locals) target n local) in_t0
-                          ∙ sym (words_after locals target value local))
+                      (ap
+                            (λ n.
+                              with_kept (keeps context.declarations locals) target (a_word n) local)
+                            in_t0
+                          ∙ sym (
+                              keeps_after context.declarations locals target value
+                                (a_word (word_of value)) local (kept_word context.declarations is)))
                         i)
                     still))
 

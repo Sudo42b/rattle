@@ -11,7 +11,7 @@ from Rattle.riscv_assembler.specs.Instructions use Instruction, Load, Store, T0,
 from Rattle.riscv_assembler.specs.Machine use Core, read
 from Rattle.riscv_refinement.specs.Code use
     Scalar, Shapes, back_by, code_body, has_zeros, homes_of, jump, moved_bytes, store_home, width_of
-from Rattle.riscv_refinement.specs.Lemmas.Bodies use words
+from Rattle.riscv_refinement.specs.Lemmas.Bodies use keeps
 from Rattle.riscv_refinement.specs.Lemmas.Contents use layout_for
 from Rattle.riscv_refinement.specs.Lemmas.Runs use HasRest, InFrame
 from Rattle.riscv_refinement.specs.Lemmas.Values use CanCarry, HasPublic, IsA
@@ -136,7 +136,8 @@ mod _ (context : Context) (types : List Ty) where
       pub locals : Locals
       pub are_typed : AreTyped Public context types locals
       pub is_here : HasRest image over here (back_by (length inside) ∷ rest)
-      pub has_frame : InFrame (homes_of shapes types) start low top (words locals) s
+      pub has_frame :
+          InFrame (homes_of shapes types) start low top (keeps context.declarations locals) s
       pub is_tree : tree ≡ step (iterate (iteration body) locals >>= next)
 
     -- What a run through the function's code has in common wherever it stops
@@ -149,7 +150,8 @@ mod _ (context : Context) (types : List Ty) where
       pub locals : Locals
       pub are_typed : AreTyped Public context types locals
       pub is_here : HasRest image over here (code ++ rest)
-      pub has_frame : InFrame (homes_of shapes types) start low top (words locals) s
+      pub has_frame :
+          InFrame (homes_of shapes types) start low top (keeps context.declarations locals) s
 
     mod _ (Public : Provenance → Type 0) (start : Core) (low top : ℕ)
         (tree : Tree (Op ⊕ Call) Value) (here : ℕ) (s : Core) where
