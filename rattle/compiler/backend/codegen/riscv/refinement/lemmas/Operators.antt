@@ -11,8 +11,10 @@ from Rattle.riscv_assembler.specs.Instructions use
 from Rattle.riscv_assembler.specs.Machine use
     CanExecute, Core, access_of, destination, execute, read, set
 from Rattle.riscv_refinement.specs.Code use
-    add_exactly, choose, div_exactly, divide, flip, leave_rest, less, mask_amount, mul_exactly,
-    narrow, operate, rotate, shift_down, sub_exactly
+    add_exactly, choose, deposit, div_exactly, divide, extract, flip, leave_rest, less, mask_amount,
+    mul_exactly, narrow, operate, rotate, shift_down, sub_exactly
+from Rattle.riscv_refinement.specs.Lemmas.Packing use
+    deposit_is_plain, deposited_result, extract_is_plain, extracted_result
 from Rattle.riscv_refinement.specs.Lemmas.Results use
     divide_is_plain, least_result, left_result, most_result, nand_result, narrow_is_plain,
     order_result, quotient_result, rest_is_plain, rest_result, right_is_plain, right_result
@@ -29,15 +31,16 @@ from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, wide, word_of
 from RattleFunction.Processor use Image
 from RattleIntegers.Integer use
     eqb_ℤ, floor_div, leb_ℤ, ltb_ℤ, modulo, neg_ℤ, negsuc, pos, ℤ, ◌%ℤ◌, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌/ℤ◌
+from RattleLanguage.Bits use deposited, extracted
 from RattleLanguage.Bytes use range
 from RattleLanguage.Operators use
     bitwise, clamp, int_binary, int_result, is_shift, ordering, quotient, rotated, shift, wrap
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLanguage.Proofs.Value use to_bits-from_bits, to_bits-lt
 from RattleLanguage.Syntax use
-    BinaryOp, IntTy, Mode, add, any_nan, bit_and, bit_nand, bit_or, bit_xor, div, eq, ge, gt, i128,
-    i16, i32, i64, i8, le, lt, max, min, mul, ne, rem, rotate_left, rotate_right, saturating, shl,
-    shr, strict, sub, three_way, u128, u16, u32, u64, u8, wrapping
+    BinaryOp, IntTy, Mode, add, any_nan, bit_and, bit_deposit, bit_extract, bit_nand, bit_or,
+    bit_xor, div, eq, ge, gt, i128, i16, i32, i64, i8, le, lt, max, min, mul, ne, rem, rotate_left,
+    rotate_right, saturating, shl, shr, strict, sub, three_way, u128, u16, u32, u64, u8, wrapping
 from RattleLanguage.Value use Value, bool, fits, int, is_signed, to_bits, width
 from SailRV64.Bits use add_bits, shift_left, shift_right, shift_right_arith, sign_extend, sub_bits
 from SailRV64.Execute use iop_value, mul_value, rop_value, sop_value
@@ -510,6 +513,18 @@ mod _ {image : Image} {over : ℕ}
         straight (less own T2 T0 T1 ∷ choose) rest value refl (coded rest is has) frame
           (most_result own short a fits_a s loaded.0 b fits_b loaded.1
             ∙ ap word_of (some-injective (int own (cond (ltb_ℤ a b) b a)) value found))
+          next
+    operates bit_deposit value code rest {s = s} is found has frame loaded next =
+        straight (deposit own) rest value (deposit_is_plain own) (coded rest is has) frame
+          (deposited_result own short a b s loaded.0 loaded.1
+            ∙ ap word_of
+                (some-injective (int own (bitwise (deposited (width own)) own a b)) value found))
+          next
+    operates bit_extract value code rest {s = s} is found has frame loaded next =
+        straight (extract own) rest value (extract_is_plain own) (coded rest is has) frame
+          (extracted_result own short a b s loaded.0 loaded.1
+            ∙ ap word_of
+                (some-injective (int own (bitwise (extracted (width own)) own a b)) value found))
           next
     operates bit_nand value code rest {s = s} is found has frame loaded next =
         straight (Reg And T0 T0 T1 ∷ flip ∷ narrow own) rest value (narrow_is_plain own)

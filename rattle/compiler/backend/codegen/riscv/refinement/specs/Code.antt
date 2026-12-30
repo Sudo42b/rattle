@@ -21,22 +21,22 @@
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Rattle.riscv_assembler.specs.Instructions use
-    A0, Add, Addi, Addiw, And, Andi, Bits64, Bne, Branch, Div, Divw, Instruction, Jal, Jalr, Load,
-    Mul, Mulh, Mulhu, Multiply, OpImm, Or, Ra, Reg, RegWord, Register, Rem, Remw, Shift, Sll, Slli,
-    Slt, Sltiu, Sltu, Sp, Sra, Srai, Srl, Srli, Srlw, Store, Sub, T0, T1, T2, T3, T4, Xor, Xori,
-    Zero
+    A0, A1, A2, Add, Addi, Addiw, And, Andi, Bits64, Bne, Branch, Div, Divw, Instruction, Jal, Jalr,
+    Load, Mul, Mulh, Mulhu, Multiply, OpImm, Or, Ra, Reg, RegWord, Register, Rem, Remw, Shift, Sll,
+    Slli, Slt, Sltiu, Sltu, Sp, Sra, Srai, Srl, Srli, Srlw, Store, Sub, T0, T1, T2, T3, T4, T5, T6,
+    Xor, Xori, Zero
 from Rattle.riscv_refinement.specs.Convention use widened, word_register
 from RattleDenotation.Tables use builds_tables
 from RattleIeee.Float use Format
 from RattleLanguage.Options use all, bind, only_if
 from RattleLanguage.Syntax use
     Arms, BinaryOp, Body, Function, Generics, IntTy, Local, Operand, Rvalue, Statement, Ty, UnaryOp,
-    abs, add, arm, assign, binary, bit_and, bit_nand, bit_or, bit_xor, block, cast, constant, copy,
-    count_ones, div, eq, exit, float, ge, gt, i128, i16, i32, i64, i8, int, isize, le,
-    leading_zeros, local_types, loop, lt, max, maybe_nan, min, mul, ne, neg, operand, otherwise,
-    rem, return, reverse_bits, rotate_left, rotate_right, saturating, saturating_cast, shl, shr,
-    skip, strict, sub, swap_bytes, switch, three_way, trailing_zeros, truncating_cast, u128, u16,
-    u32, u64, u8, unary, unreachable, usize, wrapping, ◌⨾◌
+    abs, add, arm, assign, binary, bit_and, bit_deposit, bit_extract, bit_nand, bit_or, bit_xor,
+    block, cast, constant, copy, count_ones, div, eq, exit, float, ge, gt, i128, i16, i32, i64, i8,
+    int, isize, le, leading_zeros, local_types, loop, lt, max, maybe_nan, min, mul, ne, neg,
+    operand, otherwise, rem, return, reverse_bits, rotate_left, rotate_right, saturating,
+    saturating_cast, shl, shr, skip, strict, sub, swap_bytes, switch, three_way, trailing_zeros,
+    truncating_cast, u128, u16, u32, u64, u8, unary, unreachable, usize, wrapping, ◌⨾◌
 from RattleLanguage.Types use scalar
 from RattleLanguage.Value use is_signed, width
 from RattleTables.Requests use Needs
@@ -210,6 +210,55 @@ rotate ty = [ Shift Slli T0 T0 (64 - width ty), Shift Srli T0 T0 (64 - width ty)
     Reg Srl T2 T0 T1, Shift Slli T0 T0 1, OpImm Xori T1 T1 (width ty - 1), Reg Sll T0 T0 T1,
     Reg Add T0 T0 T2 ]
 
+-- The gaps are the zeros of the mask in `t1`, each counted at the next place. A register gets the
+-- parity of the gaps at each place and below, which is the lowest digit of their number.
+abbrev pub find_gaps : IntTy → List Instruction
+find_gaps ty = [ Shift Slli T1 T1 (64 - width ty), Shift Srli T1 T1 (64 - width ty),
+    OpImm Xori T3 T1 4095, Shift Slli T3 T3 1 ]
+
+abbrev pub widen : (at : Register) (by : ℕ) → List Instruction
+widen at by = [ Shift Slli T2 at by, Reg Xor at at T2 ]
+
+abbrev pub find_digit : (at : Register) → List Instruction
+find_digit at =
+    [ Shift Slli T2 T3 1, Reg Xor at T3 T2 ]
+    ++ (widen at 2 ++ (widen at 4 ++ (widen at 8 ++ (widen at 16 ++ widen at 32))))
+
+-- Keeps every second gap, so the next digit is the parity again.
+abbrev pub thin_gaps : (at : Register) → List Instruction
+thin_gaps at = [ Reg And T2 T3 at, Reg Xor T3 T3 T2 ]
+
+abbrev pub next_digit : (at : Register) → List Instruction
+next_digit at = find_digit at ++ thin_gaps at
+
+-- Moves the bits down whose digit is 1.
+abbrev pub sink : (by : ℕ) → List Instruction
+sink by = [ Reg And T2 T0 T4, Reg Xor T0 T0 T2, Shift Srli T2 T2 by, Reg Or T0 T0 T2 ]
+
+abbrev pub pack : (by : ℕ) → List Instruction
+pack by = next_digit T4 ++ sink by
+
+-- Each bit under the mask moves down by the number of gaps below it.
+abbrev pub pack_all : List Instruction
+pack_all = pack 1 ++ (pack 2 ++ (pack 4 ++ (pack 8 ++ (pack 16 ++ pack 32))))
+
+abbrev pub extract : IntTy → List Instruction
+extract ty = find_gaps ty ++ (Reg And T0 T0 T1 ∷ (pack_all ++ narrow ty))
+
+-- Moves bits up to the places whose digit is 1.
+abbrev pub lift : (by : ℕ) (at : Register) → List Instruction
+lift by at = [ Shift Slli T2 T0 by, Reg Xor T2 T2 T0, Reg And T2 T2 at, Reg Xor T0 T0 T2 ]
+
+abbrev pub spread : (by : ℕ) (at : Register) (inner : List Instruction) → List Instruction
+spread by at inner = next_digit at ++ (inner ++ lift by at)
+
+-- The moves of `pack_all` backwards. The digits are found from the lowest and used from the highest.
+abbrev pub spread_all : List Instruction
+spread_all = spread 1 T4 (spread 2 T5 (spread 4 T6 (spread 8 A0 (spread 16 A1 (spread 32 A2 [])))))
+
+abbrev pub deposit : IntTy → List Instruction
+deposit ty = find_gaps ty ++ (spread_all ++ (Reg And T0 T0 T1 ∷ narrow ty))
+
 abbrev pub operate : BinaryOp → IntTy → Code
 operate (add saturating) ty =
     some (unextend ty ++ (add_exactly (is_signed ty) ++ clamp ty (is_signed ty)))
@@ -248,6 +297,8 @@ operate gt ty = some [ less ty T0 T1 T0 ]
 operate le ty = some [ less ty T0 T1 T0, OpImm Xori T0 T0 1 ]
 operate ge ty = some [ less ty T0 T0 T1, OpImm Xori T0 T0 1 ]
 operate three_way ty = some [ less ty T2 T0 T1, less ty T0 T1 T0, Reg Sub T0 T0 T2 ]
+operate bit_deposit ty = some (deposit ty)
+operate bit_extract ty = some (extract ty)
 operate _ _ = Never
 
 -- A `bool` has the word of the `u8` 0 or 1, and all but one operator give the same for both.

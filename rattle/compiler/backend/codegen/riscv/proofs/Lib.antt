@@ -417,6 +417,80 @@ counting-count-returns known = elim known.match-op.branch [
   | inr (inr way) ↦ rw way.in-TrailingZeros.is way.count_trailing.ensures.value
 ]
 
+pub packing-find_gaps-returns : goal.packing-find_gaps-returns-goal
+packing-find_gaps-returns known =
+    let is_unused : known.saturating_sub-unused.result ≡ 64 - width (int_ty_of known.args.own) =
+      known.saturating_sub-unused.ensures.value ∙ ap (λ n. 64 - n) known.width.ensures.value in
+    let code =
+      both
+        (both (both known.emit.ensures.value known.emit-2.ensures.value) known.emit-3.ensures.value)
+        known.emit-4.ensures.value in
+    rw is_unused at code
+
+pub packing-widen-returns : goal.packing-widen-returns-goal
+packing-widen-returns known = both known.emit.ensures.value known.emit-2.ensures.value
+
+pub packing-find_digit-returns : goal.packing-find_digit-returns-goal
+packing-find_digit-returns known = both (both known.emit.ensures.value known.emit-2.ensures.value) (
+    both known.widen.ensures.value (
+      both known.widen-2.ensures.value (
+        both known.widen-3.ensures.value
+          (both known.widen-4.ensures.value known.widen-5.ensures.value))))
+
+pub packing-next_digit-returns : goal.packing-next_digit-returns-goal
+packing-next_digit-returns known =
+    both known.find_digit.ensures.value (both known.emit.ensures.value known.emit-2.ensures.value)
+
+pub packing-pack-returns : goal.packing-pack-returns-goal
+packing-pack-returns known = both known.next_digit.ensures.value (
+    both
+      (both (both known.emit.ensures.value known.emit-2.ensures.value) known.emit-3.ensures.value)
+      known.emit-4.ensures.value)
+
+pub packing-extract-returns : goal.packing-extract-returns-goal
+packing-extract-returns known =
+    let moves = both known.pack.ensures.value (
+      both known.pack-2.ensures.value (
+        both known.pack-3.ensures.value (
+          both known.pack-4.ensures.value
+            (both known.pack-5.ensures.value known.pack-6.ensures.value)))) in
+    both known.find_gaps.ensures.value
+      (both known.emit.ensures.value (both moves known.narrow.ensures.value))
+
+pub packing-lift-returns : goal.packing-lift-returns-goal
+packing-lift-returns known =
+    both
+      (both (both known.emit.ensures.value known.emit-2.ensures.value) known.emit-3.ensures.value)
+      known.emit-4.ensures.value
+
+pub packing-deposit-returns : goal.packing-deposit-returns-goal
+packing-deposit-returns known =
+    let moves = both known.next_digit.ensures.value (
+      both
+        (both known.next_digit-2.ensures.value (
+          both
+            (both known.next_digit-3.ensures.value (
+              both
+                (both known.next_digit-4.ensures.value (
+                  both
+                    (both known.next_digit-5.ensures.value (
+                      both
+                        (both known.next_digit-6.ensures.value
+                          (both (nothing _ _ refl) known.lift.ensures.value))
+                        known.lift-2.ensures.value))
+                    known.lift-3.ensures.value))
+                known.lift-4.ensures.value))
+            known.lift-5.ensures.value))
+        known.lift-6.ensures.value) in
+    both known.find_gaps.ensures.value
+      (both moves (both known.emit.ensures.value known.narrow.ensures.value))
+
+pub packing-pack_or_spread-returns : goal.packing-pack_or_spread-returns-goal
+packing-pack_or_spread-returns known = elim known.match-op.branch [
+  | inl way ↦ rw way.in-BitExtract.is way.extract.ensures.value
+  | inr way ↦ rw way.in-BitDeposit.is way.deposit.ensures.value
+]
+
 pub reversing-swap_halves-returns : goal.reversing-swap_halves-returns-goal
 reversing-swap_halves-returns known = both known.load_mask.ensures.value (
     both

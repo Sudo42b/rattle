@@ -39,7 +39,8 @@ from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ## Places
 
-next_bit : (n unit : ℕ) → 0 < unit → cond (eqb (n / unit % 2) 1) unit 0 + n % unit ≡ n % (unit * 2)
+pub next_bit :
+    (n unit : ℕ) → 0 < unit → cond (eqb (n / unit % 2) 1) unit 0 + n % unit ≡ n % (unit * 2)
 next_bit n unit is_positive = grind_qf (div-div-eq-div-mul n unit 2,
     ap (λ it. unit * it) (div-add-mod (n / unit) 2), div-add-mod n unit, div-add-mod n (unit * 2))
 

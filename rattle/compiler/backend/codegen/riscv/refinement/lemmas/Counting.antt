@@ -155,7 +155,7 @@ no_more total (suc more) test none =
     ∙ ap₂ (λ b rest. cond b 1 0 + rest) (none (total + more) omega) (no_more total more test none)
     ∙ omega only
 
-others : (total : ℕ) (test : ℕ → Bool)
+pub others : (total : ℕ) (test : ℕ → Bool)
     → count_places total (λ place. not (test place)) + count_places total test ≡ total
 others zero _ = refl
 others (suc total) test = grind_qf only (others total test)

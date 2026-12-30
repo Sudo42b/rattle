@@ -1,0 +1,571 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- To pack the bits under a mask, each one moves down by the number of the mask's zeros below it. To
+-- spread them, it moves up again. All bits whose number has a 1 at some place move together, so six
+-- moves are enough.
+
+use Prim.Native.Nat as N
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.riscv_refinement.specs.Lemmas.Counting use few, others
+from Rattle.riscv_refinement.specs.Lemmas.Rotations use from_own_bits, next_bit
+from RattleLanguage.Bits use bit_at, count_places, deposited, extracted
+from SailRV64.Bits use shift_left, shift_right
+use native.Bits
+from native.Bits use test_bit, test_bit_def
+from native.Bool use eqb, leb, ltb
+from native.Decide use dec_lt
+use native.Nat
+from native.Nat use div-add-mod, div-div-eq-div-mul, mod-eq_of_lt, pow-suc
+from std.Bool use Bool, beq, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Parities
+
+abbrev differ : (a b : Bool) → Bool
+differ a b = not (beq a b)
+
+abbrev odd : (n : ℕ) → Bool
+odd n = eqb (n % 2) 1
+
+-- The parity of the bits at a place and below, `size` of them at most
+abbrev window : (bit : ℕ → Bool) (size place : ℕ) → Bool
+window _ zero _ = false
+window bit (suc _) zero = bit zero
+window bit (suc size) (suc place) = differ (bit (suc place)) (window bit size place)
+
+joins : (bit : ℕ → Bool) (low high place : ℕ)
+    → window bit (low + high) place
+      ≡ differ (window bit low place) (leb low place && window bit high (place - low))
+joins bit zero high place =
+    ap (λ n. window bit n place) {y = high} (omega only)
+    ∙ ap (window bit high) {y = place - 0} (omega only)
+    ∙ grind_qf only
+joins bit (suc low) high zero =
+    ap (λ n. window bit n 0) {y = suc (low + high)} (omega only) ∙ grind_qf only
+joins bit (suc low) high (suc place) =
+    ap (λ n. window bit n (suc place)) {y = suc (low + high)} (omega only)
+    ∙ ap (differ (bit (suc place))) (joins bit low high place)
+    ∙ ap
+        (λ n.
+          differ (bit (suc place))
+            (differ (window bit low place) (leb low place && window bit high n)))
+        {y = suc place - suc low} (omega only)
+    ∙ grind_qf only
+
+one_more : (top : Bool) (count : ℕ) → differ top (odd count) ≡ odd (cond top 1 0 + count)
+one_more true count = grind_qf only
+one_more false count = grind_qf only
+
+whole_window : (bit : ℕ → Bool) (size place : ℕ)
+    → place < size
+    → window bit size place ≡ odd (count_places (suc place) bit)
+whole_window bit zero _ never = absurd (omega only never)
+whole_window bit (suc size) zero _ = grind_qf only
+whole_window bit (suc size) (suc place) inside =
+    ap (differ (bit (suc place))) (whole_window bit size place (omega only inside))
+    ∙ one_more (bit (suc place)) (count_places (suc place) bit)
+
+-- Adds the parities of windows half as long.
+abbrev pub widen : (by v : ℕ) → ℕ
+widen by v = N.bit_xor v (shift_left 64 v by)
+
+abbrev pub parities : ℕ → ℕ
+parities v = widen 32 (widen 16 (widen 8 (widen 4 (widen 2 (widen 1 v)))))
+
+widens : (bit : ℕ → Bool) (size v : ℕ)
+    → ((place : ℕ) → place < 64 → test_bit v place ≡ window bit size place)
+    → (place : ℕ) → place < 64
+    → test_bit (widen size v) place ≡ window bit (size + size) place
+unfolding shift_left
+widens bit size v is place inside =
+    native.Bits.test_bit-bit_xor v (v * 2 ^ size % 2 ^ 64) place
+    ∙ ap₂ differ (is place inside) (
+        native.Bits.test_bit-mod-two-pow 64 (v * 2 ^ size) place
+        ∙ ap (λ b. ltb place 64 && b)
+            (native.Bits.test_bit-mul-two-pow size v place
+              ∙ ap (λ b. leb size place && b) (is (place - size) (omega only inside)))
+        ∙ grind_qf only inside)
+    ∙ sym (joins bit size size place)
+
+pub parities_are : (v place : ℕ)
+    → place < 64
+    → test_bit (parities v) place ≡ odd (count_places (suc place) (test_bit v))
+parities_are v place inside =
+    let bit = test_bit v in
+    widens bit 32 _
+      (widens bit 16 _
+        (widens bit 8 _ (widens bit 4 _ (widens bit 2 _ (widens bit 1 v λ it _. single bit it)))))
+      place inside
+    ∙ whole_window bit 64 place inside
+  where
+    single : (bit : ℕ → Bool) (place : ℕ) → bit place ≡ window bit 1 place
+    single bit zero = refl
+    single bit (suc place) = grind_qf only
+
+-- Keeps every second one.
+abbrev pub thin : ℕ → ℕ
+thin v = N.bit_xor v (N.bit_and v (parities v))
+
+-- Of the ones that a count goes over, those that make it even stay.
+half_more : (top : Bool) (count : ℕ)
+    → cond (differ top (top && odd (cond top 1 0 + count))) 1 0 + count / 2
+      ≡ (cond top 1 0 + count) / 2
+half_more true count = by_parity (count % 2) refl
+  where
+    by_parity : (r : ℕ)
+        → count % 2 ≡ r
+        → cond (differ true (true && odd (1 + count))) 1 0 + count / 2 ≡ (1 + count) / 2
+    by_parity zero is = let next : (1 + count) % 2 ≡ 1 = omega only is in rw next (omega only is)
+    by_parity (suc zero) is =
+        let next : (1 + count) % 2 ≡ 0 = omega only is in rw next (omega only is)
+    by_parity (suc (suc _)) never = absurd (omega only never)
+half_more false count = omega only
+
+thin_bit : (v place : ℕ)
+    → place < 64
+    → test_bit (thin v) place
+      ≡ let top = test_bit v place in
+        differ top (top && odd (cond top 1 0 + count_places place (test_bit v)))
+thin_bit v place inside =
+    native.Bits.test_bit-bit_xor v (N.bit_and v (parities v)) place
+    ∙ ap (differ (test_bit v place)) (
+        native.Bits.test_bit-bit_and v (parities v) place
+        ∙ ap (λ b. test_bit v place && b) (parities_are v place inside))
+
+halves_count : (v place : ℕ)
+    → place < 64
+    → count_places (suc place) (test_bit (thin v)) ≡ count_places (suc place) (test_bit v) / 2
+halves_count v zero inside =
+    ap (λ b. cond b 1 0 + 0) (thin_bit v 0 inside) ∙ half_more (test_bit v 0) 0
+halves_count v (suc place) inside =
+    ap₂ (λ b n. cond b 1 0 + n) (thin_bit v (suc place) inside)
+      (halves_count v place (omega only inside))
+    ∙ half_more (test_bit v (suc place)) (count_places (suc place) (test_bit v))
+
+-- ## The zeros below a place
+
+mod _ (mask : ℕ) where
+  abbrev pub zeros : ℕ → ℕ
+  zeros place = count_places place λ it. not (bit_at mask it)
+
+  abbrev pub gaps : ℕ
+  gaps = shift_left 64 (N.bit_xor mask (2 ^ 64 - 1)) 1
+
+  -- The ones of `v` at a place and below are the zeros, divided by `unit`.
+  pub Counts : (v unit : ℕ) → Type 0
+  Counts v unit =
+      (place : ℕ) → place < 64 → count_places (suc place) (test_bit v) ≡ zeros place / unit
+
+  gap : (place : ℕ)
+      → place < 64
+      → test_bit gaps place ≡ (leb 1 place && not (bit_at mask (place - 1)))
+  unfolding shift_left
+  gap place inside =
+      let flipped = N.bit_xor mask (2 ^ 64 - 1) in
+      native.Bits.test_bit-mod-two-pow 64 (flipped * 2 ^ 1) place
+      ∙ ap (λ b. ltb place 64 && b)
+          (native.Bits.test_bit-mul-two-pow 1 flipped place
+            ∙ ap (λ b. leb 1 place && b)
+                (native.Bits.test_bit-bit_xor mask (2 ^ 64 - 1) (place - 1)
+                  ∙ ap₂ differ (test_bit_def mask (place - 1))
+                      (native.Bits.test_bit-two-pow-sub-one 64 (place - 1))))
+      ∙ grind_qf only inside
+
+  pub at_first : Counts gaps 1
+  unfolding shift_left Counts
+  at_first zero inside = ap (λ b. cond b 1 0 + 0) (gap 0 inside) ∙ omega only
+  at_first (suc place) inside =
+      let before : (leb 1 (suc place) && not (bit_at mask (suc place - 1)))
+          ≡ not (bit_at mask place) =
+        ap (λ n. leb 1 (suc place) && not (bit_at mask n)) {y = place} (omega only)
+        ∙ grind_qf only in
+      ap₂ (λ b n. cond b 1 0 + n) (gap (suc place) inside ∙ before)
+        (at_first place (omega only inside))
+      ∙ omega only
+
+  pub thinner : (v unit : ℕ) → Counts v unit → Counts (thin v) (unit * 2)
+  unfolding Counts
+  thinner v unit is place inside =
+      halves_count v place inside
+      ∙ ap (λ n. n / 2) (is place inside)
+      ∙ div-div-eq-div-mul (zeros place) unit 2
+
+  -- The digits of all these numbers at one place
+  pub digits : (v unit : ℕ)
+      → Counts v unit
+      → (place : ℕ) → place < 64
+      → test_bit (parities v) place ≡ odd (zeros place / unit)
+  unfolding Counts
+  digits v unit is place inside = parities_are v place inside ∙ ap odd (is place inside)
+
+  -- Where a bit is after the moves by less than `unit`
+  abbrev pub after : (unit place : ℕ) → ℕ
+  after unit place = place - zeros place % unit
+
+  zeros_few : (place : ℕ) → zeros place ≤ place
+  zeros_few place = few place _
+
+  -- Moving down by less loses at most that many zeros.
+  fewer : (place by : ℕ)
+      → by ≤ place
+      → (zeros (place - by) ≤ zeros place) × (zeros place ≤ zeros (place - by) + by)
+  fewer place zero _ = let same : place - 0 ≡ place = omega only in rw same (omega only, omega only)
+  fewer (suc place) (suc by) less =
+      let same : suc place - suc by ≡ place - by = omega only in
+      let (low, high) = fewer place by (omega only less) in
+      let more : cond (not (bit_at mask place)) 1 0 ≤ 1 = grind_qf only in
+      rw same (omega only (low, more), omega only (high, more))
+  fewer zero (suc by) never = absurd (omega only never)
+
+  -- A bit has the same digit on its way.
+  pub same_digit :
+      (unit place : ℕ) → 0 < unit → zeros (after unit place) / unit ≡ zeros place / unit
+  same_digit unit place positive =
+      let z = zeros place in
+      let less : z % unit ≤ place = omega only (zeros_few place, native.Nat.mod-le z unit) in
+      let (low, high) = fewer place (z % unit) less in
+      let split = div-add-mod z unit in
+      let rest = zeros (place - z % unit) - unit * (z / unit) in
+      ap (λ n. n / unit) {y = unit * (z / unit) + rest} (omega only (split, high))
+      ∙ native.Nat.mul-add-div positive (z / unit) rest
+      ∙ ap (λ n. z / unit + n)
+          (native.Nat.div-eq_of_lt {n = rest} {m = unit}
+            (omega only (split, low, native.Nat.mod-lt z positive)))
+      ∙ omega only
+
+  pub next_place : (unit place : ℕ)
+      → 0 < unit
+      → let bit = odd (zeros place / unit) in
+        (cond bit unit 0 ≤ after unit place)
+        × (after (unit * 2) place ≡ after unit place - cond bit unit 0)
+  next_place unit place positive =
+      let z = zeros place in
+      let sum = next_bit z unit positive in
+      let less : z % (unit * 2) ≤ z = native.Nat.mod-le z (unit * 2) in
+      (omega only (sum, less, zeros_few place), omega only (sum, less, zeros_few place))
+
+  pub last_place : (place : ℕ) → place < 64 → after 64 place ≡ count_places place (bit_at mask)
+  last_place place inside = omega only (others place (bit_at mask),
+      mod-eq_of_lt {n = zeros place} {m = 64} (omega only (zeros_few place, inside)))
+
+-- ## Packing
+
+-- Whether some place below `count` passes a test
+abbrev any : (count : ℕ) (test : ℕ → Bool) → Bool
+any zero _ = false
+any (suc count) test = test count || any count test
+
+any_same : (count : ℕ) (first second : ℕ → Bool)
+    → ((place : ℕ) → place < count → first place ≡ second place)
+    → any count first ≡ any count second
+any_same zero _ _ _ = refl
+any_same (suc count) first second same =
+    ap₂ (λ a b. a || b) (same count (omega only))
+      (any_same count first second λ place inside. same place (omega only inside))
+
+any_and : (count : ℕ) (test : ℕ → Bool) (b : Bool)
+    → (any count test && b) ≡ any count λ place. test place && b
+any_and zero _ _ = refl
+any_and (suc count) test b = grind_qf only (any_and count test b)
+
+any_or : (count : ℕ) (first second : ℕ → Bool)
+    → (any count first || any count second) ≡ any count λ place. first place || second place
+any_or zero _ _ = refl
+any_or (suc count) first second = grind_qf only (any_or count first second)
+
+any_never : (count : ℕ) (test : ℕ → Bool)
+    → ((place : ℕ) → place < count → test place ≡ false)
+    → any count test ≡ false
+any_never zero _ _ = refl
+any_never (suc count) test never =
+    grind_qf only (never count (omega only),
+      any_never count test λ place inside. never place (omega only inside))
+
+-- Moves the chosen bits down.
+abbrev pub sink : (by chosen x : ℕ) → ℕ
+sink by chosen x =
+    let moving = N.bit_and x chosen in N.bit_or (N.bit_xor x moving) (shift_right moving by)
+
+-- Moves bits up to the chosen places.
+abbrev pub lift : (by chosen x : ℕ) → ℕ
+lift by chosen x = N.bit_xor x (N.bit_and (N.bit_xor (shift_left 64 x by) x) chosen)
+
+-- Whether these are the places whose digit is 1
+abbrev pub Chooses : (mask unit chosen : ℕ) → Type 0
+Chooses mask unit chosen =
+    (place : ℕ) → place < 64 → test_bit chosen place ≡ odd (zeros mask place / unit)
+
+-- One bit of the two parts that a move leaves
+moved : (is digit : Bool) (from unit at to : ℕ)
+    → cond digit unit 0 ≤ from
+    → to ≡ from - cond digit unit 0
+    → (((is && eqb from at) && not digit) || ((is && eqb from (unit + at)) && digit))
+      ≡ (is && eqb to at)
+moved false digit from unit at to _ _ = grind_qf only
+moved true true from unit at to enough ends = grind_qf only (enough, ends)
+moved true false from unit at to _ ends =
+    let same : to ≡ from = omega only ends in rw same (grind_qf only)
+
+mod _ (mask x : ℕ) where
+  abbrev pub is_there : (unit at place : ℕ) → Bool
+  is_there unit at place = (bit_at mask place && test_bit x place) && eqb (after mask unit place) at
+
+  -- The bits of `x` under the mask, on their way
+  abbrev pub Packed : (v unit : ℕ) → Type 0
+  Packed v unit = (at : ℕ) → test_bit v at ≡ any 64 (is_there unit at)
+
+  with_digit : (chosen unit at : ℕ) (read : Bool → Bool)
+      → 0 < unit
+      → Chooses mask unit chosen
+      → any 64 (λ place. is_there unit at place && read (test_bit chosen at))
+        ≡ any 64 λ place. is_there unit at place && read (odd (zeros mask place / unit))
+  with_digit chosen unit at read positive digit =
+      any_same 64 _ _ λ place inside. by_place place inside (eqb (after mask unit place) at) refl
+    where
+      by_place : (place : ℕ)
+          → place < 64
+          → (here : Bool) → eqb (after mask unit place) at ≡ here
+          → (is_there unit at place && read (test_bit chosen at))
+            ≡ (is_there unit at place && read (odd (zeros mask place / unit)))
+      by_place place inside false is = rw is (grind_qf only)
+      by_place place inside true is =
+          let equal : at ≡ after mask unit place = grind_qf only is in
+          ap (λ b. is_there unit at place && read b)
+            (ap (test_bit chosen) equal
+              ∙ digit (after mask unit place) (omega only inside)
+              ∙ ap odd (same_digit mask unit place positive))
+
+  pub sinks : (v chosen unit : ℕ)
+      → 0 < unit
+      → Chooses mask unit chosen
+      → Packed v unit
+      → Packed (sink unit chosen v) (unit * 2)
+  unfolding shift_right
+  sinks v chosen unit positive digit is at =
+      let moving = N.bit_and v chosen in
+      let digit_of = λ (place : ℕ). odd (zeros mask place / unit) in
+      let taken : (at : ℕ) → test_bit moving at ≡ (test_bit v at && test_bit chosen at) =
+        native.Bits.test_bit-bit_and v chosen in
+      let stays : not (beq (test_bit v at) (test_bit moving at))
+          ≡ any 64 (λ place. is_there unit at place && not (digit_of place)) =
+        ap (λ b. differ (test_bit v at) b) (taken at)
+        ∙ without (test_bit v at) (test_bit chosen at)
+        ∙ ap (λ b. b && not (test_bit chosen at)) (is at)
+        ∙ any_and 64 (is_there unit at) (not (test_bit chosen at))
+        ∙ with_digit chosen unit at not positive digit in
+      let goes : test_bit (moving / 2 ^ unit) at
+          ≡ any 64 (λ place. is_there unit (unit + at) place && digit_of place) =
+        native.Bits.test_bit-div-two-pow unit moving at
+        ∙ taken (unit + at)
+        ∙ ap (λ b. b && test_bit chosen (unit + at)) (is (unit + at))
+        ∙ any_and 64 (is_there unit (unit + at)) (test_bit chosen (unit + at))
+        ∙ with_digit chosen unit (unit + at) (λ b. b) positive digit in
+      native.Bits.test_bit-bit_or (N.bit_xor v moving) (moving / 2 ^ unit) at
+      ∙ ap₂ (λ p q. p || q) (native.Bits.test_bit-bit_xor v moving at ∙ stays) goes
+      ∙ any_or 64 (λ place. is_there unit at place && not (digit_of place))
+          (λ place. is_there unit (unit + at) place && digit_of place)
+      ∙ any_same 64 _ (is_there (unit * 2) at) λ place _.
+        let (enough, ends) = next_place mask unit place positive in
+        moved (bit_at mask place && test_bit x place) (digit_of place) (after mask unit place) unit
+          at (after mask (unit * 2) place) enough ends
+    where
+      without : (a b : Bool) → differ a (a && b) ≡ (a && not b)
+      without true _ = grind_qf only
+      without false _ = refl
+
+unmoved : (mask place : ℕ) → after mask 1 place ≡ place
+unmoved mask place = omega only
+
+any_only : (count at : ℕ) (test : ℕ → Bool)
+    → any count (λ place. test place && eqb place at) ≡ (test at && ltb at count)
+any_only zero at test = grind_qf only
+any_only (suc count) at test =
+    ap (λ b. (test count && eqb count at) || b) (any_only count at test)
+    ∙ by_last (eqb count at) refl
+  where
+    by_last : (here : Bool)
+        → eqb count at ≡ here
+        → ((test count && eqb count at) || (test at && ltb at count))
+          ≡ (test at && ltb at (suc count))
+    by_last true is =
+        let equal : count ≡ at = grind_qf only is in
+        ap (λ n. (test n && eqb n at) || (test at && ltb at n)) equal ∙ grind_qf only equal
+    by_last false is = grind_qf only is
+
+pub starts_packed : (mask x : ℕ) → mask < 2 ^ 64 → Packed mask x (N.bit_and x mask) 1
+starts_packed mask x small at =
+    let inside : test_bit mask at ≡ (ltb at 64 && test_bit mask at) =
+      ap (λ m. test_bit m at) (sym (mod-eq_of_lt small))
+      ∙ native.Bits.test_bit-mod-two-pow 64 mask at in
+    native.Bits.test_bit-bit_and x mask at
+    ∙ ap (λ b. test_bit x at && b) (inside ∙ ap (λ b. ltb at 64 && b) (test_bit_def mask at))
+    ∙ grind_qf only
+    ∙ sym (any_only 64 at λ place. bit_at mask place && test_bit x place)
+    ∙ any_same 64 _ (is_there mask x 1 at) λ place _.
+      ap (λ n. (bit_at mask place && test_bit x place) && eqb n at) (sym (unmoved mask place))
+
+any_more : (low more : ℕ) (test : ℕ → Bool)
+    → ((place : ℕ) → low ≤ place → test place ≡ false)
+    → any (low + more) test ≡ any low test
+any_more low zero test _ = ap (λ n. any n test) {y = low} (omega only)
+any_more low (suc more) test never =
+    ap (λ n. any n test) {y = suc (low + more)} (omega only)
+    ∙ grind_qf only (never (low + more) (omega only), any_more low more test never)
+
+-- A digit above the others
+top_digit : (is_set : Bool) (place rest at : ℕ)
+    → rest < 2 ^ place
+    → test_bit (cond is_set (2 ^ place) 0 + rest) at
+      ≡ ((is_set && eqb place at) || test_bit rest at)
+top_digit false place rest at _ = ap (λ n. test_bit n at) {y = rest} (omega only) ∙ grind_qf only
+top_digit true place rest at small =
+    ap (λ n. test_bit n at) {y = 1 * 2 ^ place + rest} (omega only) ∙ by_place (dec_lt at place)
+  where
+    by_place :
+        Dec (at < place)
+        → test_bit (1 * 2 ^ place + rest) at ≡ ((true && eqb place at) || test_bit rest at)
+    by_place (yes below) =
+        native.Bits.test_bit-mul-two-pow-add_of_lt place 1 rest at below ∙ grind_qf only below
+    by_place (no past) =
+        native.Bits.test_bit-mul-two-pow-add_of_le place 1 rest at small (omega only past)
+        ∙ ap (λ n. test_bit n (at - place)) {y = 2 ^ 1 - 1} (omega only)
+        ∙ native.Bits.test_bit-two-pow-sub-one 1 (at - place)
+        ∙ grind_qf only past
+        ∙ ap (λ b. eqb place at || b)
+            (sym (native.Bits.test_bit_of_lt-two-pow place rest at small (omega only past)))
+        ∙ grind_qf only
+
+extracted_small :
+    (count bits mask : ℕ) → extracted count bits mask < 2 ^ count_places count (bit_at mask)
+extracted_small zero _ _ = omega only
+extracted_small (suc count) bits mask =
+    one_more_digit (bit_at mask count) (bit_at bits count) (count_places count (bit_at mask))
+      (extracted count bits mask) (extracted_small count bits mask)
+  where
+    one_more_digit : (here is_set : Bool) (place rest : ℕ)
+        → rest < 2 ^ place
+        → cond (here && is_set) (2 ^ place) 0 + rest < 2 ^ (cond here 1 0 + place)
+    one_more_digit true is_set place rest small =
+        let next : 2 ^ (1 + place) ≡ 2 ^ place * 2 =
+          ap (λ n. 2 ^ n) {y = suc place} (omega only) ∙ pow-suc 2 place in
+        grind_qf only (next, small)
+    one_more_digit false is_set place rest small =
+        let same : 2 ^ (0 + place) ≡ 2 ^ place = ap (λ n. 2 ^ n) (omega only) in
+        grind_qf only (same, small)
+
+pub extracted_less : (width bits mask : ℕ) → extracted width bits mask < 2 ^ width
+extracted_less width bits mask = omega only (extracted_small width bits mask,
+    native.Bits.two-pow-le-two-pow (count_places width (bit_at mask)) width
+      (few width (bit_at mask)))
+
+extracted_bit : (count bits mask at : ℕ)
+    → test_bit (extracted count bits mask) at
+      ≡ any count λ place.
+        (bit_at mask place && bit_at bits place) && eqb (count_places place (bit_at mask)) at
+extracted_bit zero _ _ at = native.Bits.zero-test_bit at
+extracted_bit (suc count) bits mask at =
+    top_digit (bit_at mask count && bit_at bits count) (count_places count (bit_at mask))
+      (extracted count bits mask) at (extracted_small count bits mask)
+    ∙ ap
+        (λ b.
+          ((bit_at mask count && bit_at bits count) && eqb (count_places count (bit_at mask)) at)
+          || b)
+        (extracted_bit count bits mask at)
+
+none_past : (mask width place : ℕ) → mask < 2 ^ width → width ≤ place → bit_at mask place ≡ false
+none_past mask width place small past =
+    sym (test_bit_def mask place) ∙ native.Bits.test_bit_of_lt-two-pow width mask place small past
+
+pub all_packed : (width bits mask x v : ℕ)
+    → width ≤ 64
+    → mask < 2 ^ width
+    → ((place : ℕ) → place < width → test_bit x place ≡ bit_at bits place)
+    → Packed mask x v 64
+    → v ≡ extracted width bits mask
+all_packed width bits mask x v fits small same is = native.Bits.eq_of_test_bit-eq _ _ λ at.
+    is at
+    ∙ ap (λ n. any n (is_there mask x 64 at)) {x = 64} {y = width + (64 - width)} (omega only fits)
+    ∙ any_more width (64 - width) (is_there mask x 64 at)
+        (λ place past. grind_qf only (none_past mask width place small past))
+    ∙ any_same width _ _ (λ place inside.
+      ap₂ (λ b n. (bit_at mask place && b) && eqb n at) (same place inside)
+        (last_place mask place (omega only (inside, fits))))
+    ∙ sym (extracted_bit width bits mask at)
+
+-- ## Spreading
+
+mod _ (mask x : ℕ) where
+  -- A place has the bit that will be there, before the moves by less than `unit`.
+  abbrev pub Spread : (v unit : ℕ) → Type 0
+  Spread v unit =
+      (place : ℕ)
+      → place < 64
+      → test_bit v (after mask unit place) ≡ test_bit x (after mask 64 place)
+
+  pub lifts : (v chosen unit : ℕ)
+      → 0 < unit
+      → Chooses mask unit chosen
+      → Spread v (unit * 2)
+      → Spread (lift unit chosen v) unit
+  unfolding shift_left
+  lifts v chosen unit positive digit is place inside =
+      let from = after mask unit place in
+      let near : from < 64 = omega only inside in
+      let up = v * 2 ^ unit % 2 ^ 64 in
+      let (enough, ends) = next_place mask unit place positive in
+      let has_digit : test_bit chosen from ≡ odd (zeros mask place / unit) =
+        digit from near ∙ ap odd (same_digit mask unit place positive) in
+      native.Bits.test_bit-bit_xor v (N.bit_and (N.bit_xor up v) chosen) from
+      ∙ ap (differ (test_bit v from)) (
+          native.Bits.test_bit-bit_and (N.bit_xor up v) chosen from
+          ∙ ap₂ (λ p q. p && q)
+              (native.Bits.test_bit-bit_xor up v from
+                ∙ ap (λ b. differ b (test_bit v from))
+                    (native.Bits.test_bit-mod-two-pow 64 (v * 2 ^ unit) from
+                      ∙ ap (λ b. ltb from 64 && b) (native.Bits.test_bit-mul-two-pow unit v from)))
+              has_digit)
+      ∙ chosen_bit (odd (zeros mask place / unit)) (test_bit v) from unit
+          (after mask (unit * 2) place) near enough ends
+      ∙ is place inside
+    where
+      chosen_bit : (digit : Bool) (bit : ℕ → Bool) (from unit to : ℕ)
+          → from < 64
+          → cond digit unit 0 ≤ from
+          → to ≡ from - cond digit unit 0
+          → differ
+              (bit from)
+              (differ (ltb from 64 && (leb unit from && bit (from - unit))) (bit from) && digit)
+            ≡ bit to
+      chosen_bit true bit from unit to near enough ends =
+          ap (λ b. differ (bit from) (differ b (bit from) && true)) {y = bit (from - unit)}
+            (grind_qf only (near, enough))
+          ∙ twice (bit from) (bit (from - unit))
+          ∙ ap bit (sym ends)
+        where
+          twice : (a b : Bool) → differ a (differ b a && true) ≡ b
+          twice true b = grind_qf only
+          twice false b = grind_qf only
+      chosen_bit false bit from unit to _ _ ends =
+          let same : from ≡ to = omega only ends in grind_qf only (ap bit same)
+
+pub all_spread : (width bits mask x v : ℕ)
+    → width ≤ 64
+    → ((place : ℕ) → place < width → test_bit x place ≡ bit_at bits place)
+    → Spread mask x v 1
+    → deposited width bits mask ≡ N.bit_and v mask % 2 ^ width
+all_spread width bits mask x v fits same is =
+    from_own_bits width (N.bit_and v mask) _ λ place inside.
+      let rank = count_places place (bit_at mask) in
+      let near : place < 64 = omega only (inside, fits) in
+      let below : rank < width = omega only (few place (bit_at mask), inside) in
+      sym (
+        sym (test_bit_def (N.bit_and v mask) place)
+        ∙ native.Bits.test_bit-bit_and v mask place
+        ∙ ap₂ (λ p q. p && q)
+            (ap (test_bit v) (sym (unmoved mask place))
+              ∙ is place near
+              ∙ ap (test_bit x) (last_place mask place near)
+              ∙ same rank below)
+            (test_bit_def mask place)
+        ∙ grind_qf only)

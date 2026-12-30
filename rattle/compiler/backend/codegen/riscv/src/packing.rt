@@ -1,0 +1,129 @@
+//! The code of `bit_extract` and `bit_deposit`. A bit under the mask moves by the number of the
+//! mask's zeros below it. All bits whose number has a 1 at the same place move together.
+
+ghost { from Prim.Native.Nat use ◌<◌ };
+ghost { from Rattle.mir.specs.Meaning use binary_op_of, int_ty_of };
+ghost { from Rattle.riscv_assembler.specs.Instructions use A0, A1, A2, T4, T5, T6 };
+ghost { from Rattle.riscv_backend.specs.Emits use Emits, OnSome };
+ghost { use Rattle.riscv_refinement.specs.Code };
+ghost { from std.List use [] };
+ghost { from std.Option use some };
+
+use crate::emit::emit;
+use crate::statement::narrow;
+use mir::{BinaryOp, IntTy};
+use riscv_assembler::Instruction::{OpImm, Reg, Shift};
+use riscv_assembler::Register::{A0, A1, A2, T0, T1, T2, T3, T4, T5, T6};
+use riscv_assembler::{ImmOp, Op, Register, ShiftOp};
+
+/// The zeros of the mask in `t1`, each at the next place, to `t3`.
+fn find_gaps(out: &mut Vec<u8>, own: IntTy)
+    ensures { Emits out.old (some (Code.find_gaps (int_ty_of own))) out.new }
+{
+    let unused = 64u32.saturating_sub(own.width());
+    emit(out, Shift(ShiftOp::Slli, T1, T1, unused));
+    emit(out, Shift(ShiftOp::Srli, T1, T1, unused));
+    emit(out, OpImm(ImmOp::Xori, T3, T1, 4095));
+    emit(out, Shift(ShiftOp::Slli, T3, T3, 1));
+}
+
+fn widen(out: &mut Vec<u8>, at: Register, by: u32)
+    requires { by < 64 }
+    ensures { Emits out.old (some (Code.widen at by)) out.new }
+{
+    emit(out, Shift(ShiftOp::Slli, T2, at, by));
+    emit(out, Reg(Op::Xor, at, at, T2));
+}
+
+/// The parity of the gaps at each place and below.
+fn find_digit(out: &mut Vec<u8>, at: Register)
+    ensures { Emits out.old (some (Code.find_digit at)) out.new }
+{
+    emit(out, Shift(ShiftOp::Slli, T2, T3, 1));
+    emit(out, Reg(Op::Xor, at, T3, T2));
+    widen(out, at, 2);
+    widen(out, at, 4);
+    widen(out, at, 8);
+    widen(out, at, 16);
+    widen(out, at, 32);
+}
+
+/// Finds a digit of all the numbers, and keeps every second gap for the next one.
+fn next_digit(out: &mut Vec<u8>, at: Register)
+    ensures { Emits out.old (some (Code.next_digit at)) out.new }
+{
+    find_digit(out, at);
+    emit(out, Reg(Op::And, T2, T3, at));
+    emit(out, Reg(Op::Xor, T3, T3, T2));
+}
+
+/// Moves the bits down whose digit is 1.
+fn pack(out: &mut Vec<u8>, by: u32)
+    requires { by < 64 }
+    ensures { Emits out.old (some (Code.pack by)) out.new }
+{
+    next_digit(out, T4);
+    emit(out, Reg(Op::And, T2, T0, T4));
+    emit(out, Reg(Op::Xor, T0, T0, T2));
+    emit(out, Shift(ShiftOp::Srli, T2, T2, by));
+    emit(out, Reg(Op::Or, T0, T0, T2));
+}
+
+fn extract(out: &mut Vec<u8>, own: IntTy)
+    ensures { Emits out.old (some (Code.extract (int_ty_of own))) out.new }
+{
+    find_gaps(out, own);
+    emit(out, Reg(Op::And, T0, T0, T1));
+    pack(out, 1);
+    pack(out, 2);
+    pack(out, 4);
+    pack(out, 8);
+    pack(out, 16);
+    pack(out, 32);
+    narrow(out, own);
+}
+
+/// Moves bits up to the places whose digit is 1.
+fn lift(out: &mut Vec<u8>, by: u32, at: Register)
+    requires { by < 64 }
+    ensures { Emits out.old (some (Code.lift by at)) out.new }
+{
+    emit(out, Shift(ShiftOp::Slli, T2, T0, by));
+    emit(out, Reg(Op::Xor, T2, T2, T0));
+    emit(out, Reg(Op::And, T2, T2, at));
+    emit(out, Reg(Op::Xor, T0, T0, T2));
+}
+
+/// The moves of `extract` backwards. The digits are found from the lowest and used from the highest.
+fn deposit(out: &mut Vec<u8>, own: IntTy)
+    ensures { Emits out.old (some (Code.deposit (int_ty_of own))) out.new }
+{
+    find_gaps(out, own);
+    next_digit(out, T4);
+    next_digit(out, T5);
+    next_digit(out, T6);
+    next_digit(out, A0);
+    next_digit(out, A1);
+    next_digit(out, A2);
+    lift(out, 32, A2);
+    lift(out, 16, A1);
+    lift(out, 8, A0);
+    lift(out, 4, T6);
+    lift(out, 2, T5);
+    lift(out, 1, T4);
+    emit(out, Reg(Op::And, T0, T0, T1));
+    narrow(out, own);
+}
+
+pub(crate) fn pack_or_spread(out: &mut Vec<u8>, op: BinaryOp, own: IntTy) -> Option<()>
+    ensures {
+        OnSome result (Emits out.old (Code.operate (binary_op_of op) (int_ty_of own)) out.new)
+    }
+{
+    match op {
+        BinaryOp::BitExtract => extract(out, own),
+        BinaryOp::BitDeposit => deposit(out, own),
+        _ => return None,
+    }
+    Some(())
+}

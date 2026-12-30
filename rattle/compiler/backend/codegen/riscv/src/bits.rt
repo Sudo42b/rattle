@@ -6,6 +6,7 @@ ghost { use Rattle.riscv_refinement.specs.Code };
 ghost { from std.Option use some };
 
 use crate::emit::emit;
+use crate::packing::pack_or_spread;
 use crate::statement::{mask_amount, narrow};
 use mir::{BinaryOp, IntTy};
 use riscv_assembler::Instruction::{OpImm, Reg, Shift};
@@ -39,7 +40,7 @@ pub(crate) fn move_bits(out: &mut Vec<u8>, op: BinaryOp, own: IntTy) -> Option<(
             emit(out, Reg(Op::Sub, T1, Zero, T1));
             rotate(out, own);
         }
-        _ => return None,
+        _ => return pack_or_spread(out, op, own),
     }
     narrow(out, own);
     Some(())

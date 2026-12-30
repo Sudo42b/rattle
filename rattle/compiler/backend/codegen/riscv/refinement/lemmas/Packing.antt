@@ -1,0 +1,394 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code of `bit_extract` and `bit_deposit`
+
+use Prim.Native.Nat as N
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.riscv_assembler.specs.Encoding use number
+from Rattle.riscv_assembler.specs.Instructions use
+    A0, A1, A2, And, Instruction, OpImm, Reg, Register, Shift, Slli, T0, T1, T2, T3, T4, T5, T6, Xor
+from Rattle.riscv_assembler.specs.Machine use Core, execute, read, read_number, write_number
+use Rattle.riscv_refinement.specs.Code
+from Rattle.riscv_refinement.specs.Code use
+    deposit, extract, find_digit, find_gaps, narrow, next_digit, pack, pack_all, sink, spread,
+    spread_all, thin_gaps, widen
+use Rattle.riscv_refinement.specs.Lemmas.Ranks
+from Rattle.riscv_refinement.specs.Lemmas.Ranks use
+    Chooses, Counts, Packed, Spread, gaps, parities, thin
+from Rattle.riscv_refinement.specs.Lemmas.Results use finish_both, narrows_to
+from Rattle.riscv_refinement.specs.Lemmas.Rotations use cleared
+from Rattle.riscv_refinement.specs.Lemmas.Shifts use width_small
+from Rattle.riscv_refinement.specs.Lemmas.Straight use are_plain, finish
+use Rattle.riscv_refinement.specs.Lemmas.Words
+from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, wide, word_of
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bits use bit_at, deposited, extracted
+from RattleLanguage.Operators use bitwise
+from RattleLanguage.Proofs.Value use to_bits-from_bits, to_bits-lt
+from RattleLanguage.Syntax use IntTy, u8
+from RattleLanguage.Value use from_bits, int, to_bits, width
+from SailRV64.Bits use shift_left, shift_right, sign_extend
+from SailRV64.Execute use iop_value, rop_value, sop_value
+use native.Bits
+from native.Bits use test_bit, test_bit_def, two-pow-pos
+from native.Bool use eqb
+use native.Nat
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Registers
+
+-- Whether no instruction sets a register
+abbrev spares : Register → List Instruction → Bool
+spares _ [] = true
+spares r (OpImm _ d _ _ ∷ rest) = not (eqb (number r) (number d)) && spares r rest
+spares r (Shift _ d _ _ ∷ rest) = not (eqb (number r) (number d)) && spares r rest
+spares r (Reg _ d _ _ ∷ rest) = not (eqb (number r) (number d)) && spares r rest
+spares _ _ = false
+
+unwritten : (other m n : ℕ) (s : Core)
+    → eqb other m ≡ false
+    → read_number other (write_number m n s) ≡ read_number other s
+unwritten zero zero _ _ _ = refl
+unwritten zero (suc _) _ _ _ = refl
+unwritten (suc _) zero _ _ _ = refl
+unwritten (suc other) (suc m) n s differs = rw differs refl
+
+keeps : (r : Register) (code : List Instruction) (s : Core)
+    → spares r code ≡ true
+    → read r (finish code s) ≡ read r s
+keeps r [] s _ = refl
+keeps r (OpImm op d a b ∷ rest) s is =
+    keeps r rest (execute (OpImm op d a b) 0 s) (grind_qf only is)
+    ∙ unwritten (number r) (number d) _ s (grind_qf only is)
+keeps r (Shift op d a b ∷ rest) s is =
+    keeps r rest (execute (Shift op d a b) 0 s) (grind_qf only is)
+    ∙ unwritten (number r) (number d) _ s (grind_qf only is)
+keeps r (Reg op d a b ∷ rest) s is =
+    keeps r rest (execute (Reg op d a b) 0 s) (grind_qf only is)
+    ∙ unwritten (number r) (number d) _ s (grind_qf only is)
+keeps _ _ _ never = absurd (cc only never)
+
+-- ## Digits
+
+abbrev has_digit : Register → Bool
+has_digit T4 = true
+has_digit T5 = true
+has_digit T6 = true
+has_digit A0 = true
+has_digit A1 = true
+has_digit A2 = true
+has_digit _ = false
+
+starts : (at : Register) (s : Core)
+    → has_digit at ≡ true
+    → read at (finish [ Shift Slli T2 T3 1, Reg Xor at T3 T2 ] s) ≡ Ranks.widen 1 (read T3 s)
+unfolding rop_value sop_value
+starts T4 s _ = refl
+starts T5 s _ = refl
+starts T6 s _ = refl
+starts A0 s _ = refl
+starts A1 s _ = refl
+starts A2 s _ = refl
+starts _ s never = absurd (cc only never)
+
+widens : (at : Register) (by : ℕ) (s : Core)
+    → has_digit at ≡ true
+    → read at (finish (widen at by) s) ≡ Ranks.widen by (read at s)
+unfolding rop_value sop_value
+widens T4 by s _ = refl
+widens T5 by s _ = refl
+widens T6 by s _ = refl
+widens A0 by s _ = refl
+widens A1 by s _ = refl
+widens A2 by s _ = refl
+widens _ by s never = absurd (cc only never)
+
+thins : (at : Register) (s : Core)
+    → has_digit at ≡ true
+    → read T3 (finish (thin_gaps at) s) ≡ N.bit_xor (read T3 s) (N.bit_and (read T3 s) (read at s))
+unfolding rop_value
+thins T4 s _ = refl
+thins T5 s _ = refl
+thins T6 s _ = refl
+thins A0 s _ = refl
+thins A1 s _ = refl
+thins A2 s _ = refl
+thins _ s never = absurd (cc only never)
+
+lifted : (at : Register) (by : ℕ) (s : Core)
+    → has_digit at ≡ true
+    → read T0 (finish (Code.lift by at) s) ≡ Ranks.lift by (read at s) (read T0 s)
+unfolding rop_value sop_value
+lifted T4 by s _ = refl
+lifted T5 by s _ = refl
+lifted T6 by s _ = refl
+lifted A0 by s _ = refl
+lifted A1 by s _ = refl
+lifted A2 by s _ = refl
+lifted _ by s never = absurd (cc only never)
+
+spared_by_digit : (at : Register)
+    → has_digit at ≡ true
+    → (spares T3 (find_digit at) ≡ true)
+      × (spares at (thin_gaps at) ≡ true)
+      × (spares T0 (next_digit at) ≡ true)
+spared_by_digit T4 _ = (refl, refl, refl)
+spared_by_digit T5 _ = (refl, refl, refl)
+spared_by_digit T6 _ = (refl, refl, refl)
+spared_by_digit A0 _ = (refl, refl, refl)
+spared_by_digit A1 _ = (refl, refl, refl)
+spared_by_digit A2 _ = (refl, refl, refl)
+spared_by_digit _ never = absurd (cc only never)
+
+-- A register whose value at the start is known has the next one after some code.
+then : (at : Register) (first second : List Instruction) (f : ℕ → ℕ) (n : ℕ) (s : Core)
+    → read at (finish first s) ≡ n
+    → ((s : Core) → read at (finish second s) ≡ f (read at s))
+    → read at (finish (first ++ second) s) ≡ f n
+then at first second f n s is step =
+    ap (read at) (finish_both first second s) ∙ step (finish first s) ∙ ap f is
+
+finds : (at : Register) (s : Core)
+    → has_digit at ≡ true
+    → read at (finish (find_digit at) s) ≡ parities (read T3 s)
+finds at s can =
+    let by = λ (n : ℕ) (s : Core). widens at n s can in
+    let first = [ Shift Slli T2 T3 1, Reg Xor at T3 T2 ] in
+    let v = read T3 s in
+    let chain : (n : ℕ) (rest : List Instruction) (f : ℕ → ℕ)
+        → ((s : Core) → read at (finish rest s) ≡ f (read at s))
+        → (s : Core) → read at (finish (widen at n ++ rest) s) ≡ f (Ranks.widen n (read at s)) =
+      λ n rest f step s. then at (widen at n) rest f _ s (by n s) step in
+    then at first (widen at 2 ++ (widen at 4 ++ (widen at 8 ++ (widen at 16 ++ widen at 32))))
+      (λ n. Ranks.widen 32 (Ranks.widen 16 (Ranks.widen 8 (Ranks.widen 4 (Ranks.widen 2 n))))) _ s
+      (starts at s can)
+      (chain 2 (widen at 4 ++ (widen at 8 ++ (widen at 16 ++ widen at 32)))
+        (λ n. Ranks.widen 32 (Ranks.widen 16 (Ranks.widen 8 (Ranks.widen 4 n))))
+        (chain 4 (widen at 8 ++ (widen at 16 ++ widen at 32))
+          (λ n. Ranks.widen 32 (Ranks.widen 16 (Ranks.widen 8 n)))
+          (chain 8 (widen at 16 ++ widen at 32) (λ n. Ranks.widen 32 (Ranks.widen 16 n))
+            (chain 16 (widen at 32) (Ranks.widen 32) (by 32)))))
+
+-- One digit of the numbers of zeros, and what is left for the next ones
+record Digit (mask unit : ℕ) (at : Register) (s : Core) : Type 0 where
+  chooses : Chooses mask unit (read at (finish (next_digit at) s))
+  counts : Counts mask (read T3 (finish (next_digit at) s)) (unit * 2)
+  keeps_word : read T0 (finish (next_digit at) s) ≡ read T0 s
+
+digit : (mask unit : ℕ) (at : Register) (s : Core)
+    → has_digit at ≡ true
+    → Counts mask (read T3 s) unit
+    → Digit mask unit at s
+digit mask unit at s can counted =
+    let (spares_gaps, spares_at, spares_word) = spared_by_digit at can in
+    let v = read T3 s in
+    let t = finish (find_digit at) s in
+    let both = finish_both (find_digit at) (thin_gaps at) s in
+    let is_at : read at (finish (next_digit at) s) ≡ parities v =
+      ap (read at) both ∙ keeps at (thin_gaps at) t spares_at ∙ finds at s can in
+    let is_rest : read T3 (finish (next_digit at) s) ≡ thin v =
+      ap (read T3) both
+      ∙ thins at t can
+      ∙ ap₂ (λ k p. N.bit_xor k (N.bit_and k p)) (keeps T3 (find_digit at) s spares_gaps)
+          (finds at s can) in
+    record {
+      chooses = subst (Chooses mask unit) (sym is_at) (Ranks.digits mask v unit counted);
+      counts =
+          subst (λ k. Counts mask k (unit * 2)) (sym is_rest) (Ranks.thinner mask v unit counted);
+      keeps_word = keeps T0 (next_digit at) s spares_word;
+    }
+
+-- ## Packing
+
+record IsPacked (mask x unit : ℕ) (s : Core) : Type 0 where
+  packed : Packed mask x (read T0 s) unit
+  counts : Counts mask (read T3 s) unit
+
+packs : (mask x by : ℕ) (s : Core)
+    → 0 < by
+    → IsPacked mask x by s
+    → IsPacked mask x (by * 2) (finish (pack by) s)
+unfolding rop_value sop_value
+packs mask x by s positive it =
+    let d = digit mask by T4 s refl it.counts in
+    let t = finish (next_digit T4) s in
+    let both = finish_both (next_digit T4) (sink by) s in
+    record {
+      packed =
+          subst (λ v. Packed mask x v (by * 2)) (sym (ap (read T0) both))
+            (Ranks.sinks mask x (read T0 t) (read T4 t) by positive d.chooses
+              (subst (λ v. Packed mask x v by) (sym d.keeps_word) it.packed));
+      counts = subst (λ v. Counts mask v (by * 2)) (sym (ap (read T3) both)) d.counts;
+    }
+
+then_packs : (mask x by : ℕ) (rest : List Instruction)
+    → 0 < by
+    → ((s : Core) → IsPacked mask x (by * 2) s → Packed mask x (read T0 (finish rest s)) 64)
+    → (s : Core) → IsPacked mask x by s
+    → Packed mask x (read T0 (finish (pack by ++ rest) s)) 64
+then_packs mask x by rest positive next s it =
+    subst (λ s. Packed mask x (read T0 s) 64) (sym (finish_both (pack by) rest s))
+      (next (finish (pack by) s) (packs mask x by s positive it))
+
+packs_all :
+    (mask x : ℕ) (s : Core) → IsPacked mask x 1 s → Packed mask x (read T0 (finish pack_all s)) 64
+packs_all mask x =
+    let from_16 =
+      then_packs mask x 16 (pack 32) (omega only)
+        λ s it. (packs mask x 32 s (omega only) it).packed in
+    let from_8 = then_packs mask x 8 (pack 16 ++ pack 32) (omega only) from_16 in
+    let from_4 = then_packs mask x 4 (pack 8 ++ (pack 16 ++ pack 32)) (omega only) from_8 in
+    let from_2 =
+      then_packs mask x 2 (pack 4 ++ (pack 8 ++ (pack 16 ++ pack 32))) (omega only) from_4 in
+    then_packs mask x 1 (pack 2 ++ (pack 4 ++ (pack 8 ++ (pack 16 ++ pack 32)))) (omega only) from_2
+
+-- ## Spreading
+
+Spreads : (mask x unit : ℕ) (code : List Instruction) → Type 0
+Spreads mask x unit code =
+    (s : Core)
+    → read T0 s ≡ x
+    → Counts mask (read T3 s) unit
+    → Spread mask x (read T0 (finish code s)) unit
+
+spreads : (mask x by : ℕ) (at : Register) (inner : List Instruction)
+    → 0 < by
+    → has_digit at ≡ true
+    → spares at inner ≡ true
+    → Spreads mask x (by * 2) inner
+    → Spreads mask x by (spread by at inner)
+unfolding Spreads
+spreads mask x by at inner positive can spared goes s is_x counted =
+    let d = digit mask by at s can counted in
+    let t = finish (next_digit at) s in
+    let u = finish inner t in
+    let last : read T0 (finish (spread by at inner) s) ≡ Ranks.lift by (read at t) (read T0 u) =
+      ap (read T0) (finish_both (next_digit at) (inner ++ Code.lift by at) s)
+      ∙ ap (read T0) (finish_both inner (Code.lift by at) t)
+      ∙ lifted at by u can
+      ∙ ap (λ k. Ranks.lift by k (read T0 u)) (keeps at inner t spared) in
+    subst (λ v. Spread mask x v by) (sym last)
+      (Ranks.lifts mask x (read T0 u) (read at t) by positive d.chooses
+        (goes t (d.keeps_word ∙ is_x) d.counts))
+
+spreads_all : (mask x : ℕ) → Spreads mask x 1 spread_all
+unfolding Spreads
+spreads_all mask x =
+    let none : Spreads mask x 64 [] =
+      λ s is_x _ place _. ap (λ v. test_bit v (Ranks.after mask 64 place)) is_x in
+    let from_32 = spreads mask x 32 A2 [] (omega only) refl refl none in
+    let from_16 = spreads mask x 16 A1 (spread 32 A2 []) (omega only) refl refl from_32 in
+    let from_8 =
+      spreads mask x 8 A0 (spread 16 A1 (spread 32 A2 [])) (omega only) refl refl from_16 in
+    let inner_4 = spread 8 A0 (spread 16 A1 (spread 32 A2 [])) in
+    let from_4 = spreads mask x 4 T6 inner_4 (omega only) refl refl from_8 in
+    let from_2 = spreads mask x 2 T5 (spread 4 T6 inner_4) (omega only) refl refl from_4 in
+    spreads mask x 1 T4 (spread 2 T5 (spread 4 T6 inner_4)) (omega only) refl refl from_2
+
+-- ## Results
+
+pub extract_is_plain : (own : IntTy) → are_plain (extract own) ≡ true
+extract_is_plain u8 = refl
+extract_is_plain _ = refl
+
+pub deposit_is_plain : (own : IntTy) → are_plain (deposit own) ≡ true
+deposit_is_plain u8 = refl
+deposit_is_plain _ = refl
+
+-- The mask of an operator, without the bits above its type
+mod _ (own : IntTy) (short : is_short own ≡ true) (a b : ℤ) (s : Core)
+    (is_x : read T0 s ≡ wide own (to_bits own a))
+    (is_y : read T1 s ≡ wide own (to_bits own b)) where
+  few_bits : width own ≤ 64
+  few_bits = width_small own short
+
+  mask : ℕ
+  mask = to_bits own b
+
+  mask_small : mask < 2 ^ width own
+  unfolding mask
+  mask_small = to_bits-lt own b
+
+  mask_word : mask < 2 ^ 64
+  mask_word = omega only (mask_small, native.Bits.two-pow-le-two-pow (width own) 64 few_bits)
+
+  t : Core
+  t = finish (find_gaps own) s
+
+  is_mask : read T1 t ≡ mask
+  unfolding t mask sop_value
+  is_mask =
+      ap (λ n. shift_right (shift_left 64 n (64 - width own)) (64 - width own)) is_y
+      ∙ cleared own (wide own (to_bits own b)) short (Words.word_small own short b b b)
+      ∙ Words.word_low own short b b b
+
+  gaps_found : read T3 t ≡ gaps mask
+  unfolding t sop_value iop_value sign_extend
+  gaps_found = ap (λ m. shift_left 64 (N.bit_xor m (2 ^ 64 - 1)) 1) is_mask
+
+  is_gaps : Counts mask (read T3 t) 1
+  is_gaps = subst (λ k. Counts mask k 1) (sym gaps_found) (Ranks.at_first mask)
+
+  is_word : read T0 t ≡ wide own (to_bits own a)
+  unfolding t
+  is_word = is_x
+
+  low_place :
+      (place : ℕ) → place < width own → test_bit (read T0 t) place ≡ bit_at (to_bits own a) place
+  low_place place inside =
+      sym (native.Bits.test_bit-mod-two-pow (width own) (read T0 t) place ∙ grind_qf only inside)
+      ∙ ap (λ n. test_bit n place)
+          (ap (λ n. n % 2 ^ width own) is_word ∙ Words.word_low own short a a a)
+      ∙ test_bit_def (to_bits own a) place
+
+  pub extracted_result :
+      read T0 (finish (extract own) s) ≡ word_of (int own (bitwise (extracted (width own)) own a b))
+  unfolding t mask rop_value
+  extracted_result =
+      let w = width own in
+      let x = read T0 t in
+      let bits = to_bits own a in
+      let taken = execute (Reg And T0 T0 T1) 0 t in
+      let rest = Reg And T0 T0 T1 ∷ (pack_all ++ narrow own) in
+      let e = extracted w bits (to_bits own b) in
+      let less : e < 2 ^ w = Ranks.extracted_less w bits (to_bits own b) in
+      let start : IsPacked mask x 1 taken = record {
+        packed =
+            subst (λ m. Packed mask x (N.bit_and x m) 1) (sym is_mask)
+              (Ranks.starts_packed mask x mask_word);
+        counts = is_gaps;
+      } in
+      let is : read T0 (finish pack_all taken) ≡ e =
+        Ranks.all_packed w bits mask x _ few_bits mask_small low_place
+          (packs_all mask x taken start) in
+      ap (read T0) (finish_both (find_gaps own) rest s)
+      ∙ ap (read T0) (finish_both pack_all (narrow own) taken)
+      ∙ narrows_to own (finish pack_all taken) e (from_bits own e) short is
+          (omega only (less, native.Bits.two-pow-le-two-pow w 64 few_bits),
+            native.Nat.mod-eq_of_lt less ∙ sym (to_bits-from_bits own e less))
+
+  pub deposited_result :
+      read T0 (finish (deposit own) s) ≡ word_of (int own (bitwise (deposited (width own)) own a b))
+  unfolding t mask rop_value Spreads
+  deposited_result =
+      let w = width own in
+      let x = read T0 t in
+      let bits = to_bits own a in
+      let last = Reg And T0 T0 T1 ∷ narrow own in
+      let u = finish spread_all t in
+      let e = N.bit_and (read T0 u) mask in
+      let d = deposited w bits (to_bits own b) in
+      let is : d ≡ e % 2 ^ w =
+        Ranks.all_spread w bits mask x (read T0 u) few_bits low_place
+          (spreads_all mask x t refl is_gaps) in
+      let less : d < 2 ^ w =
+        subst (λ n. n < 2 ^ w) (sym is) (native.Nat.mod-lt e (two-pow-pos w)) in
+      ap (read T0) (finish_both (find_gaps own) (spread_all ++ last) s)
+      ∙ ap (read T0) (finish_both spread_all last t)
+      ∙ narrows_to own (execute (Reg And T0 T0 T1) 0 u) e (from_bits own d) short
+          (ap (N.bit_and (read T0 u)) (keeps T1 spread_all t refl ∙ is_mask))
+          (omega only (native.Bits.bit_and-le_right (read T0 u) mask, mask_word),
+            sym is ∙ sym (to_bits-from_bits own d less))

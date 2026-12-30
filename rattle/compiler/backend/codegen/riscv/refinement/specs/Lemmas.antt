@@ -9,6 +9,8 @@ pub mod Operators
 pub mod Placements
 pub mod Places
 pub mod Jumps
+pub mod Ranks
+pub mod Packing
 pub mod Results
 pub mod Reversing
 pub mod Runs

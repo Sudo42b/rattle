@@ -1,6 +1,6 @@
 # 3단계: baseline 생성기를 RISC-V로 포팅
 
-상태: **진행 중** (3.1~3.4와 조각 1a, 1b, 1c-1, 1c-2의 포화 연산, 회전, 비트 세기, 바이트·비트 뒤집기 완료, 다음은 1c-2의 `bit_deposit`·`bit_extract`). 선행 조건인 2단계는 2026-12-27에 끝났다. 브랜치: `rv64-embedded`.
+상태: **진행 중** (3.1~3.4와 조각 1a, 1b, 1c-1, 1c-2의 포화 연산, 회전, 비트 세기, 바이트·비트 뒤집기, `bit_deposit`·`bit_extract` 완료, 다음은 1c-2의 `carryless_mul`). 선행 조건인 2단계는 2026-12-27에 끝났다. 브랜치: `rv64-embedded`.
 
 ## 목표
 
@@ -49,7 +49,7 @@ MIR을 rv64 기계어로 내리는 baseline 생성기를 만들고, x86 baseline
 
 | 조각 | 범위 |
 |---|---|
-| 1 | 제네릭이 없는 정수 함수. 1a(완료, `logs/step3b-riscv-integers.md`)는 대입과 `return`만 있는 직선 코드, 1b는 분기(완료, `logs/step3b-riscv-branches.md`)와 반복(완료, `logs/step3b-riscv-loops.md`), 1c는 나머지 정수 연산과 변환. 1c-1(완료, `logs/step3b-riscv-operators.md`)은 나눗셈, 시프트, `min`·`max`, NAND, `three_way`, 단항 연산, `bool` 연산, 변환이고, 1c-2는 포화 연산과 변환(완료, `logs/step3b-riscv-saturation.md`), 회전(완료, `logs/step3b-riscv-rotations.md`), 비트 세기(완료, `logs/step3b-riscv-counts.md`), 바이트·비트 뒤집기(완료, `logs/step3b-riscv-reversals.md`), `bit_deposit`·`bit_extract`, `carryless_mul` |
+| 1 | 제네릭이 없는 정수 함수. 1a(완료, `logs/step3b-riscv-integers.md`)는 대입과 `return`만 있는 직선 코드, 1b는 분기(완료, `logs/step3b-riscv-branches.md`)와 반복(완료, `logs/step3b-riscv-loops.md`), 1c는 나머지 정수 연산과 변환. 1c-1(완료, `logs/step3b-riscv-operators.md`)은 나눗셈, 시프트, `min`·`max`, NAND, `three_way`, 단항 연산, `bool` 연산, 변환이고, 1c-2는 포화 연산과 변환(완료, `logs/step3b-riscv-saturation.md`), 회전(완료, `logs/step3b-riscv-rotations.md`), 비트 세기(완료, `logs/step3b-riscv-counts.md`), 바이트·비트 뒤집기(완료, `logs/step3b-riscv-reversals.md`), `bit_deposit`·`bit_extract`(완료, `logs/step3b-riscv-packing.md`), `carryless_mul` |
 | 2 | 구조체와 포인터 접근 |
 | 3 이후 | 호출(라벨과 재배치 포함), 제네릭 표 등. 순서는 미정 |
 
@@ -128,6 +128,14 @@ RV64IM에는 비트를 세거나 뒤집는 명령이 없다(Zbb, Zbc가 없다).
 - `swap_bytes`는 `s`가 8, 16, 32인 세 단계, `reverse_bits`는 1, 2, 4까지 더한 여섯 단계다. 언제나 64비트 전체를 뒤집는다.
 - 좁은 타입의 비트는 뒤집은 뒤 워드의 맨 위에 있다. `64 - w`만큼 내리고 타입에 맞게 좁힌다.
 - 길이는 `swap_bytes` 27~29개, `reverse_bits` 63~65개다.
+
+`bit_extract`와 `bit_deposit`의 코드:
+
+- `bit_extract`에서 마스크 아래의 비트는 "그 자리 아래에 있는 마스크의 0 개수"만큼 내려간다. `bit_deposit`은 같은 만큼 올라간다.
+- 개수는 여섯 자리 이진수다. 한 자리는 "그 자리까지 있는 0의 홀짝"이라, 시프트와 XOR 여섯 번으로 64자리를 한꺼번에 구한다. 그다음 0을 하나 걸러 하나씩 남기면 홀짝이 다음 자리가 된다.
+- `bit_extract`는 낮은 자리부터 1, 2, 4, …, 32칸씩 내린다. `bit_deposit`은 여섯 자리를 모두 구해 두고 높은 자리부터 올린다.
+- 그래서 `bit_deposit`에는 임시 레지스터가 여섯 개 더 필요하다. `t4`~`t6`과 `a0`~`a2`를 쓴다. 인자는 함수 첫머리에서 메모리로 옮기므로 그 뒤로는 비어 있다.
+- 길이는 둘 다 113~115개다.
 
 ## 범위 결정 (2026-12-28)
 

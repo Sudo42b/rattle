@@ -41,6 +41,7 @@ whose body has assignments, `cond`, `switch`, `block`, `loop`, `exit`, `return` 
 - `+`, `-`, `*`, `/`, `%` or `abs` of integers, strict, wrapping or saturating, `<<` or `>>`, strict or wrapping, and rotations
 - `&`, `|`, `^`, NAND, NOT or a comparison, of integers or `bool`s, and `min`, `max`, `three_way` or a negation of integers
 - a count of the ones, the leading zeros or the trailing zeros of an integer, and its bytes or bits in reverse order
+- `bit_extract` and `bit_deposit` of integers
 - a cast from an integer or a `bool` to an integer, strict or truncating, and a saturating cast from an integer to an integer
 
 What is left out:
