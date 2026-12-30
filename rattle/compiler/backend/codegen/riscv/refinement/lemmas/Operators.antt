@@ -71,8 +71,8 @@ shifted any_nan _ _ _ value _ never = absurd (none-ne-some value never)
 
 mod _ {image : Image} {over : ℕ}
     {is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47}
-    {Goal : ℕ → Core → Type 0} {start : Core} {count low top : ℕ} (room : HasRoom count low top)
-    {word : ℕ → Option ℕ} where
+    {Goal : ℕ → Core → Type 0} {start : Core} {homes : List ℕ} {size low top : ℕ}
+    (room : HasRoom homes size low top) {word : ℕ → Option ℕ} where
   abbrev Goes : ℕ → Core → Type 0
   Goes = Runs image (range low (top - low)) Goal
 
@@ -81,7 +81,7 @@ mod _ {image : Image} {over : ℕ}
   With rest n =
       (there : ℕ) (after : Core)
       → HasRest image over there rest
-      → InFrame start low top word after
+      → InFrame homes start low top word after
       → read T0 after ≡ n
       → Goes there after
 
@@ -92,7 +92,7 @@ mod _ {image : Image} {over : ℕ}
       → destination i here s ≡ add_bits 64 here 4
       → StaysIn (range low (top - low)) (access_of i s)
       → execute i here s ≡ set T0 n s
-      → InFrame start low top word s
+      → InFrame homes start low top word s
       → With rest n
       → Goes here s
   t0 i rest n has can on stays is frame next =
@@ -110,7 +110,7 @@ mod _ {image : Image} {over : ℕ}
             × CanExecute second here s
             × (destination second here s ≡ add_bits 64 here 4)
             × StaysIn (range low (top - low)) (access_of second s))
-      → InFrame start low top word s
+      → InFrame homes start low top word s
       → read T0 s ≡ n
       → With rest made
       → Goes here s
@@ -126,7 +126,7 @@ mod _ {image : Image} {over : ℕ}
       → is_short own ≡ true
       → n < 2 ^ 64
       → HasRest image over here (narrow own ++ rest)
-      → InFrame start low top word s
+      → InFrame homes start low top word s
       → read T0 s ≡ n
       → With rest (wide own n)
       → Goes here s
@@ -184,7 +184,7 @@ mod _ {image : Image} {over : ℕ}
       → execute i here s ≡ set T0 made s
       → made < 2 ^ 64
       → wide own made ≡ result
-      → InFrame start low top word s
+      → InFrame homes start low top word s
       → With rest result
       → Goes here s
   arithmetic own i rest made result short has can on stays is small same frame next =
@@ -199,7 +199,7 @@ mod _ {image : Image} {over : ℕ}
       → destination i here s ≡ add_bits 64 here 4
       → StaysIn (range low (top - low)) (access_of i s)
       → execute i here s ≡ set T0 (cond b 1 0) s
-      → InFrame start low top word s
+      → InFrame homes start low top word s
       → With rest (word_of (bool b))
       → Goes here s
   compares i rest b = t0 i rest (cond b 1 0)
@@ -292,7 +292,7 @@ mod _ {image : Image} {over : ℕ}
     straight : (code rest : List Instruction) (value : Value) {here : ℕ} {s : Core}
         → are_plain code ≡ true
         → HasRest image over here (code ++ rest)
-        → InFrame start low top word s
+        → InFrame homes start low top word s
         → read T0 (finish code s) ≡ word_of value
         → With rest (word_of value)
         → Goes here s
@@ -324,7 +324,7 @@ mod _ {image : Image} {over : ℕ}
         → operate op own ≡ some code
         → int_binary op own a n ≡ some value
         → HasRest image over here (code ++ rest)
-        → InFrame start low top word s
+        → InFrame homes start low top word s
         → read T0 s ≡ x
         → read T1 s ≡ wide other (to_bits other n)
         → With rest (word_of value)
@@ -390,7 +390,7 @@ mod _ {image : Image} {over : ℕ}
     Code i rest here = HasRest image over here (i ∷ narrow own ++ rest)
 
     mod _ (value : Value) (rest : List Instruction) {here : ℕ} {s : Core}
-        (frame : InFrame start low top word s) (loaded : Loaded s)
+        (frame : InFrame homes start low top word s) (loaded : Loaded s)
         (next : With rest (word_of value)) where
       unfolding rop_value add_bits sub_bits
 
@@ -427,7 +427,7 @@ mod _ {image : Image} {over : ℕ}
         → operate op own ≡ some code
         → int_binary op own a b ≡ some value
         → HasRest image over here (code ++ rest)
-        → InFrame start low top word s
+        → InFrame homes start low top word s
         → Loaded s
         → With rest (word_of value)
         → Goes here s

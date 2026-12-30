@@ -10,6 +10,7 @@ pub mod Kinds
 pub mod Operators
 pub mod Placements
 pub mod Places
+pub mod Homes
 pub mod Jumps
 pub mod Ranks
 pub mod Packing

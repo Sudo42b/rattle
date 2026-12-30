@@ -13,8 +13,8 @@ from Rattle.riscv_assembler.specs.Instructions use
 from Rattle.riscv_assembler.specs.Machine use
     CanExecute, Core, access_of, destination, effective, execute, read, read_number, set, stored
 from Rattle.riscv_refinement.specs.Code use
-    AreSound, Plan, Scalar, code_body, code_of, frame_size, has_code, has_zeros, is_covered,
-    is_generic, moved_bytes, scalar_of, store_home, store_parameters, width_of
+    AreSound, Plan, Scalar, code_body, code_of, frame_size, has_code, has_zeros, homes_of,
+    is_covered, is_generic, moved_bytes, scalar_of, store_home, store_parameters, width_of
 from Rattle.riscv_refinement.specs.Convention use
     HasReturned, Holds, IsStart, Passing, Signature, arguments_end, direct_passing, in_word,
     signature_by, signature_of, type_of, widened, word_bytes, word_passing, word_register
@@ -30,6 +30,7 @@ from Rattle.riscv_refinement.specs.Lemmas.Contents use
 from Rattle.riscv_refinement.specs.Lemmas.Encodings use holds_word
 from Rattle.riscv_refinement.specs.Lemmas.Functions use
     Finishes, IsDone, runs_from, runs_from_head, runs_from_load, runs_function
+from Rattle.riscv_refinement.specs.Lemmas.Homes use are_homes
 from Rattle.riscv_refinement.specs.Lemmas.Places use AreTyped, IsHead, IsLoad, IsStore, Waits
 from Rattle.riscv_refinement.specs.Lemmas.Runs use
     HasRest, HasRoom, InFrame, Runs, RunsOn, is_scratch, next_is, sets, stored_elsewhere, with_end
@@ -43,7 +44,6 @@ from Rattle.riscv_refinement.specs.Processor use
 from RattleDenotation.Context use Context, has_type, have_types
 from RattleDenotation.Denotation use
     Flow, finish_with, normally, or_fault, reserving, returned_value
-from RattleDenotation.Expressions use Locals
 from RattleDenotation.Operations use Call, Op, call, for_frame, for_tables, on_memory, reserve
 from RattleDenotation.Program use tree_for
 from RattleDenotation.Tables use builds_tables
@@ -96,19 +96,22 @@ pub record IsCovered (plan : Plan) (code : List Instruction) : Type 0 where
   pub is_plain : is_generic plan.f.generics ≡ false
   pub has_no_table : builds_tables plan.f ≡ false
   pub are_few : length plan.f.parameters ≤ 8
-  pub have_homes : length (local_types plan.f) ≤ 253
+  pub is_small : frame_size plan.shapes (local_types plan.f) < 2 ^ 11
   pub has_result : has_code (scalar_of plan.f.result) ≡ true
   pub have : HaveCode (local_types plan.f)
   pub body : List Instruction
   pub is_body :
       code_body plan.shapes
         (local_types plan.f)
-        (frame_size (length (local_types plan.f)))
+        (frame_size plan.shapes (local_types plan.f))
         0 [] plan.f.body
       ≡ some body
   pub is_code :
-      (OpImm Addi Sp Sp (2 ^ 12 - frame_size (length (local_types plan.f)))
-          ∷ store_parameters 0 (length plan.f.parameters)
+      (OpImm Addi Sp Sp (2 ^ 12 - frame_size plan.shapes (local_types plan.f))
+          ∷ store_parameters
+              (homes_of plan.shapes (local_types plan.f))
+              0
+              (length plan.f.parameters)
         ++ body)
       ≡ code
 
@@ -116,19 +119,22 @@ pub covered :
     (plan : Plan) (code : List Instruction) → code_of plan ≡ some code → IsCovered plan code
 covered plan code is = by_test (is_covered plan) refl is
   where
-    count : ℕ
-    count = length (local_types plan.f)
+    homes : List ℕ
+    homes = homes_of plan.shapes (local_types plan.f)
+
+    size : ℕ
+    size = frame_size plan.shapes (local_types plan.f)
 
     whole : List Instruction → List Instruction
     whole body =
-        OpImm Addi Sp Sp (2 ^ 12 - frame_size count) ∷ store_parameters 0 (length plan.f.parameters)
+        OpImm Addi Sp Sp (2 ^ 12 - size) ∷ store_parameters homes 0 (length plan.f.parameters)
         ++ body
 
     by_test : (test : Bool)
         → is_covered plan ≡ test
         → cond test
             (bind
-              (code_body plan.shapes (local_types plan.f) (frame_size count) 0 [] plan.f.body)
+              (code_body plan.shapes (local_types plan.f) size 0 [] plan.f.body)
               λ body. some (whole body))
             none
           ≡ some code
@@ -136,14 +142,13 @@ covered plan code is = by_test (is_covered plan) refl is
     by_test false _ never = absurd (none-ne-some code never)
     by_test true passes same =
         let (body, is_body, made) =
-          bind_found
-            (code_body plan.shapes (local_types plan.f) (frame_size count) 0 [] plan.f.body)
+          bind_found (code_body plan.shapes (local_types plan.f) size 0 [] plan.f.body)
             (λ body. some (whole body)) same in
         record {
           is_plain = grind_qf only passes;
           has_no_table = grind_qf only passes;
           are_few = grind_qf only passes;
-          have_homes = grind_qf only passes;
+          is_small = grind_qf only passes;
           has_result = grind_qf only passes;
           have = grind_qf only passes;
           body = body;
@@ -283,8 +288,11 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
   abbrev context : Context
   context = own_context setting.program.declarations
 
-  abbrev count : ℕ
-  count = length (local_types plan.f)
+  abbrev homes : List ℕ
+  homes = homes_of plan.shapes (local_types plan.f)
+
+  abbrev frame : ℕ
+  frame = frame_size plan.shapes (local_types plan.f)
 
   mod _ (site : CallSite) (start : State processor) (same_id : site.callee.id ≡ id)
       (is_own : HasOwnEntry processor setting site)
@@ -296,7 +304,7 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
     top = read Sp core
 
     abbrev low : ℕ
-    low = top - frame_size count
+    low = top - frame
 
     abbrev mine : Range
     mine = range low (top - low)
@@ -329,8 +337,8 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
         chip.program_counter start.cpu.registers
         + 4
           * length (
-              OpImm Addi Sp Sp (2 ^ 12 - frame_size count)
-                ∷ store_parameters 0 (length plan.f.parameters)
+              OpImm Addi Sp Sp (2 ^ 12 - frame)
+                ∷ store_parameters homes 0 (length plan.f.parameters)
               ++ c.body)
 
     -- MIR has this tree left.
@@ -389,9 +397,7 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
       pub waits :
           Waits context
             (local_types plan.f)
-            plan.shapes
-            (frame_size count)
-            setting.image over ending
+            plan.shapes frame setting.image over ending
             (IsPublic Describes memory)
             (core_with seen)
             low top left here last
@@ -496,11 +502,12 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
       is_low address n found =
           let mapped = valid.0.is_mapped address (grind_qf only found) in omega only mapped.1
 
-      room : HasRoom count low top
+      room : HasRoom homes frame low top
       room = record {
-        is_few = c.have_homes;
-        is_size = omega only (is_inside_stack, c.have_homes);
-        is_aligned = omega only (is_inside_stack, c.have_homes, s.is_aligned);
+        are_homes = are_homes plan.shapes (local_types plan.f);
+        is_small = c.is_small;
+        is_size = omega only (is_inside_stack, c.is_small);
+        is_aligned = omega only (is_inside_stack, c.is_small, s.is_aligned);
         is_low = is_top_low;
       }
 
@@ -552,7 +559,7 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
         is_ours address inside =
             is_spill holding well_formed address
               (grind_qf only (inside, frame_ends_at, is_top_low, is_inside_stack))
-              (grind_qf only (inside, is_inside_stack, room.is_size, c.have_homes))
+              (grind_qf only (inside, is_inside_stack, room.is_size, c.is_small))
               λ _ part never _. none-ne-some part never
 
         not_ours : (id : BlockId) (block : Block) (address : ℕ)
@@ -734,9 +741,7 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
             → from.instructions ≤ amount
             → IsHead context
                 (local_types plan.f)
-                plan.shapes
-                (frame_size count)
-                setting.image over ending Public
+                plan.shapes frame setting.image over ending Public
                 (core_with seen)
                 low top left here now
             → Shows chip registers here now
@@ -822,22 +827,6 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
         address_is pointer size positive is all =
             let low = all.is_low in rw is (omega only (low, positive))
 
-        typed_are_few : (locals : Locals)
-            → AreTyped (IsPublic Describes memory) context (local_types plan.f) locals
-            → (local n : ℕ) → words locals local ≡ some n
-            → local < count
-        typed_are_few locals are local n = by_value (locals local) refl
-          where
-            by_value : (found : Option Value)
-                → locals local ≡ found
-                → elim found as (λ _. Option ℕ) [ some it ↦ some (word_of it) | none ↦ none ]
-                  ≡ some n
-                → local < count
-            by_value none _ never = absurd (none-ne-some n never)
-            by_value (some value) is _ =
-                let (ty, is_there, _, _) = are local value is in
-                is_within (local_types plan.f) local ty is_there
-
         -- Once MIR has made its access, the code makes the same, and runs on.
         goes_by : {after : Memory} {now_seen : ℕ → ℕ} (later : List Access)
             → Holding after now_seen
@@ -886,9 +875,7 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
         goes_load :
             IsLoad context
               (local_types plan.f)
-              plan.shapes
-              (frame_size count)
-              setting.image over ending
+              plan.shapes frame setting.image over ending
               (IsPublic Describes memory)
               (core_with seen)
               low top left here now
@@ -937,7 +924,7 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
                 >>= finish_with context (local_types plan.f) at.at.locals at.target
                 >>= at.at.next
 
-            frame : InFrame (core_with seen) low top (words at.at.locals) now
+            frame : InFrame homes (core_with seen) low top (words at.at.locals) now
             frame = at.at.has_frame
 
             agrees : Agree Describes memory now.bytes
@@ -1004,9 +991,9 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
                       (standing memory later tree (suc steps) registers now.bytes amount))
                   (sym same_tree)
                   (goes_by later holding well_formed (finishing value) i
-                    (set T0 (word_of value) now) (store_home T0 at.target ∷ at.at.rest)
-                    at.at.is_here tt refl
-                    (subst (λ a. AllPass can_read (range a size)) (sym is_address) passes) word
+                    (set T0 (word_of value) now) (store_home T0 at.home ∷ at.at.rest) at.at.is_here
+                    tt refl (subst (λ a. AllPass can_read (range a size)) (sym is_address) passes)
+                    word
                     (runs_from_load context has_words {Public = IsPublic Describes memory} tt plan.f
                       plan.shapes are_sound (core_with seen) low top ending is_low room refl
                       s.can_return (number_is_word 1) c.have (λ _. refl) at value is_a
@@ -1015,9 +1002,7 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
         goes_store :
             IsStore context
               (local_types plan.f)
-              plan.shapes
-              (frame_size count)
-              setting.image over ending
+              plan.shapes frame setting.image over ending
               (IsPublic Describes memory)
               (core_with seen)
               low top left here now
@@ -1105,9 +1090,7 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
                             stores a also in
                         absurd (grind_qf only (private, taken)))
                       λ is. is in
-                let frame =
-                  frame_after_access size address word room
-                    (typed_are_few at.at.locals at.at.are_typed) apart at.at.has_frame in
+                let frame = frame_after_access size address word room apart at.at.has_frame in
                 goes_by later now_holding still_formed onward i last at.at.rest at.at.is_here tt
                   refl
                   (subst (λ a. AllPass (is_writable setting after later) (range a size))
@@ -1122,9 +1105,7 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
         goes_waiting :
             Waits context
               (local_types plan.f)
-              plan.shapes
-              (frame_size count)
-              setting.image over ending
+              plan.shapes frame setting.image over ending
               (IsPublic Describes memory)
               (core_with seen)
               low top left here now
@@ -1155,8 +1136,8 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
                   are_public)
                 c.have (λ _. refl) c.is_body
                 (with_end setting.image (chip.program_counter start.cpu.registers)
-                  (OpImm Addi Sp Sp (2 ^ 12 - frame_size count)
-                      ∷ store_parameters 0 (length plan.f.parameters)
+                  (OpImm Addi Sp Sp (2 ^ 12 - frame)
+                      ∷ store_parameters homes 0 (length plan.f.parameters)
                     ++ c.body)
                   (subst (HasCode setting.image (chip.program_counter start.cpu.registers))
                     (sym c.is_code)

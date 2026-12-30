@@ -4,6 +4,7 @@ ghost { from Rattle.mir.specs.Items use function_of };
 ghost { from Rattle.mir.specs.Meaning use ty_of };
 ghost { from Rattle.riscv_backend.specs.Compiled use IsCompiled };
 ghost { from Rattle.riscv_backend.specs.Emits use Emits };
+ghost { from Rattle.riscv_backend.specs.Frames use AreNear };
 ghost { use Rattle.riscv_refinement.specs.Code };
 ghost { from RattleLanguage.Options use all };
 ghost { from std.List use map };
@@ -11,6 +12,7 @@ ghost { from std.Option use some };
 
 use crate::body::{collect, compile_body};
 use crate::emit::{emit, store_home};
+use crate::frame::lay_out;
 use crate::statement::scalar_of;
 use mir::{Entry, Function, List, Ty};
 use riscv_assembler::Instruction::OpImm;
@@ -36,13 +38,11 @@ pub fn compile(function: &Function<'_>) -> Option<Vec<u8>>
         return None;
     };
     let is_generic = function.generics.parameter_count > 0 || function.generics.terms.len() > 0;
-    if is_generic || function.parameters.len() > 8 || function.variables.len() > 253 {
+    if is_generic || function.parameters.len() > 8 {
         return None;
     }
     let parameters = function.parameters.len() as u32;
-    let count = parameters + function.variables.len() as u32;
-    if count > 253
-        || scalar_of(function.result).is_none()
+    if scalar_of(function.result).is_none()
         || !have_code(function.parameters.clone())
         || !have_code(function.variables.clone())
     {
@@ -52,12 +52,11 @@ pub fn compile(function: &Function<'_>) -> Option<Vec<u8>>
     let mut types = collect(function.parameters.clone());
     types.append(&mut collect(function.variables.clone()));
 
-    // `sp` stays a multiple of 16, and the size is never 0.
-    let size = (count / 2 + 1) * 16;
+    let frame = lay_out(&types)?;
     let mut out = Vec::new();
-    emit(&mut out, OpImm(ImmOp::Addi, Sp, Sp, (1 << 12) - size));
-    store_parameters(&mut out, parameters);
-    compile_body(&mut out, &types, size, function.body.clone())?;
+    emit(&mut out, OpImm(ImmOp::Addi, Sp, Sp, (1 << 12) - frame.size));
+    store_parameters(&mut out, &frame.homes, parameters);
+    compile_body(&mut out, &types, &frame, function.body.clone())?;
     Some(out)
 }
 
@@ -74,11 +73,11 @@ fn have_code(types: List<'_, Ty>) -> bool
     true
 }
 
-fn store_parameters(out: &mut Vec<u8>, count: u32)
-    requires { count ≤ 8 }
-    ensures { Emits out.old (some (Code.store_parameters 0 count)) out.new }
+fn store_parameters(out: &mut Vec<u8>, homes: &[u32], count: u32)
+    requires { (count ≤ 8) × (count ≤ length homes.now) × AreNear homes.now }
+    ensures { Emits out.old (some (Code.store_parameters homes.now 0 count)) out.new }
 {
     for index in 0..count {
-        store_home(out, ARGUMENTS[index as usize], index);
+        store_home(out, ARGUMENTS[index as usize], homes[index as usize]);
     }
 }

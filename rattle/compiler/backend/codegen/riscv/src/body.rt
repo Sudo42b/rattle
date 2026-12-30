@@ -3,6 +3,7 @@
 ghost { from Rattle.mir.specs.Bodies use arms_with, body_of, statement_of };
 ghost { from Rattle.mir.specs.Meaning use int_ty_of, operand_of, ty_of };
 ghost { from Rattle.riscv_backend.specs.Emits use Emits, OnSome };
+ghost { from Rattle.riscv_backend.specs.Frames use IsFrame };
 ghost { from Rattle.riscv_backend.specs.Puts use Puts, before };
 ghost { use Rattle.riscv_refinement.specs.Code };
 ghost { from RattleLanguage.Syntax use skip };
@@ -10,39 +11,45 @@ ghost { from std.List use map };
 
 use crate::emit::{emit, load_constant, store_home};
 use crate::ending::{Ending, emit_jump, emit_jump_back};
+use crate::frame::Frame;
 use crate::statement::{Scalar, compute, load_operand, scalar_of, store_to, widen};
 use mir::{Arm, Body, Element, IntTy, List, Operand, Statement, Ty};
 use riscv_assembler::Instruction::{Branch, Jalr, OpImm};
 use riscv_assembler::Register::{A0, Ra, Sp, T0, T1, Zero};
 use riscv_assembler::{BranchOp, ImmOp};
 
-/// Emits the code of a function's body, whose locals have these types, in a frame of `size` bytes.
-pub(crate) fn compile_body(out: &mut Vec<u8>, types: &[Ty], size: u32, body: Body<'_>) -> Option<()>
-    requires { (length types.now ≤ 253) × (size < 2 ^ 11) }
+/// Emits the code of a function's body, whose locals have these types, in this frame.
+pub(crate) fn compile_body(
+    out: &mut Vec<u8>,
+    types: &[Ty],
+    frame: &Frame,
+    body: Body<'_>,
+) -> Option<()>
+    requires { IsFrame (map ty_of types.now) frame.now }
     ensures {
         OnSome result (
-            Emits out.old (Code.code_body Code.natural (map ty_of types.now) size 0 [] (body_of body)) out.new)
+            Emits out.old (Code.code_body Code.natural (map ty_of types.now) frame.now.size 0 [] (body_of body)) out.new)
     }
 {
     let mut ending = Ending::new();
-    put_body(&mut ending, types, size, body)?;
+    put_body(&mut ending, types, frame, body)?;
     ending.append_to(out);
     Some(())
 }
 
-fn put_body(ending: &mut Ending, types: &[Ty], size: u32, body: Body<'_>) -> Option<()>
-    requires { (length types.now ≤ 253) × (size < 2 ^ 11) }
+fn put_body(ending: &mut Ending, types: &[Ty], frame: &Frame, body: Body<'_>) -> Option<()>
+    requires { IsFrame (map ty_of types.now) frame.now }
     ensures {
         OnSome result (
             Puts ending.old
               (λ below targets.
-                Code.code_body Code.natural (map ty_of types.now) size below targets (body_of body))
+                Code.code_body Code.natural (map ty_of types.now) frame.now.size below targets (body_of body))
               ending.new)
     }
 {
     let mut statements = statements_of(body);
     while let Some(statement) = statements.pop() {
-        put_statement(ending, types, size, statement)?;
+        put_statement(ending, types, frame, statement)?;
     }
     Some(())
 }
@@ -50,54 +57,52 @@ fn put_body(ending: &mut Ending, types: &[Ty], size: u32, body: Body<'_>) -> Opt
 fn put_statement(
     ending: &mut Ending,
     types: &[Ty],
-    size: u32,
+    frame: &Frame,
     statement: Statement<'_>,
 ) -> Option<()>
-    requires { (length types.now ≤ 253) × (size < 2 ^ 11) }
+    requires { IsFrame (map ty_of types.now) frame.now }
     ensures {
         OnSome result (
             Puts ending.old
               (λ below targets.
-                Code.code_statement Code.natural (map ty_of types.now) size below targets
+                Code.code_statement Code.natural (map ty_of types.now) frame.now.size below targets
                   (statement_of statement))
               ending.new)
     }
 {
-    let count = types.len() as u32;
+    let homes: &[u32] = &frame.homes;
     let mut piece = Vec::new();
     match statement {
         Statement::Assign(target, value) => {
-            if target >= count {
-                return None;
-            }
-            compute(&mut piece, count, value)?;
-            store_home(&mut piece, T0, target);
+            let home = *homes.get(target as usize)?;
+            compute(&mut piece, homes, value)?;
+            store_home(&mut piece, T0, home);
         }
         Statement::Cond(condition, on_true, on_false) => {
             let end = ending.count();
-            put_body(ending, types, size, on_false)?;
+            put_body(ending, types, frame, on_false)?;
             let middle = ending.count();
             ending.put_jump(end)?;
-            put_body(ending, types, size, on_true)?;
-            load_operand(&mut piece, count, T0, condition)?;
+            put_body(ending, types, frame, on_true)?;
+            load_operand(&mut piece, homes, T0, condition)?;
             emit(&mut piece, Branch(BranchOp::Bne, T0, Zero, 8));
             emit_jump(&mut piece, ending.count().saturating_sub(middle))?;
         }
         Statement::Switch(source, arms, otherwise) => {
             let own = integer_of(types, source)?;
-            put_arms(ending, types, size, own, arms, otherwise)?;
-            load_operand(&mut piece, count, T0, source)?;
+            put_arms(ending, types, frame, own, arms, otherwise)?;
+            load_operand(&mut piece, homes, T0, source)?;
         }
         Statement::Block(body) => {
             ending.open_block();
-            put_body(ending, types, size, body)?;
+            put_body(ending, types, frame, body)?;
             ending.close_block();
             return Some(());
         }
         Statement::Loop(body) => {
             let mut inside = ending.inside_loop()?;
             let end = inside.count();
-            put_body(&mut inside, types, size, body)?;
+            put_body(&mut inside, types, frame, body)?;
             let length = inside.count().saturating_sub(end);
             inside.append_to(&mut piece);
             emit_jump_back(&mut piece, length)?;
@@ -106,11 +111,11 @@ fn put_statement(
             emit_jump(&mut piece, ending.left_to(depth as usize)?)?;
         }
         Statement::Return(source) => {
-            load_operand(&mut piece, count, A0, source)?;
-            emit(&mut piece, OpImm(ImmOp::Addi, Sp, Sp, size));
+            load_operand(&mut piece, homes, A0, source)?;
+            emit(&mut piece, OpImm(ImmOp::Addi, Sp, Sp, frame.size));
             emit(&mut piece, Jalr(Zero, Ra, 0));
         }
-        Statement::Store(place, source) => store_to(&mut piece, count, place, source)?,
+        Statement::Store(place, source) => store_to(&mut piece, homes, place, source)?,
         Statement::Unreachable => return Some(()),
         _ => return None,
     }
@@ -121,28 +126,28 @@ fn put_statement(
 fn put_arms(
     ending: &mut Ending,
     types: &[Ty],
-    size: u32,
+    frame: &Frame,
     own: IntTy,
     arms: List<'_, Arm<'_>>,
     otherwise: Body<'_>,
 ) -> Option<()>
-    requires { (length types.now ≤ 253) × (size < 2 ^ 11) }
+    requires { IsFrame (map ty_of types.now) frame.now }
     ensures {
         OnSome result (
             Puts ending.old
               (λ below targets.
-                Code.code_arms Code.natural (map ty_of types.now) size (int_ty_of own) below targets
+                Code.code_arms Code.natural (map ty_of types.now) frame.now.size (int_ty_of own) below targets
                   (arms_with body_of arms otherwise))
               ending.new)
     }
 {
     let end = ending.count();
-    put_body(ending, types, size, otherwise)?;
+    put_body(ending, types, frame, otherwise)?;
     let mut arms = collect(arms);
     while let Some(arm) = arms.pop() {
         let middle = ending.count();
         ending.put_jump(end)?;
-        put_body(ending, types, size, arm.body)?;
+        put_body(ending, types, frame, arm.body)?;
         put_tests(ending, own, middle, arm.keys)?;
     }
     Some(())

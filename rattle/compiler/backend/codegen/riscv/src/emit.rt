@@ -43,16 +43,16 @@ fn append_bits(out: &mut Vec<u8>, d: Register, bits: u32)
     emit(out, OpImm(ImmOp::Addi, d, d, bits));
 }
 
-pub(crate) fn load_home(out: &mut Vec<u8>, d: Register, local: u32)
-    requires { local < 256 }
-    ensures { Emits out.old (some [ Code.load_home d local ]) out.new }
+pub(crate) fn load_home(out: &mut Vec<u8>, d: Register, home: u32)
+    requires { home < 2 ^ 11 }
+    ensures { Emits out.old (some [ Code.load_home d home ]) out.new }
 {
-    emit(out, Load(d, false, Width::Bits64, Register::Sp, 8 * local));
+    emit(out, Load(d, false, Width::Bits64, Register::Sp, home));
 }
 
-pub(crate) fn store_home(out: &mut Vec<u8>, from: Register, local: u32)
-    requires { local < 256 }
-    ensures { Emits out.old (some [ Code.store_home from local ]) out.new }
+pub(crate) fn store_home(out: &mut Vec<u8>, from: Register, home: u32)
+    requires { home < 2 ^ 11 }
+    ensures { Emits out.old (some [ Code.store_home from home ]) out.new }
 {
-    emit(out, Store(Width::Bits64, from, Register::Sp, 8 * local));
+    emit(out, Store(Width::Bits64, from, Register::Sp, home));
 }

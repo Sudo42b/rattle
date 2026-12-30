@@ -27,7 +27,7 @@ from RattleLanguage.Types use Concrete, Declarations
 from RattleLanguage.Value use Provenance, Value
 from RattleMemory.Memory use Memory
 from native.Bool use eqb, ltb
-from native.List use get_elem?, length
+from native.List use get_elem?, get_or, length
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use Option, none, none-ne-some, some, some-injective
@@ -208,11 +208,20 @@ word_within list index n is_word = by_value (get_elem? list index) refl is_word
     by_value (some value) is _ = found_within list index value is
     by_value none _ never = absurd (none-ne-some n never)
 
+pub found_or : (homes : List ℕ) (index home : ℕ)
+    → get_elem? homes index ≡ some home
+    → get_or homes index 0 ≡ home
+found_or [] _ home never = absurd (none-ne-some home never)
+found_or (first ∷ _) zero home is = some-injective first home is
+found_or (_ ∷ rest) (suc index) home is = found_or rest index home is
+
 mod _ {image : Image} {over : ℕ}
     {is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47}
-    {Goal : ℕ → Core → Type 0} {start : Core} {count low top : ℕ} (room : HasRoom count low top)
-    (arguments : List Value) (are_few : length arguments ≤ 8)
-    (have_homes : length arguments ≤ count)
+    {Goal : ℕ → Core → Type 0} {start : Core} {homes : List ℕ} {size low top : ℕ}
+    (room : HasRoom homes size low top) (arguments : List Value) (are_few : length arguments ≤ 8)
+    (have_homes : (local : ℕ)
+      → local < length arguments
+      → (home : ℕ) × (get_elem? homes local ≡ some home))
     (are_words : (local : ℕ) (value : Value)
       → get_elem? arguments local ≡ some value
       → read (word_register local) start ≡ word_of value)
@@ -222,26 +231,25 @@ mod _ {image : Image} {over : ℕ}
       → index + left ≡ length arguments
       → ((local : ℕ) → local < index → word local ≡ words (get_elem? arguments) local)
       → ((r : ℕ) → r < 8 → read (word_register r) s ≡ read (word_register r) start)
-      → HasRest image over here (store_parameters index left ++ rest)
-      → InFrame start low top word s
+      → HasRest image over here (store_parameters homes index left ++ rest)
+      → InFrame homes start low top word s
       → ((there : ℕ) (last : Core)
           → HasRest image over there rest
-          → InFrame start low top (words (get_elem? arguments)) last
+          → InFrame homes start low top (words (get_elem? arguments)) last
           → Runs image (range low (top - low)) Goal there last)
       → Runs image (range low (top - low)) Goal here s
   stores_arguments zero index rest word {here} {s} is_end stored _ has frame next =
       next here s has (record {
         has_sp = frame.has_sp;
-        homes = λ local n is_word.
+        has_homes = λ local n is_word.
             let less = word_within arguments local n is_word in
-            frame.homes local n (stored local (omega only (less, is_end)) ∙ is_word);
+            frame.has_homes local n (stored local (omega only (less, is_end)) ∙ is_word);
         keeps_bytes = frame.keeps_bytes;
         keeps_registers = frame.keeps_registers;
         are_bytes = frame.are_bytes;
       })
   stores_arguments (suc left) index rest word {here} {s} is_end stored same has frame next =
-      stores_home {is_low = is_low} room (word_register index) index
-        (omega only (is_end, have_homes))
+      stores_home {is_low = is_low} room (word_register index) index (get_or homes index 0) is_home
         (subst (λ n. n < 2 ^ 64) (sym in_place) (word_fits is.0 at.0 is.1)) has frame
         λ last more kept others.
           stores_arguments left (index + 1) rest
@@ -249,6 +257,11 @@ mod _ {image : Image} {over : ℕ}
             (λ local less. by_local local (eqb local index) refl less)
             (λ r small. others (word_register r) ∙ same r small) more kept next
     where
+      is_home : get_elem? homes index ≡ some (get_or homes index 0)
+      is_home =
+          let (home, found) = have_homes index (omega only is_end) in
+          found ∙ ap some (sym (found_or homes index home found))
+
       at : (value : Value) × (get_elem? arguments index ≡ some value)
       at = found_at arguments index (omega only is_end)
 

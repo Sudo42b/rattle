@@ -14,8 +14,8 @@ from Rattle.riscv_backend.specs.Lemmas.Emits use both_supported, bytes_of-append
 from Rattle.riscv_backend.specs.Puts use Puts, before, joined
 from Rattle.riscv_backend.types use ending-Ending as Ending
 from Rattle.riscv_refinement.specs.Code use
-    Code, an_int, back_by, code_arms, code_body, code_statement, code_tests, jump, load_constant,
-    load_operand, natural, operand_scalar
+    Code, an_int, back_by, code_arms, code_body, code_statement, code_tests, homes_of, jump,
+    load_constant, load_operand, natural, operand_scalar
 from Rattle.riscv_refinement.specs.Convention use widened
 from RattleLanguage.Syntax use
     Arms, Body, IntTy, Operand, Statement, Ty, arm, block, int, loop, otherwise, switch, ◌⨾◌
@@ -215,7 +215,7 @@ mod _ (types : List Ty) (size : ℕ) where
       (condition : Operand) (on_true on_false : Body) {a b c d e : Ending}
       (other : Puts a (Body_ on_false) b) (finish : Puts b (λ below _. jump (below - a.count)) c)
       (chosen : Puts c (Body_ on_true) d) {test pass : List Instruction}
-      → load_operand (length types) T0 condition ≡ some test
+      → load_operand (homes_of natural types) T0 condition ≡ some test
       → jump (d.count - b.count) ≡ some pass
       → Puts d (λ _ _. some (test ++ (Branch Bne T0 Zero 8 ∷ pass))) e
       → Puts a (Statement_ (Statement.cond condition on_true on_false)) e
@@ -234,7 +234,7 @@ mod _ (types : List Ty) (size : ℕ) where
   pub puts_switch :
       (source : Operand) (arms : Arms) (own : IntTy) {a b c : Ending} {test : List Instruction}
       → operand_scalar natural types size source ≡ some (an_int own)
-      → load_operand (length types) T0 source ≡ some test
+      → load_operand (homes_of natural types) T0 source ≡ some test
       → (rest : Puts a (λ below targets. code_arms natural types size own below targets arms) b)
       → Puts b (λ _ _. some test) c
       → Puts a (Statement_ (switch source arms)) c

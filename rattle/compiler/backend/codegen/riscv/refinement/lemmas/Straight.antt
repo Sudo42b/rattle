@@ -46,17 +46,17 @@ abbrev pub finish : List Instruction → Core → Core
 finish [] s = s
 finish (i ∷ rest) s = finish rest (execute i 0 s)
 
-mod _ {start : Core} {low top : ℕ} {word : ℕ → Option ℕ} where
+mod _ {homes : List ℕ} {start : Core} {low top : ℕ} {word : ℕ → Option ℕ} where
   record IsPlain (mine : Range) (i : Instruction) (here : ℕ) (s : Core) : Type 0 where
     can : CanExecute i here s
     goes_on : destination i here s ≡ add_bits 64 here 4
     stays : StaysIn mine (access_of i s)
     is_same : execute i here s ≡ execute i 0 s
-    frame : InFrame start low top word (execute i here s)
+    frame : InFrame homes start low top word (execute i here s)
 
   plain : (mine : Range) (i : Instruction) (here : ℕ) (s : Core)
       → is_plain i ≡ true
-      → InFrame start low top word s
+      → InFrame homes start low top word s
       → IsPlain mine i here s
   plain mine (OpImm _ d _ _) here s is frame = record {
     can = tt;
@@ -132,15 +132,15 @@ mod _ {start : Core} {low top : ℕ} {word : ℕ → Option ℕ} where
 
 mod _ {image : Image} {over : ℕ}
     {is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47}
-    {Goal : ℕ → Core → Type 0} {start : Core} {count low top : ℕ} (room : HasRoom count low top)
-    {word : ℕ → Option ℕ} where
+    {Goal : ℕ → Core → Type 0} {start : Core} {homes : List ℕ} {size low top : ℕ}
+    (room : HasRoom homes size low top) {word : ℕ → Option ℕ} where
   pub runs_straight : (code rest : List Instruction) {here : ℕ} {s : Core}
       → are_plain code ≡ true
       → HasRest image over here (code ++ rest)
-      → InFrame start low top word s
+      → InFrame homes start low top word s
       → ((there : ℕ)
           → HasRest image over there rest
-          → InFrame start low top word (finish code s)
+          → InFrame homes start low top word (finish code s)
           → Runs image (range low (top - low)) Goal there (finish code s))
       → Runs image (range low (top - low)) Goal here s
   runs_straight [] rest _ has frame next = next _ has frame
@@ -149,4 +149,4 @@ mod _ {image : Image} {over : ℕ}
       goes_on image (range low (top - low)) is_low i (code ++ rest) has it.can it.goes_on it.stays
         λ more. subst (Runs image (range low (top - low)) Goal (here + 4)) (sym it.is_same) (
           runs_straight code rest (grind_qf only are) more
-            (subst (InFrame start low top word) it.is_same it.frame) next)
+            (subst (InFrame homes start low top word) it.is_same it.frame) next)

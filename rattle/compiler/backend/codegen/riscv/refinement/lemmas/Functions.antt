@@ -8,10 +8,11 @@ from Rattle.riscv_assembler.specs.Instructions use
     A0, Addi, Instruction, Jalr, OpImm, Ra, Sp, T0, Zero
 from Rattle.riscv_assembler.specs.Machine use Core, destination, execute, read, set
 from Rattle.riscv_refinement.specs.Code use
-    AreSound, Scalar, Shapes, code_body, frame_size, leave, store_parameters
+    AreSound, Scalar, Shapes, code_body, frame_size, homes_of, leave, store_parameters
 from Rattle.riscv_refinement.specs.Convention use word_register
 from Rattle.riscv_refinement.specs.Lemmas.Arguments use stores_arguments
 from Rattle.riscv_refinement.specs.Lemmas.Bodies use AreKnown, words
+from Rattle.riscv_refinement.specs.Lemmas.Homes use has_home
 from Rattle.riscv_refinement.specs.Lemmas.Places use AreTyped, At, IsHead, IsLoad, Waits, at_end
 from Rattle.riscv_refinement.specs.Lemmas.Runs use
     HasRest, HasRoom, InFrame, Runs, RunsOn, does, ends, goes_on, is_scratch, starts_on
@@ -60,8 +61,11 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
     {Public : Provenance → Type 0} (none_is : Public no_provenance) (f : Function) (shapes : Shapes)
     (sound : AreSound shapes context) (start : Core) (low top : ℕ)
     (next : Flow → Tree (Op ⊕ Call) Value) where
-  abbrev count : ℕ
-  count = length (local_types f)
+  abbrev homes : List ℕ
+  homes = homes_of shapes (local_types f)
+
+  abbrev size : ℕ
+  size = frame_size shapes (local_types f)
 
   -- The function has returned.
   pub record IsDone (tree : Tree (Op ⊕ Call) Value) (there : ℕ) (s : Core) : Type 0 where
@@ -82,12 +86,11 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
   Finishes image over tree there s =
       (tree ≡ node fault)
       ⊎ IsDone tree there s
-      ⊎ Waits context (local_types f) shapes (frame_size count) image over next Public start low top
-          tree there s
+      ⊎ Waits context (local_types f) shapes size image over next Public start low top tree there s
 
   mod _ {image : Image} {over : ℕ}
       (is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47)
-      (room : HasRoom count low top) (has_sp : read Sp start ≡ top)
+      (room : HasRoom homes size low top) (has_sp : read Sp start ≡ top)
       (can_return : read Ra start % 4 ≡ 0) (is_word : read Ra start < 2 ^ 64) where
     abbrev pub Goes : Tree (Op ⊕ Call) Value → ℕ → Core → Type 0
     Goes tree = Runs image (range low (top - low)) (Finishes image over tree)
@@ -99,13 +102,13 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
         (value : Value) (kind : Scalar) (others : List Instruction) {there : ℕ} {s : Core}
         {word : ℕ → _}
         → IsA Public kind value
-        → HasRest image over there (leave (frame_size count) ++ others)
-        → InFrame start low top word s
+        → HasRest image over there (leave size ++ others)
+        → InFrame homes start low top word s
         → read A0 s ≡ word_of value
         → Goes (next (returning value)) there s
     unfolding iop_value add_bits sign_extend
     leaves value kind others {there} {s} is has frame in_a0 =
-        goes_on image (range low (top - low)) is_low (OpImm Addi Sp Sp (frame_size count))
+        goes_on image (range low (top - low)) is_low (OpImm Addi Sp Sp size)
           (Jalr Zero Ra 0 ∷ others) has tt refl tt
           λ more. subst (Goes (next (returning value)) (there + 4)) (sym raised) (
             does (Jalr Zero Ra 0) more.0.0 more.0.1 (ap (λ n. n % 4) back ∙ can_return) tt (
@@ -123,10 +126,10 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
                 keeps_bytes = frame.keeps_bytes;
               })))))
       where
-        raised : execute (OpImm Addi Sp Sp (frame_size count)) there s ≡ set Sp top s
+        raised : execute (OpImm Addi Sp Sp size) there s ≡ set Sp top s
         raised =
-            ap (λ w. set Sp (add_bits 64 w (sign_extend 12 64 (frame_size count))) s) frame.has_sp
-            ∙ ap (λ w. set Sp w s) (grind only (room.is_size, room.is_few, room.is_low))
+            ap (λ w. set Sp (add_bits 64 w (sign_extend 12 64 size)) s) frame.has_sp
+            ∙ ap (λ w. set Sp w s) (grind only (room.is_size, room.is_small, room.is_low))
 
         same_ra : read Ra s ≡ read Ra start
         same_ra = frame.keeps_registers 0 refl
@@ -142,9 +145,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
         (falls : (last : Locals) → next (normally last) ≡ node fault)
         → After context has_words none_is
             (local_types f)
-            have shapes sound
-            (frame_size count)
-            is_low
+            have shapes sound size is_low
             {Goal = Finishes image over}
             (λ _ _. inl refl)
             room next
@@ -163,13 +164,11 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
         → ((last : Locals) → next (normally last) ≡ node fault)
         → IsHead context
             (local_types f)
-            shapes
-            (frame_size count)
-            image over next Public start low top tree here s
+            shapes size image over next Public start low top tree here s
         → (more : Tree (Op ⊕ Call) Value) × (tree ≡ step more) × GoesOn more here s
     runs_from_head have falls at =
-        runs_again context has_words none_is (local_types f) have shapes sound (frame_size count)
-          is_low {Goal = Finishes image over} (λ _ _. inl refl) room next (λ _ _ _ at. inr (inr at))
+        runs_again context has_words none_is (local_types f) have shapes sound size is_low
+          {Goal = Finishes image over} (λ _ _. inl refl) room next (λ _ _ _ at. inr (inr at))
           (ended have falls) at
 
     pub runs_from_load : {tree : Tree (Op ⊕ Call) Value} {here : ℕ} {s : Core}
@@ -177,21 +176,19 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
         → ((last : Locals) → next (normally last) ≡ node fault)
         → (at : IsLoad context
             (local_types f)
-            shapes
-            (frame_size count)
-            image over next Public start low top tree here s)
+            shapes size image over next Public start low top tree here s)
           (value : Value)
         → IsA Public at.kind value
-        → (now : Core) → InFrame start low top (words at.at.locals) now
+        → (now : Core) → InFrame homes start low top (words at.at.locals) now
         → read T0 now ≡ word_of value
         → Goes
             (finish_with context (local_types f) at.at.locals at.target value >>= at.at.next)
             (here + 4)
             now
     runs_from_load have falls at =
-        runs_after_load context has_words none_is (local_types f) have shapes sound
-          (frame_size count) is_low {Goal = Finishes image over} (λ _ _. inl refl) room next
-          (λ _ _ _ at. inr (inr at)) (ended have falls) at
+        runs_after_load context has_words none_is (local_types f) have shapes sound size is_low
+          {Goal = Finishes image over} (λ _ _. inl refl) room next (λ _ _ _ at. inr (inr at))
+          (ended have falls) at
 
     -- From the end of a statement that leaves the locals as they were
     pub runs_from :
@@ -199,15 +196,15 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
         {locals : Locals} {there : ℕ} {now : Core}
         → HaveCode (local_types f)
         → ((last : Locals) → next (normally last) ≡ node fault)
-        → At context (local_types f) shapes (frame_size count) image over next then targets rest
+        → At context (local_types f) shapes size image over next then targets rest
         → AreTyped Public context (local_types f) locals
         → HasRest image over there rest
-        → InFrame start low top (words locals) now
+        → InFrame homes start low top (words locals) now
         → Goes (then (normally locals)) there now
     runs_from {locals = locals} {there = there} {now = now} have falls place =
-        (ways_on context has_words none_is (local_types f) have shapes sound (frame_size count)
-            is_low {Goal = Finishes image over} (λ _ _. inl refl) room next
-            (λ _ _ _ at. inr (inr at)) (ended have falls) place).goes_on
+        (ways_on context has_words none_is (local_types f) have shapes sound size is_low
+            {Goal = Finishes image over} (λ _ _. inl refl) room next (λ _ _ _ at. inr (inr at))
+            (ended have falls) place).goes_on
           there now locals
 
     mod _ (arguments : List Value) (are_bytes : (a : ℕ) → start.bytes a < 256)
@@ -217,22 +214,22 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
           → get_elem? arguments local ≡ some value
           → read (word_register local) start ≡ word_of value) where
       enters_frame : {tree : Tree (Op ⊕ Call) Value} {here : ℕ} (rest : List Instruction)
-          → HasRest image over here (OpImm Addi Sp Sp (2 ^ 12 - frame_size count) ∷ rest)
+          → HasRest image over here (OpImm Addi Sp Sp (2 ^ 12 - size) ∷ rest)
           → ((s : Core)
               → HasRest image over (here + 4) rest
-              → InFrame start low top (λ _. none) s
+              → InFrame homes start low top (λ _. none) s
               → ((r : ℕ) → r < 8 → read (word_register r) s ≡ read (word_register r) start)
               → Goes tree (here + 4) s)
           → GoesOn tree here start
       unfolding iop_value add_bits sign_extend
       enters_frame {tree} rest has go =
-          starts_on image (range low (top - low)) is_low
-            (OpImm Addi Sp Sp (2 ^ 12 - frame_size count)) rest has tt refl tt
+          starts_on image (range low (top - low)) is_low (OpImm Addi Sp Sp (2 ^ 12 - size)) rest has
+            tt refl tt
             λ more. subst (Goes tree _) (sym lowered) (
               go (set Sp low start) more
                 (record {
                   has_sp = refl;
-                  homes = λ _ n never. absurd (none-ne-some n never);
+                  has_homes = λ _ n never. absurd (none-ne-some n never);
                   keeps_bytes = λ _ _. refl;
                   keeps_registers = λ n kept.
                       let differs : eqb (suc n) 2 ≡ false = grind_qf only kept in rw differs refl;
@@ -240,24 +237,24 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
                 })
                 λ r small. keeps_arguments r low small start)
         where
-          lowered :
-              execute (OpImm Addi Sp Sp (2 ^ 12 - frame_size count)) 0 start ≡ set Sp low start
+          lowered : execute (OpImm Addi Sp Sp (2 ^ 12 - size)) 0 start ≡ set Sp low start
           lowered =
-              ap (λ w. set Sp (add_bits 64 w (sign_extend 12 64 (2 ^ 12 - frame_size count))) start)
-                has_sp
-              ∙ ap (λ w. set Sp w start) (grind only (room.is_size, room.is_few, room.is_low))
+              ap (λ w. set Sp (add_bits 64 w (sign_extend 12 64 (2 ^ 12 - size))) start) has_sp
+              ∙ ap (λ w. set Sp w start) (grind only (room.is_size, room.is_small, room.is_low))
 
-      have_homes : length arguments ≤ count
-      have_homes = omega only (native.List.length-append f.parameters f.variables, same_count)
+      have_homes :
+          (local : ℕ) → local < length arguments → (home : ℕ) × (get_elem? homes local ≡ some home)
+      have_homes local less =
+          has_home shapes (local_types f) local
+            (omega only (native.List.length-append f.parameters f.variables, same_count, less))
 
       pub runs_function : (body : List Instruction) {here : ℕ}
           → AreTyped Public context (local_types f) (get_elem? arguments)
           → HaveCode (local_types f)
           → ((last : Locals) → next (normally last) ≡ node fault)
-          → code_body shapes (local_types f) (frame_size count) 0 [] f.body ≡ some body
+          → code_body shapes (local_types f) size 0 [] f.body ≡ some body
           → HasRest image over here (
-              OpImm Addi Sp Sp (2 ^ 12 - frame_size count)
-                ∷ store_parameters 0 (length f.parameters)
+              OpImm Addi Sp Sp (2 ^ 12 - size) ∷ store_parameters homes 0 (length f.parameters)
               ++ body)
           → GoesOn
               (run_body context (local_types f) f.body (get_elem? arguments) >>= next)
@@ -265,15 +262,17 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       runs_function body {here} are_typed have falls is_body has =
           let whole : Tree (Op ⊕ Call) Value =
             run_body context (local_types f) f.body (get_elem? arguments) >>= next in
-          enters_frame (store_parameters 0 (length f.parameters) ++ body) has λ s more frame same.
-            stores_arguments {is_low = is_low} {Goal = Finishes image over whole} room arguments
-              are_few have_homes in_registers known (length f.parameters) 0 body (λ _. none)
-              (omega only same_count) (λ _ never. absurd (omega only never)) same more frame
-              λ there last at_body stored.
-                runs_body context has_words none_is (local_types f) have shapes sound
-                  (frame_size count) is_low {Goal = Finishes image over} (λ _ _. inl refl) room next
-                  (λ _ _ _ at. inr (inr at)) f.body [] (get_elem? arguments) body [] next
-                  {here = there} {s = last} are_typed
-                  (λ _ target never. absurd (none-ne-some target never)) is_body (ended have falls)
-                  (subst (λ them. HasRest image over there them) (sym (append-nil body)) at_body)
-                  stored
+          enters_frame (store_parameters homes 0 (length f.parameters) ++ body) has
+            λ s more frame same.
+              stores_arguments {is_low = is_low} {Goal = Finishes image over whole} room arguments
+                are_few have_homes in_registers known (length f.parameters) 0 body (λ _. none)
+                (omega only same_count) (λ _ never. absurd (omega only never)) same more frame
+                λ there last at_body stored.
+                  runs_body context has_words none_is (local_types f) have shapes sound size is_low
+                    {Goal = Finishes image over} (λ _ _. inl refl) room next
+                    (λ _ _ _ at. inr (inr at)) f.body [] (get_elem? arguments) body [] next
+                    {here = there} {s = last} are_typed
+                    (λ _ target never. absurd (none-ne-some target never)) is_body
+                    (ended have falls)
+                    (subst (λ them. HasRest image over there them) (sym (append-nil body)) at_body)
+                    stored

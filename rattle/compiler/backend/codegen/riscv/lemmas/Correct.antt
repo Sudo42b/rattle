@@ -11,7 +11,8 @@ from Rattle.riscv_backend.specs.Compiled use IsCompiled, accesses, plan_of
 from Rattle.riscv_backend.specs.Emits use AreSupported, Emits, bytes_of
 from Rattle.riscv_backend.specs.Lemmas.Unread use in_body
 from Rattle.riscv_refinement.specs.Code use
-    AreSound, Code, Nest, Plan, Shapes, code_of, frame_size, is_covered, natural, store_parameters
+    AreSound, Code, Nest, Plan, Shapes, code_of, frame_size, homes_of, is_covered, natural,
+    store_parameters
 from Rattle.riscv_refinement.specs.Lemmas.Contents use AlignsNaturally, natural_is_sound
 from Rattle.riscv_refinement.specs.Lemmas.Theorem use code_implements
 from Rattle.riscv_refinement.specs.Lemmas.Trees use own_context
@@ -116,21 +117,21 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
 
   -- Nothing depends on how scalars are aligned, so nothing is assumed of it.
   abbrev unknown : Shapes
-  unknown = record { align = λ _. none }
+  unknown = record natural { align = λ _. none }
 
   same_code : accesses f.body ≡ false → code_of (record plan { shapes = unknown }) ≡ code_of plan
   same_code none_do =
       let types = local_types f in
-      let size = frame_size (length types) in
+      let size = frame_size natural types in
       ap
         (λ (code : Code).
           cond (is_covered plan)
-            (bind code λ body.
-              some (
-                OpImm Addi Sp Sp (2 ^ 12 - size) ∷ store_parameters 0 (length f.parameters)
-                ++ body))
+            (bind code λ body. some (
+              OpImm Addi Sp Sp (2 ^ 12 - size)
+                ∷ store_parameters (homes_of natural types) 0 (length f.parameters)
+              ++ body))
             none)
-        (in_body unknown natural types size 0 [] f.body none_do)
+        (in_body (λ _. none) natural types size 0 [] f.body none_do)
 
   pub bytes_implement : ImplementsOwn (processor_of chip it) setting id
   bytes_implement = by_use (accesses f.body) refl

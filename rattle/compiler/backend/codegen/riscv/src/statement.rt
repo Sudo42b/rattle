@@ -6,6 +6,7 @@ ghost {
 };
 ghost { from Rattle.riscv_assembler.specs.Encoding use IsSupported };
 ghost { from Rattle.riscv_backend.specs.Emits use Emits, IsScalar, OnSome, kind_of };
+ghost { from Rattle.riscv_backend.specs.Frames use AreNear };
 ghost { use Rattle.riscv_refinement.specs.Code };
 ghost { from Rattle.riscv_refinement.specs.Convention use widened };
 ghost { from RattleLanguage.Syntax use cast, int, saturating_cast };
@@ -75,19 +76,17 @@ pub(crate) fn widen(own: IntTy, bits: u64) -> u64
 
 pub(crate) fn load_operand(
     out: &mut Vec<u8>,
-    count: u32,
+    homes: &[u32],
     d: Register,
     operand: Operand,
 ) -> Option<()>
-    requires { count ≤ 253 }
-    ensures { OnSome result (Emits out.old (Code.load_operand count d (operand_of operand)) out.new) }
+    requires { AreNear homes.now }
+    ensures { OnSome result (Emits out.old (Code.load_operand homes.now d (operand_of operand)) out.new) }
 {
     match operand {
         Operand::Copy(local) => {
-            if local >= count {
-                return None;
-            }
-            load_home(out, d, local);
+            let home = *homes.get(local as usize)?;
+            load_home(out, d, home);
         }
         Operand::Constant(ty, bits) => match scalar_of(ty)? {
             Scalar::Bool => load_constant(out, d, bits % (1 << 8)),
@@ -353,11 +352,11 @@ fn cross(out: &mut Vec<u8>, from: IntTy, to: IntTy)
     }
 }
 
-fn convert(out: &mut Vec<u8>, count: u32, from: Ty, to: Ty, source: Operand) -> Option<()>
-    requires { count ≤ 253 }
+fn convert(out: &mut Vec<u8>, homes: &[u32], from: Ty, to: Ty, source: Operand) -> Option<()>
+    requires { AreNear homes.now }
     ensures {
         OnSome result
-          (Emits out.old (Code.code_rvalue count (cast (ty_of from) (ty_of to) (operand_of source)))
+          (Emits out.old (Code.code_rvalue homes.now (cast (ty_of from) (ty_of to) (operand_of source)))
             out.new)
     }
 {
@@ -365,7 +364,7 @@ fn convert(out: &mut Vec<u8>, count: u32, from: Ty, to: Ty, source: Operand) -> 
     let Scalar::Int(to) = scalar_of(to)? else {
         return None;
     };
-    load_operand(out, count, T0, source)?;
+    load_operand(out, homes, T0, source)?;
     match from {
         Scalar::Int(from) => {
             cross(out, from, to);
@@ -379,16 +378,16 @@ fn convert(out: &mut Vec<u8>, count: u32, from: Ty, to: Ty, source: Operand) -> 
 
 fn convert_saturating(
     out: &mut Vec<u8>,
-    count: u32,
+    homes: &[u32],
     from: Ty,
     to: Ty,
     source: Operand,
 ) -> Option<()>
-    requires { count ≤ 253 }
+    requires { AreNear homes.now }
     ensures {
         OnSome result
           (Emits out.old
-            (Code.code_rvalue count (saturating_cast (ty_of from) (ty_of to) (operand_of source)))
+            (Code.code_rvalue homes.now (saturating_cast (ty_of from) (ty_of to) (operand_of source)))
             out.new)
     }
 {
@@ -398,7 +397,7 @@ fn convert_saturating(
     let Scalar::Int(to) = scalar_of(to)? else {
         return None;
     };
-    load_operand(out, count, T0, source)?;
+    load_operand(out, homes, T0, source)?;
     let signed = from.is_signed();
     unextend(out, from);
     extend_sign(out, signed, T2, T0);
@@ -423,17 +422,17 @@ fn width_of(kind: Scalar) -> (bool, Width)
 }
 
 /// Leaves the value there in `t0`.
-fn load_from(out: &mut Vec<u8>, count: u32, place: Place<'_>) -> Option<()>
-    requires { count ≤ 253 }
+fn load_from(out: &mut Vec<u8>, homes: &[u32], place: Place<'_>) -> Option<()>
+    requires { AreNear homes.now }
     ensures {
-        OnSome result (Emits out.old (Code.code_load Code.natural count (place_of place)) out.new)
+        OnSome result (Emits out.old (Code.code_load Code.natural homes.now (place_of place)) out.new)
     }
 {
     if place.projections.len() > 0 {
         return None;
     }
     let kind = scalar_of(place.ty)?;
-    load_operand(out, count, T0, place.pointer)?;
+    load_operand(out, homes, T0, place.pointer)?;
     let (has_zeros, width) = width_of(kind);
     emit(out, Load(T0, has_zeros, width, T0, 0));
     Some(())
@@ -441,15 +440,15 @@ fn load_from(out: &mut Vec<u8>, count: u32, place: Place<'_>) -> Option<()>
 
 pub(crate) fn store_to(
     out: &mut Vec<u8>,
-    count: u32,
+    homes: &[u32],
     place: Place<'_>,
     source: Operand,
 ) -> Option<()>
-    requires { count ≤ 253 }
+    requires { AreNear homes.now }
     ensures {
         OnSome result (
           Emits out.old
-            (Code.code_store Code.natural count (place_of place) (operand_of source))
+            (Code.code_store Code.natural homes.now (place_of place) (operand_of source))
             out.new)
     }
 {
@@ -457,38 +456,38 @@ pub(crate) fn store_to(
         return None;
     }
     let kind = scalar_of(place.ty)?;
-    load_operand(out, count, T0, place.pointer)?;
-    load_operand(out, count, T1, source)?;
+    load_operand(out, homes, T0, place.pointer)?;
+    load_operand(out, homes, T1, source)?;
     let (_, width) = width_of(kind);
     emit(out, Store(width, T1, T0, 0));
     Some(())
 }
 
 /// Leaves the value in `t0`.
-pub(crate) fn compute(out: &mut Vec<u8>, count: u32, value: Rvalue<'_>) -> Option<()>
-    requires { count ≤ 253 }
-    ensures { OnSome result (Emits out.old (Code.code_value Code.natural count (rvalue_of value)) out.new) }
+pub(crate) fn compute(out: &mut Vec<u8>, homes: &[u32], value: Rvalue<'_>) -> Option<()>
+    requires { AreNear homes.now }
+    ensures { OnSome result (Emits out.old (Code.code_value Code.natural homes.now (rvalue_of value)) out.new) }
 {
     match value {
-        Rvalue::Operand(source) => load_operand(out, count, T0, source),
+        Rvalue::Operand(source) => load_operand(out, homes, T0, source),
         Rvalue::Binary(op, ty, left, right) => {
             let kind = scalar_of(ty)?;
-            load_operand(out, count, T0, left)?;
-            load_operand(out, count, T1, right)?;
+            load_operand(out, homes, T0, left)?;
+            load_operand(out, homes, T1, right)?;
             operate_on(out, op, kind)
         }
         Rvalue::Unary(op, ty, source) => {
             let kind = scalar_of(ty)?;
-            load_operand(out, count, T0, source)?;
+            load_operand(out, homes, T0, source)?;
             operate_alone(out, op, kind)
         }
         Rvalue::Cast(from, to, source) | Rvalue::TruncatingCast(from, to, source) => {
-            convert(out, count, from, to, source)
+            convert(out, homes, from, to, source)
         }
         Rvalue::SaturatingCast(from, to, source) => {
-            convert_saturating(out, count, from, to, source)
+            convert_saturating(out, homes, from, to, source)
         }
-        Rvalue::Load(place) => load_from(out, count, place),
+        Rvalue::Load(place) => load_from(out, homes, place),
         _ => None,
     }
 }

@@ -1,0 +1,33 @@
+//! Where a function keeps its locals.
+
+ghost { from Rattle.mir.specs.Meaning use ty_of };
+ghost { from Rattle.riscv_backend.specs.Frames use IsFrame };
+ghost { from std.List use map };
+
+use mir::Ty;
+
+#[derive(Drop)]
+pub(crate) struct Frame {
+    /// How far above `sp` each local's home starts.
+    pub(crate) homes: Vec<u32>,
+    pub(crate) size: u32,
+}
+
+/// Gives each local a home, or `None` if the frame's size doesn't fit an immediate of either sign.
+/// A word holds a value of each type that has code.
+pub(crate) fn lay_out(types: &[Ty]) -> Option<Frame>
+    ensures { (frame : _) → result ≡ Some frame → IsFrame (map ty_of types.now) frame }
+{
+    let mut homes = Vec::new();
+    let mut end = 0;
+    for _ in types {
+        if end >= 2024 {
+            return None;
+        }
+        homes.push(end);
+        end += 8;
+    }
+    // `sp` stays a multiple of 16, and the size is never 0.
+    let size = (end / 16 + 1) * 16;
+    Some(Frame { homes, size })
+}

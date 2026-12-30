@@ -1,7 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim use cc, grind_qf, omega, rw
-from Prim.Native.Nat use ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
 pub from Rattle.goal_lemmas.specs.Bridge use usual as default_tactic
 from Rattle.goal_lemmas.specs.Bridge {𝓁} use popped, popped_none
 from Rattle.mir.contracts use bytes-Writer-read-Hidden
@@ -12,25 +12,29 @@ from Rattle.mir.types use ty-Ty as Mir-Ty
 from Rattle.riscv_assembler.specs.Instructions use Addi, OpImm, Sp, T0
 use Rattle.riscv_backend.crate.needs {𝓁} as goal
 from Rattle.riscv_backend.specs.Emits use Emits, bytes_of, kind_of
+from Rattle.riscv_backend.specs.Frames use AreNear, IsFrame
 from Rattle.riscv_backend.specs.Lemmas.Emits use
     binary_code, both, cast_code, function_code, is_argument, is_number, is_scalar, kind_has_code,
     known_code, load_code, no_generics, no_projections, nothing, on_bool, on_some, one,
     saturating_code, some-same, store_code, store_more, unary_code
+from Rattle.riscv_backend.specs.Lemmas.Frames use are_near, as_many, one_word
 from Rattle.riscv_backend.specs.Lemmas.Puts use
     all_arms, arms_before, arms_before_last, before_last, element_of_map, fits_if_wide, from_end,
     joins_last, puts_arm, puts_block, puts_both, puts_cond, puts_key, puts_loop, puts_piece,
     puts_switch, wants, without_last
 from Rattle.riscv_backend.specs.Puts use Puts, before, joined
-from Rattle.riscv_backend.types use ending-Ending as Ending
+from Rattle.riscv_backend.types use ending-Ending as Ending, frame-Frame as Frame
 from Rattle.riscv_refinement.specs.Code use
-    an_int, code_body, code_load, code_store, cross, frame_size, has_code, jump, load_operand,
-    mask_byte, natural, scalar_of, store_home, store_parameters, unextend
+    an_int, code_body, code_load, code_store, cross, end_from, frame_size, has_code, homes_from,
+    homes_of, jump, load_operand, mask_byte, natural, scalar_of, store_home, store_parameters,
+    unextend
+from Rattle.riscv_refinement.specs.Lemmas.Arguments use found_or
 from RattleLanguage.Options use all
 from RattleLanguage.Syntax use arm, local_types, otherwise, ◌⨾◌
 from RattleLanguage.Value use width
 from SailRV64.Bits use sign_extend
 from native.Bool use ltb
-from native.List use get_elem?, length, length-append, length-map, take
+from native.List use get_elem?, get_or, length, length-append, length-map, take
 from std.Bool use Bool, false, true
 from std.List use List, [], append-nil, append_assoc, map, map-append, reverse, ◌++◌, ◌∷◌
 from std.Logic use inl, inr
@@ -658,23 +662,23 @@ statement-cross-returns known = elim known.after-match.branch [
 
 pub statement-convert-returns : goal.statement-convert-returns-goal
 statement-convert-returns known =
-    let count = known.args.count in
+    let homes = known.args.homes.now in
     let to_int = rw (known.in_ok-scalar_of.is, known.in-Int.is) at known.scalar_of.ensures.value in
     let loads = rw known.in_ok-load_operand.is at known.load_operand.ensures.value in
     elim known.match-from.branch [
       | inl way ↦
-          cast_code count _ _ _
+          cast_code homes _ _ _
             (rw (known.in_ok-from.is, way.in-Int-from.is) at known.scalar_of-from.ensures.value)
             to_int loads (both way.cross.ensures.value way.narrow.ensures.value)
       | inr way ↦
-          cast_code count _ _ _
+          cast_code homes _ _ _
             (rw (known.in_ok-from.is, way.in-Bool.is) at known.scalar_of-from.ensures.value) to_int
             loads (nothing _ _ way.end-out)
     ]
 
 pub statement-convert_saturating-returns : goal.statement-convert_saturating-returns-goal
 statement-convert_saturating-returns known =
-    saturating_code known.args.count _ _ _
+    saturating_code known.args.homes.now _ _ _
       (rw (known.in_ok-scalar_of.is, known.in-Int.is) at known.scalar_of.ensures.value)
       (rw (known.in_ok-scalar_of-2.is, known.in-Int-scalar_of.is) at
         known.scalar_of-2.ensures.value)
@@ -691,14 +695,14 @@ statement-load_from-returns known =
         known.emit.ensures.value in
     subst
       (λ place.
-        Emits known.args.out.old (code_load natural known.args.count place) known.args.out.new)
+        Emits known.args.out.old (code_load natural known.args.homes.now place) known.args.out.new)
       (sym (
         no_projections known.args.place
           (omega only (known.if-len-gt0.is, known.len.ensures.value))))
-      (load_code known.args.count (operand_of known.args.place.pointer) (ty_of known.args.place.ty)
-        (kind_of kind) (rw known.in_ok-kind.is at known.scalar_of-kind.ensures.value)
-        (kind_has_code kind) (rw known.in_ok-load_operand.is at known.load_operand.ensures.value)
-        load)
+      (load_code known.args.homes.now (operand_of known.args.place.pointer)
+        (ty_of known.args.place.ty) (kind_of kind)
+        (rw known.in_ok-kind.is at known.scalar_of-kind.ensures.value) (kind_has_code kind)
+        (rw known.in_ok-load_operand.is at known.load_operand.ensures.value) load)
 
 pub statement-store_to-returns : goal.statement-store_to-returns-goal
 statement-store_to-returns known =
@@ -706,12 +710,12 @@ statement-store_to-returns known =
     let source = operand_of known.args.source in
     subst
       (λ place.
-        Emits known.args.out.old (code_store natural known.args.count place source)
+        Emits known.args.out.old (code_store natural known.args.homes.now place source)
           known.args.out.new)
       (sym (
         no_projections known.args.place
           (omega only (known.if-len-gt0.is, known.len.ensures.value))))
-      (store_code known.args.count (operand_of known.args.place.pointer) source
+      (store_code known.args.homes.now (operand_of known.args.place.pointer) source
         (ty_of known.args.place.ty) (kind_of kind)
         (rw known.in_ok-kind.is at known.scalar_of-kind.ensures.value) (kind_has_code kind)
         (rw known.in_ok-load_operand.is at known.load_operand.ensures.value)
@@ -724,7 +728,7 @@ statement-compute-returns known = elim known.after-match-value.branch [
   | inr (inl way) ↦
       rw (way.value-2-is, way.in-Binary.is)
         (on_some way.operate_on.result
-          (binary_code known.args.count _ _ _ _ _
+          (binary_code known.args.homes.now _ _ _ _ _
             (rw way.in_ok-kind.is at way.scalar_of-kind.ensures.value)
             (rw way.in_ok-load_operand.is at way.load_operand-in-Binary.ensures.value)
             (rw way.in_ok-load_operand-2.is at way.load_operand-in-Binary-2.ensures.value))
@@ -732,7 +736,7 @@ statement-compute-returns known = elim known.after-match-value.branch [
   | inr (inr (inl way)) ↦
       rw (way.value-2-is, way.in-Unary.is)
         (on_some way.operate_alone.result
-          (unary_code known.args.count _ _ _ _
+          (unary_code known.args.homes.now _ _ _ _
             (rw way.in_ok-kind-2.is at way.scalar_of-kind-in-Unary.ensures.value)
             (rw way.in_ok-load_operand-3.is at way.load_operand-in-Unary.ensures.value))
           way.operate_alone.ensures.value)
@@ -761,11 +765,19 @@ function-store_parameters-loop-index-preserved known = λ last others.
       grind_qf only (known.requires, known.loop-index-test.is) in
     let left : known.args.count - (index + 1) ≡ known.args.count - index - 1 = omega in
     known.loop-index.invariant last (
-      store_more index (known.args.count - index) (omega only known.loop-index-test.is)
+      store_more known.args.homes.now index (known.args.count - index)
+        (omega only known.loop-index-test.is)
         (subst
           (λ r.
-            Emits known.loop-index.out (some [ store_home r index ]) known.borrow-store_home.new)
-          (is_argument index _ known.element-value.is) known.store_home.ensures.value)
+            Emits known.loop-index.out (some [ store_home r (get_or known.args.homes.now index 0) ])
+              known.borrow-store_home.new)
+          (is_argument index _ known.element-value.is)
+          (subst
+            (λ home.
+              Emits known.loop-index.out (some [ store_home known.element-value.value home ])
+                known.borrow-store_home.new)
+            (sym (found_or known.args.homes.now index _ known.element-homes.is))
+            known.store_home.ensures.value))
         (rw (next, left) at others))
 
 pub function-store_parameters-returns : goal.function-store_parameters-returns-goal
@@ -777,6 +789,35 @@ function-store_parameters-returns known =
 abbrev all_have : List Mir-Ty → Bool
 all_have types = all (λ ty. has_code (scalar_of ty)) (map ty_of types)
 
+has_near : {homes : List ℕ} {types : List Mir-Ty} {frame : Frame}
+    → homes ≡ frame.homes
+    → IsFrame (map ty_of types) frame
+    → AreNear homes
+has_near {types = types} {frame = frame} same is =
+    subst AreNear (sym same) (are_near (map ty_of types) frame is)
+
+pub function-compile-store_parameters-requires :
+    goal.function-compile-store_parameters-requires-goal
+function-compile-store_parameters-requires known =
+    let function = known.args.function.now in
+    let types : known.borrow-append-2.new ≡ function.parameters ++ function.variables =
+      known.append.ensures.elements
+      ∙ ap₂ (λ xs ys. xs ++ ys) (known.collect-types.ensures.value ∙ known.clone-2.ensures.value)
+          (known.collect.ensures.value ∙ known.clone-3.ensures.value) in
+    let frame = known.lay_out-frame.ensures.value known.in_ok-frame.field-0 known.in_ok-frame.is in
+    let count : length known.deref-2.result.now ≡ length known.deref.result.now =
+      ap length (known.deref-2.ensures.value ∙ frame.are_homes)
+      ∙ as_many natural (map ty_of known.deref.result.now)
+      ∙ length-map known.deref.result.now ty_of in
+    let all : length known.deref.result.now
+        ≡ length function.parameters + length function.variables =
+      ap length (known.deref.ensures.value ∙ types)
+      ∙ length-append function.parameters function.variables in
+    let parameters = known.parameters.is ∙ known.len-2.ensures.value in
+    (omega only (parameters, known.len-else-is_generic.ensures.value, known.if-len-gt8.is),
+      omega only (count, all, parameters),
+      has_near {types = known.deref.result.now} known.deref-2.ensures.value frame)
+
 pub function-compile-returns : goal.function-compile-returns-goal
 function-compile-returns known = λ bytes same needs is_plain nest.
     let function = known.args.function.now in
@@ -784,16 +825,6 @@ function-compile-returns known = λ bytes same needs is_plain nest.
       known.parameters.is
       ∙ known.len-2.ensures.value
       ∙ sym (length-map function.parameters ty_of) in
-    let variables : known.len-3.result ≡ length (map ty_of function.variables) =
-      known.len-3.ensures.value ∙ sym (length-map function.variables ty_of) in
-    let count : known.count.result ≡ length
-          (map ty_of function.parameters ++ map ty_of function.variables) =
-      known.count.is
-      ∙ ap₂ (λ a b. a + b) parameters variables
-      ∙ sym (length-append (map ty_of function.parameters) (map ty_of function.variables)) in
-    let size : known.size.result ≡ frame_size (length
-            (map ty_of function.parameters ++ map ty_of function.variables)) =
-      known.size.is ∙ ap frame_size count in
     let generics : generics_of function.generics ≡ record { parameter_count = 0; terms = [] } =
       elim known.after-if-parameter_count-gt0.branch [
         | inl way ↦ absurd (cc only (way.is_generic-is, known.if-is_generic.is))
@@ -805,28 +836,31 @@ function-compile-returns known = λ bytes same needs is_plain nest.
       known.append.ensures.elements
       ∙ ap₂ (λ xs ys. xs ++ ys) (known.collect-types.ensures.value ∙ known.clone-2.ensures.value)
           (known.collect.ensures.value ∙ known.clone-3.ensures.value) in
+    let frame : IsFrame (local_types (written_function_of function)) known.in_ok-frame.field-0 =
+      rw (known.deref.ensures.value, types, map-append ty_of function.parameters function.variables)
+        at (known.lay_out-frame.ensures.value known.in_ok-frame.field-0 known.in_ok-frame.is) in
     let body : Emits known.borrow-store_parameters.new
         (code_body natural (local_types (written_function_of function))
-          (frame_size (length (local_types (written_function_of function)))) 0 []
+          (frame_size natural (local_types (written_function_of function))) 0 []
           (written_function_of function).body)
         known.borrow-compile_body.new =
       rw (ap (map ty_of) types ∙ map-append ty_of function.parameters function.variables,
-          known.clone-4.ensures.value, size)
+          known.clone-4.ensures.value, frame.is_size)
         at
         (subst
           (λ them.
             Emits known.borrow-store_parameters.new
-              (code_body natural (map ty_of them) known.size.result 0 []
+              (code_body natural (map ty_of them) known.in_ok-frame.field-0.size 0 []
                 (body_of known.clone-4.result))
               known.borrow-compile_body.new)
-          known.deref.ensures.value
+          known.deref-3.ensures.value
           (rw known.in_ok-compile_body.is at known.compile_body.ensures.value)) in
     let ends : known.borrow-compile_body.new ≡ bytes = cc only same in
     rw (known.in-Start.is, sym ends)
       (function_code (written_function_of function) needs is_plain nest generics
         (omega only (known.if-len-gt8.is, known.len-else-is_generic.ensures.value,
           length-map function.parameters ty_of))
-        (omega only (count, known.if-count-gt253.is))
+        (omega only (frame.is_size, frame.is_small))
         (is_scalar _ known.scalar_of.result known.scalar_of.ensures.value
           (sym known.is_none.ensures.value ∙ known.if-is_none.is))
         (subst (λ types. all_have types ≡ true) known.clone.ensures.value
@@ -834,13 +868,18 @@ function-compile-returns known = λ bytes same needs is_plain nest.
         (subst (λ types. all_have types ≡ true) known.clone-else-not-have_code.ensures.value
           (known.have_code-else-not-have_code.ensures.value
             known.if-not-have_code-else-not-have_code.is))
-        (subst (λ n. Emits [] (some [ OpImm Addi Sp Sp (2 ^ 12 - n) ]) known.borrow-emit.new) size
-          (rw known.new-out.ensures.value at known.emit.ensures.value))
+        (subst (λ n. Emits [] (some [ OpImm Addi Sp Sp (2 ^ 12 - n) ]) known.borrow-emit.new)
+          frame.is_size (rw known.new-out.ensures.value at known.emit.ensures.value))
         (subst
           (λ n.
-            Emits known.borrow-emit.new (some (store_parameters 0 n))
+            Emits known.borrow-emit.new
+              (some (
+                store_parameters (homes_of natural (local_types (written_function_of function))) 0
+                  n))
               known.borrow-store_parameters.new)
-          parameters known.store_parameters.ensures.value)
+          parameters
+          (rw (known.deref-2.ensures.value, frame.are_homes) at
+            known.store_parameters.ensures.value))
         body)
 
 -- ## The end of the code
@@ -942,7 +981,7 @@ body-compile_body-returns known =
           sym (
             ap
               (λ (e : Ending).
-                code_body natural (map ty_of known.args.types.now) known.args.size e.count
+                code_body natural (map ty_of known.args.types.now) known.args.frame.now.size e.count
                   (reverse e.targets) (body_of known.args.body))
               empty)
           ∙ it.is_code;
@@ -965,14 +1004,16 @@ body-put_body-loop-statements-preserved known =
       sym (before_last known.borrow-pop.new last done)
         ∙ ap (λ them. before them done) (sym (rw known.in-Some.is at split))
         ∙ same,
-      puts_both (map ty_of known.args.types.now) known.args.size (statement_of last) done others it)
+      puts_both (map ty_of known.args.types.now) known.args.frame.now.size (statement_of last) done
+        others it)
 
 pub body-put_statement-returns-in-Block : goal.body-put_statement-returns-in-Block-goal
 body-put_statement-returns-in-Block known =
     let it = rw known.in_ok-put_body-3.is at known.put_body-in-Block.ensures.value in
     rw known.in-Block.is (
-      puts_block (map ty_of known.args.types.now) known.args.size (body_of known.in-Block.field-0)
-        {a = known.args.ending.old} known.open_block.ensures.value it
+      puts_block (map ty_of known.args.types.now) known.args.frame.now.size
+        (body_of known.in-Block.field-0) {a = known.args.ending.old} known.open_block.ensures.value
+        it
         (known.close_block.ensures.value
           ∙ ap
               (λ them. record {
@@ -989,19 +1030,48 @@ body-put_statement-returns-in-Block known =
               })
               (without_last known.args.ending.old.targets known.args.ending.old.count)))
 
+pub body-put_statement-compute-requires : goal.body-put_statement-compute-requires-goal
+body-put_statement-compute-requires known =
+    has_near {types = known.args.types.now} known.deref-homes.ensures.value known.requires
+
+pub body-put_statement-load_operand-requires : goal.body-put_statement-load_operand-requires-goal
+body-put_statement-load_operand-requires known =
+    has_near {types = known.args.types.now} known.deref-homes.ensures.value known.requires
+
+pub body-put_statement-load_operand-in-Switch-requires :
+    goal.body-put_statement-load_operand-in-Switch-requires-goal
+body-put_statement-load_operand-in-Switch-requires known =
+    has_near {types = known.args.types.now} known.deref-homes.ensures.value known.requires
+
+pub body-put_statement-load_operand-in-Return-requires :
+    goal.body-put_statement-load_operand-in-Return-requires-goal
+body-put_statement-load_operand-in-Return-requires known =
+    has_near {types = known.args.types.now} known.deref-homes.ensures.value known.requires
+
+pub body-put_statement-store_to-requires : goal.body-put_statement-store_to-requires-goal
+body-put_statement-store_to-requires known =
+    has_near {types = known.args.types.now} known.deref-homes.ensures.value known.requires
+
+pub body-put_statement-store_home-requires : goal.body-put_statement-store_home-requires-goal
+body-put_statement-store_home-requires known =
+    has_near {types = known.args.types.now} known.deref-homes.ensures.value known.requires
+      known.in-Assign.field-0 known.in_ok-home.field-0.now
+      (grind (default_tactic, known.get-home.ensures.value, known.in_ok-home.is))
+
 pub body-put_statement-returns : goal.body-put_statement-returns-goal
 body-put_statement-returns known =
     let types = map ty_of known.args.types.now in
-    let count : known.count.result ≡ length types =
-      known.count.is ∙ known.len.ensures.value ∙ sym (length-map known.args.types.now ty_of) in
+    let homes : known.deref-homes.result.now ≡ homes_of natural types =
+      known.deref-homes.ensures.value ∙ known.requires.are_homes in
     elim known.match-statement.branch [
       | inl way ↦
           let value = rw way.in_ok-compute.is at way.compute.ensures.value in
-          let within : ltb way.in-Assign.field-0 (length types) ≡ true =
-            grind_qf only (count, way.if-target-count.is) in
+          let is_home : get_elem? known.deref-homes.result.now way.in-Assign.field-0
+              ≡ some way.in_ok-home.field-0.now =
+            grind (default_tactic, way.get-home.ensures.value, way.in_ok-home.is) in
           rw (way.in-Assign.is, sym way.ending-is)
             (on_some known.put.result
-              (λ it. wants _ it (rw (within, sym count, value.is_code) refl))
+              (λ it. wants _ it (rw (sym homes, is_home, value.is_code) refl))
               (known.put.ensures.value _ (
                 rw (known.new-piece.ensures.value, sym way.piece-is) at
                   (both (known_code value) way.store_home.ensures.value))))
@@ -1015,13 +1085,14 @@ body-put_statement-returns known =
           let pass = rw way.in_ok-emit_jump.is at way.emit_jump.ensures.value in
           rw way.in-Cond.is (
             on_some known.put.result
-              (puts_cond types known.args.size (operand_of way.in-Cond.field-0)
+              (puts_cond types known.args.frame.now.size (operand_of way.in-Cond.field-0)
                 (body_of way.in-Cond.field-1) (body_of way.in-Cond.field-2) other finish chosen
-                (subst (λ n. load_operand n T0 (operand_of way.in-Cond.field-0) ≡ some test.code)
-                  count test.is_code)
+                (subst
+                  (λ them. load_operand them T0 (operand_of way.in-Cond.field-0) ≡ some test.code)
+                  homes test.is_code)
                 (subst (λ n. jump n ≡ some pass.code)
                   (way.saturating_sub.ensures.value
-                    ∙ ap₂ (λ a b. a - b) way.count-2.ensures.value way.count-middle.ensures.value)
+                    ∙ ap₂ (λ a b. a - b) way.count.ensures.value way.count-middle.ensures.value)
                   pass.is_code))
               (rw way.ending-is at (
                 known.put.ensures.value _ (
@@ -1033,11 +1104,12 @@ body-put_statement-returns known =
           let test = rw way.in_ok-load_operand-2.is at way.load_operand-in-Switch.ensures.value in
           rw way.in-Switch.is (
             on_some known.put.result
-              (puts_switch types known.args.size (operand_of way.in-Switch.field-0)
+              (puts_switch types known.args.frame.now.size (operand_of way.in-Switch.field-0)
                 (arms_with body_of way.in-Switch.field-1 way.in-Switch.field-2) (int_ty_of own)
-                (way.integer_of-own.ensures.value own way.in_ok-own.is known.args.size)
-                (subst (λ n. load_operand n T0 (operand_of way.in-Switch.field-0) ≡ some test.code)
-                  count test.is_code)
+                (way.integer_of-own.ensures.value own way.in_ok-own.is known.args.frame.now.size)
+                (subst
+                  (λ them. load_operand them T0 (operand_of way.in-Switch.field-0) ≡ some test.code)
+                  homes test.is_code)
                 rest)
               (rw way.ending-is at (
                 known.put.ensures.value _
@@ -1061,7 +1133,7 @@ body-put_statement-returns known =
           } in
           rw way.in-Loop.is (
             on_some known.put.result
-              (puts_loop types known.args.size (body_of way.in-Loop.field-0)
+              (puts_loop types known.args.frame.now.size (body_of way.in-Loop.field-0)
                 {a = known.args.ending.old} opened it
                 (way.saturating_sub-length.ensures.value
                   ∙ ap₂ (λ a b. a - b) way.count-in-Loop.ensures.value
@@ -1081,7 +1153,7 @@ body-put_statement-returns known =
       | inr (inr (inr (inr (inr (inl way))))) ↦
           let value = rw way.in_ok-load_operand-3.is at way.load_operand-in-Return.ensures.value in
           rw (way.in-Return.is, sym way.ending-is)
-            (on_some known.put.result (λ it. wants _ it (rw (sym count, value.is_code) refl))
+            (on_some known.put.result (λ it. wants _ it (rw (sym homes, value.is_code) refl))
               (known.put.ensures.value _ (
                 rw (known.new-piece.ensures.value, sym way.piece-is) at
                   (both (known_code value)
@@ -1089,7 +1161,7 @@ body-put_statement-returns known =
       | inr (inr (inr (inr (inr (inr way))))) ↦
           let stores = rw way.in_ok-store_to.is at way.store_to.ensures.value in
           rw way.in-Store.is (
-            on_some known.put.result (λ it. wants _ it (rw (sym count, stores.is_code) refl))
+            on_some known.put.result (λ it. wants _ it (rw (sym homes, stores.is_code) refl))
               (rw way.ending-is at (
                 known.put.ensures.value _
                   (rw (known.new-piece.ensures.value, sym way.piece-is) at (known_code stores)))))
@@ -1115,9 +1187,9 @@ body-put_arms-loop-arms-preserved known =
       sym (arms_before_last known.borrow-pop.new last done)
         ∙ ap (λ them. arms_before them done) (sym (rw known.in-Some.is at split))
         ∙ same,
-      puts_arm (map ty_of known.args.types.now) known.args.size (int_ty_of known.args.own) last.keys
-        (body_of last.body) done others (rw known.count-end.ensures.value at finish) chosen
-        (rw known.count-middle.ensures.value at tests))
+      puts_arm (map ty_of known.args.types.now) known.args.frame.now.size (int_ty_of known.args.own)
+        last.keys (body_of last.body) done others (rw known.count-end.ensures.value at finish)
+        chosen (rw known.count-middle.ensures.value at tests))
 
 pub body-put_tests-loop-keys-init : goal.body-put_tests-loop-keys-init-goal
 body-put_tests-loop-keys-init known =
@@ -1149,3 +1221,47 @@ body-put_tests-loop-keys-preserved known =
           rw known.new-piece.ensures.value at (
             both (rw known.widen.ensures.value at known.load_constant.ensures.value)
               (both known.emit.ensures.value (known_code enter))))))
+
+-- ## Frames
+
+pub frame-lay_out-loop-end-preserved : goal.frame-lay_out-loop-end-preserved-goal
+frame-lay_out-loop-end-preserved known =
+    let (homes, end, _) = known.loop-end.invariant in
+    let ty = known.in-Some.field-0.now in
+    let next = rw known.in-Some.is at known.next.ensures.value.lower in
+    let word = one_word (ty_of ty) in
+    let sizes = map natural.bytes (map ty_of known.borrow-next.new) in
+    let here = known.loop-end.end in
+    (rw (known.push.ensures.value, known.end.is)
+        (homes
+          ∙ ap
+              (λ (left : List Mir-Ty).
+                known.loop-end.homes ++ homes_from here (map natural.bytes (map ty_of left)))
+              next
+          ∙ ap (λ room. known.loop-end.homes ++ (here ∷ homes_from (here + room) sizes)) word
+          ∙ sym (append_assoc known.loop-end.homes [ here ] (homes_from (here + 8) sizes))),
+      rw known.end.is (
+        end
+        ∙ ap (λ (left : List Mir-Ty). end_from here (map natural.bytes (map ty_of left))) next
+        ∙ ap (λ room. end_from (here + room) sizes) word),
+      omega only (known.end.is, known.if-end-ge2024.is))
+
+pub frame-lay_out-returns : goal.frame-lay_out-returns-goal
+frame-lay_out-returns known = λ frame same.
+    let (homes, end, is_near) = known.loop-end.invariant in
+    let none_left = (rw known.in-None.is at known.next.ensures.value.lower).0 in
+    let here = known.loop-end.end in
+    let is_end : end_from 0 (map natural.bytes (map ty_of known.args.types.now)) ≡ here =
+      end
+      ∙ ap (λ (left : List Mir-Ty). end_from here (map natural.bytes (map ty_of left))) none_left in
+    subst (IsFrame (map ty_of known.args.types.now)) (some-same same) (record {
+      are_homes = sym (
+          homes
+          ∙ ap
+              (λ (left : List Mir-Ty).
+                known.loop-end.homes ++ homes_from here (map natural.bytes (map ty_of left)))
+              none_left
+          ∙ append-nil known.loop-end.homes);
+      is_size = known.size.is ∙ ap (λ n. (n / 16 + 1) * 16) (sym is_end);
+      is_small = omega only (known.size.is, is_near);
+    })

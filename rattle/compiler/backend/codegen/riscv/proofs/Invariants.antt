@@ -2,17 +2,19 @@
 
 from RattleGenerated.Prelude use ThisTarget
 mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
-from Prim.Native.Nat use ℕ, ◌-◌
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌
 from Rattle.base.specs.Text use Bytes
 from Rattle.mir.contracts use bytes-Writer-read-Hidden
 from Rattle.mir.specs.Bodies use arms_with, body_of
 from Rattle.mir.specs.Meaning use int_ty_of, ty_of
+from Rattle.mir.types use ty-Ty as Mir-Ty
 use Rattle.riscv_backend.crate.given {𝓁} as goal
 from Rattle.riscv_backend.specs.Emits use Emits
 from Rattle.riscv_backend.specs.Lemmas.Puts use arms_before
 from Rattle.riscv_backend.specs.Puts use Puts, before, joined
 from Rattle.riscv_refinement.specs.Code use
-    code_arms, code_body, code_tests, has_code, natural, scalar_of, store_parameters
+    code_arms, code_body, code_tests, end_from, has_code, homes_from, natural, scalar_of,
+    store_parameters
 from RattleLanguage.Options use all
 from RattleLanguage.Syntax use Arms, Body
 from std.Bool use true
@@ -31,8 +33,9 @@ abbrev pub function-store_parameters : goal.function-store_parameters-given {0}
 function-store_parameters = record {
   loop-index = λ now.
       (last : Bytes)
-      → Emits now.out.old (some (store_parameters now.index (now.args.count - now.index))) last
-      → Emits now.args.out.old (some (store_parameters 0 now.args.count)) last;
+      → Emits now.out.old
+          (some (store_parameters now.args.homes.now now.index (now.args.count - now.index))) last
+      → Emits now.args.out.old (some (store_parameters now.args.homes.now 0 now.args.count)) last;
 }
 
 abbrev pub body-statements_of : goal.body-statements_of-given {0}
@@ -50,7 +53,8 @@ body-put_body = record {
       (done : Body) × (before now.statements done ≡ body_of now.args.body)
       × Puts now.args.ending.old
           (λ below targets.
-            code_body natural (map ty_of now.args.types.now) now.args.size below targets done)
+            code_body natural (map ty_of now.args.types.now) now.args.frame.now.size below targets
+              done)
           now.ending.old;
 }
 
@@ -61,8 +65,8 @@ body-put_arms = record {
         ≡ arms_with body_of now.args.arms now.args.otherwise)
       × Puts now.args.ending.old
           (λ below targets.
-            code_arms natural (map ty_of now.args.types.now) now.args.size (int_ty_of now.args.own)
-              below targets done)
+            code_arms natural (map ty_of now.args.types.now) now.args.frame.now.size
+              (int_ty_of now.args.own) below targets done)
           now.ending.old;
 }
 
@@ -79,4 +83,14 @@ abbrev pub ending-impl-Ending-append_to : goal.ending-impl-Ending-append_to-give
 ending-impl-Ending-append_to = record {
   loop-pieces =
       λ now. now.out.old ++ joined now.pieces ≡ now.args.out.old ++ joined now.args.self.pieces;
+}
+
+abbrev pub frame-lay_out : goal.frame-lay_out-given {0}
+frame-lay_out = record {
+  loop-end = λ now.
+      let sizes_of : List Mir-Ty → List ℕ = λ types. map natural.bytes (map ty_of types) in
+      (homes_from 0 (sizes_of now.args.types.now)
+        ≡ now.homes ++ homes_from now.end (sizes_of now.iterator))
+      × (end_from 0 (sizes_of now.args.types.now) ≡ end_from now.end (sizes_of now.iterator))
+      × now.end < 2032;
 }

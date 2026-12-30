@@ -13,8 +13,8 @@ from Rattle.riscv_assembler.specs.Machine use Core, read
 from Rattle.riscv_refinement.specs.Code use
     AreSound, Scalar, Shapes, a_bool, a_float, a_pointer, an_int, back_by, code_arms, code_body,
     code_load, code_rvalue, code_statement, code_store, code_tests, code_value, has_code, has_zeros,
-    jump, leave, load_constant, load_operand, moved_bytes, moved_whole, operand_scalar, scalar_of,
-    store_home, width_of
+    homes_of, jump, leave, load_constant, load_operand, moved_bytes, moved_whole, operand_scalar,
+    scalar_of, store_home, width_of
 from Rattle.riscv_refinement.specs.Convention use widened
 from Rattle.riscv_refinement.specs.Lemmas.Bodies use
     AreKnown, IsComputed, IsLoaded, computes_rvalue, loads_operand, run_covered, words, words_after
@@ -137,23 +137,23 @@ no_table :
     → code_statement shapes types size below targets first ≡ some code
     → late_method first ≡ none
 no_table machine shapes types size below targets (assign target rvalue) code is =
-    let (_, _, more) =
-      bind_found (only_if (ltb target (length types)) target)
-        (λ _.
-          bind (code_value shapes (length types) rvalue)
-            λ first. some (first ++ [ store_home T0 target ]))
+    let (home, _, more) =
+      bind_found (get_elem? (homes_of shapes types) target)
+        (λ home.
+          bind (code_value shapes (homes_of shapes types) rvalue)
+            λ first. some (first ++ [ store_home T0 home ]))
         is in
     let (first, is_first, _) =
-      bind_found (code_value shapes (length types) rvalue)
-        (λ first. some (first ++ [ store_home T0 target ])) more in
+      bind_found (code_value shapes (homes_of shapes types) rvalue)
+        (λ first. some (first ++ [ store_home T0 home ])) more in
     by_rvalue rvalue first is_first
   where
     by_rvalue : (rvalue : Rvalue) (first : List Instruction)
-        → code_value shapes (length types) rvalue ≡ some first
+        → code_value shapes (homes_of shapes types) rvalue ≡ some first
         → late_method (assign target rvalue) ≡ none
     by_rvalue (load _) _ _ = refl
     by_rvalue rvalue first is_first =
-        (run_covered (length types) machine rvalue target first is_first).0
+        (run_covered (homes_of shapes types) machine rvalue target first is_first).0
 no_table _ _ _ _ _ _ (store _ _) _ _ = refl
 no_table _ _ _ _ _ _ (Statement.cond _ _ _) _ _ = refl
 no_table _ _ _ _ _ _ (switch _ _) _ _ = refl
@@ -171,19 +171,19 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
     (is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47)
     {Goal : Tree (Op ⊕ Call) Value → ℕ → Core → Type 0}
     (faulty : (here : ℕ) (s : Core) → Goal (node fault) here s) {start : Core} {low top : ℕ}
-    (room : HasRoom (length types) low top) (last : Flow → Tree (Op ⊕ Call) Value)
+    (room : HasRoom (homes_of shapes types) size low top) (last : Flow → Tree (Op ⊕ Call) Value)
     (waits : (tree : Tree (Op ⊕ Call) Value) (here : ℕ) (s : Core)
       → Waits context types shapes size image over last Public start low top tree here s
       → Goal tree here s) where
-  abbrev count : ℕ
-  count = length types
+  abbrev homes : List ℕ
+  homes = homes_of shapes types
 
   -- The code from here does what is left of the function.
   abbrev pub Works : Tree (Op ⊕ Call) Value → ℕ → Core → Type 0
   Works tree = Runs image (range low (top - low)) (Goal tree)
 
   abbrev pub In : Locals → Core → Type 0
-  In locals = InFrame start low top (words locals)
+  In locals = InFrame homes start low top (words locals)
 
   -- Every way on, with this code after it
   pub record After (next : Flow → Tree (Op ⊕ Call) Value) (targets : List ℕ)
@@ -540,21 +540,22 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
 
   -- A statement's result goes from `t0` to its local's home.
   keeps_result :
-      (target : Local) (value : Value) (kind : Scalar) (locals : Locals) (rest : List Instruction)
-      (next : Flow → Tree (Op ⊕ Call) Value) {here : ℕ} {s : Core}
+      (target : Local) (home : ℕ) (value : Value) (kind : Scalar) (locals : Locals)
+      (rest : List Instruction) (next : Flow → Tree (Op ⊕ Call) Value) {here : ℕ} {s : Core}
       → AreTyped Public context types locals
-      → target < count
+      → get_elem? homes target ≡ some home
       → IsA Public kind value
       → ((there : ℕ) (now : Core) (last : Locals)
           → AreTyped Public context types last
           → HasRest image over there rest
           → In last now
           → Works (next (normally last)) there now)
-      → HasRest image over here (store_home T0 target ∷ rest)
+      → HasRest image over here (store_home T0 home ∷ rest)
       → In locals s
       → read T0 s ≡ word_of value
       → Works (finish_with context types locals target value >>= next) here s
-  keeps_result target value kind locals rest next {here} {s} are in_range is after has frame in_t0 =
+  keeps_result target home value kind locals rest next {here} {s} are in_range is after has frame
+        in_t0 =
       by_write (write context types locals target value) refl
     where
       written : Option Locals → Tree (Op ⊕ Call) Value
@@ -574,7 +575,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
           let (right, same) = only_if_found (has_type context value ty) changed checked in
           let goes : next (normally changed) ≡ written (write context types locals target value) =
             sym (ap written (is_some ∙ ap some (sym same)) ∙ pure-bind (normally changed) next) in
-          stores_home {is_low = is_low} room T0 target in_range
+          stores_home {is_low = is_low} room T0 target home in_range
             (subst (λ n. n < 2 ^ 64) (sym in_t0) (word_fits kind value is)) has frame
             λ stored has_rest still _.
               subst (λ t. Works t (here + 4) stored) goes
@@ -582,7 +583,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
                   (typed_after context types locals target ty value are is_there right
                     (public_of is))
                   has_rest
-                  (subst (λ them. InFrame start low top them stored)
+                  (subst (λ them. InFrame homes start low top them stored)
                     (λ i local.
                       (ap (λ n. with_word (words locals) target n local) in_t0
                           ∙ sym (words_after locals target value local))
@@ -591,34 +592,34 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
 
   -- The code of `load` and `store` stops at the access, for MIR to make it first.
   runs_load :
-      (target : Local) (source : Operand) (ty : Ty) (targets : List ℕ) (locals : Locals)
+      (target : Local) (home : ℕ) (source : Operand) (ty : Ty) (targets : List ℕ) (locals : Locals)
       (first rest : List Instruction) (next : Flow → Tree (Op ⊕ Call) Value) {here : ℕ} {s : Core}
       → AreTyped Public context types locals
-      → target < count
-      → code_load shapes count (deref source ty) ≡ some first
+      → get_elem? homes target ≡ some home
+      → code_load shapes homes (deref source ty) ≡ some first
       → At context types shapes size image over last next targets rest
-      → HasRest image over here (first ++ (store_home T0 target ∷ rest))
+      → HasRest image over here (first ++ (store_home T0 home ∷ rest))
       → In locals s
       → Works
           (run_statement context types (assign target (load (deref source ty))) locals >>= next)
           here s
-  runs_load target source ty targets locals first rest next {here} {s} are in_range is_first place
-        has frame =
+  runs_load target home source ty targets locals first rest next {here} {s} are in_range is_first
+        place has frame =
       let (loads, is_loads, more) =
-        bind_found (load_operand count T0 source)
+        bind_found (load_operand homes T0 source)
           (λ first. bind (moved_whole shapes ty) λ kind. some (first ++ [ access kind ]))
           is_first in
       let (kind, is_kind, last_) =
         bind_found (moved_whole shapes ty) (λ kind. some (loads ++ [ access kind ])) more in
-      let parts : HasRest image over here (loads ++ (access kind ∷ store_home T0 target ∷ rest)) =
+      let parts : HasRest image over here (loads ++ (access kind ∷ store_home T0 home ∷ rest)) =
         subst (λ them. HasRest image over here them)
-          (ap (λ them. them ++ (store_home T0 target ∷ rest))
+          (ap (λ them. them ++ (store_home T0 home ∷ rest))
               (sym (some-injective (loads ++ [ access kind ]) first last_))
-            ∙ append_assoc loads [ access kind ] (store_home T0 target ∷ rest))
+            ∙ append_assoc loads [ access kind ] (store_home T0 home ∷ rest))
           has in
       by_pointer loads kind (is_moved context has_words shapes ty kind sound is_kind) parts (
-        loads_operand context has_words none_is {is_low = is_low} {Goal = Goal whole} types room T0
-          source locals loads refl (known locals are) is_loads)
+        loads_operand context has_words none_is {is_low = is_low} {Goal = Goal whole} room T0 source
+          locals loads refl (known locals are) is_loads)
     where
       whole : Tree (Op ⊕ Call) Value
       whole = run_statement context types (assign target (load (deref source ty))) locals >>= next
@@ -642,11 +643,11 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
 
       by_pointer : (loads : List Instruction) (kind : Scalar)
           → IsMoved context ty kind
-          → HasRest image over here (loads ++ (access kind ∷ store_home T0 target ∷ rest))
+          → HasRest image over here (loads ++ (access kind ∷ store_home T0 home ∷ rest))
           → (value_of context locals source ≡ none)
             ⊎ IsLoaded context has_words {Public = Public} none_is {image = image} {over = over}
-                {is_low = is_low} {Goal = Goal whole} {start = start} {low = low} {top = top} types
-                room T0 locals loads
+                {is_low = is_low} {Goal = Goal whole} {start = start} {low = low} {top = top} room
+                T0 locals loads
                 (value_of context locals source)
           → Works whole here s
       by_pointer _ _ _ _ (inl undefined) = nowhere (ap (λ v. bind v as_pointer) undefined)
@@ -662,11 +663,12 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
           by_value _ _ (is_int _ _ _) same _ =
               nowhere (ap (λ v. bind v as_pointer) (it.is_found ∙ ap some same))
           by_value _ _ (is_ptr pointer _ _ is_public) same is_address =
-              it.loads (access kind ∷ store_home T0 target ∷ rest) here s parts frame
+              it.loads (access kind ∷ store_home T0 home ∷ rest) here s parts frame
                 λ there now at_access kept in_t0 _. ends (
                   waits whole there now (
                     inr (inl (record {
                       target = target;
+                      home = home;
                       is_home = in_range;
                       kind = kind;
                       can = moved.can;
@@ -711,7 +713,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       (pointer_in source : Operand) (ty : Ty) (targets : List ℕ) (locals : Locals)
       (code rest : List Instruction) (next : Flow → Tree (Op ⊕ Call) Value) {here : ℕ} {s : Core}
       → AreTyped Public context types locals
-      → code_store shapes count (deref pointer_in ty) source ≡ some code
+      → code_store shapes homes (deref pointer_in ty) source ≡ some code
       → At context types shapes size image over last next targets rest
       → HasRest image over here (code ++ rest)
       → In locals s
@@ -721,12 +723,12 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
   runs_store pointer_in source ty targets locals code rest next {here} {s} are is_code place has
         frame =
       let (first, is_first, a) =
-        bind_found (load_operand count T0 pointer_in)
-          (λ first. bind (load_operand count T1 source) λ second.
+        bind_found (load_operand homes T0 pointer_in)
+          (λ first. bind (load_operand homes T1 source) λ second.
             bind (moved_whole shapes ty) λ kind. some (first ++ second ++ [ access kind ]))
           is_code in
       let (second, is_second, b) =
-        bind_found (load_operand count T1 source)
+        bind_found (load_operand homes T1 source)
           (λ second. bind (moved_whole shapes ty) λ kind. some (first ++ second ++ [ access kind ]))
           a in
       let (kind, is_kind, c) =
@@ -739,9 +741,9 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
             ∙ append_assoc first second (access kind ∷ rest))
           has in
       by_operands first second kind (is_moved context has_words shapes ty kind sound is_kind) parts
-        (loads_operand context has_words none_is {is_low = is_low} {Goal = Goal whole} types room T0
+        (loads_operand context has_words none_is {is_low = is_low} {Goal = Goal whole} room T0
           pointer_in locals first refl (known locals are) is_first)
-        (loads_operand context has_words none_is {is_low = is_low} {Goal = Goal whole} types room T1
+        (loads_operand context has_words none_is {is_low = is_low} {Goal = Goal whole} room T1
           source locals second refl (known locals are) is_second)
     where
       whole : Tree (Op ⊕ Call) Value
@@ -754,8 +756,8 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       Loaded d operand loads =
           (value_of context locals operand ≡ none)
           ⊎ IsLoaded context has_words {Public = Public} none_is {image = image} {over = over}
-              {is_low = is_low} {Goal = Goal whole} {start = start} {low = low} {top = top} types
-              room d locals loads (value_of context locals operand)
+              {is_low = is_low} {Goal = Goal whole} {start = start} {low = low} {top = top} room d
+              locals loads (value_of context locals operand)
 
       storing : (found : Option Pointer) (value : Option Value) (nans : ℕ) → Option Action
       storing found value nans = bind found λ pointer. bind (concrete context ty) λ own.
@@ -867,7 +869,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
               by_value :
                   (it : IsLoaded context has_words {Public = Public} none_is {image = image}
                     {over = over} {is_low = is_low} {Goal = Goal whole} {start = start} {low = low}
-                    {top = top} types room T0 locals first
+                    {top = top} room T0 locals first
                     (value_of context locals pointer_in))
                   (own : Scalar) (found : Value)
                   → IsA Public own found
@@ -955,24 +957,24 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
                                 }))))
 
   runs_assign :
-      (target : Local) (rvalue : Rvalue) (locals : Locals) (first rest : List Instruction)
-      (next : Flow → Tree (Op ⊕ Call) Value) {here : ℕ} {s : Core}
+      (target : Local) (home : ℕ) (rvalue : Rvalue) (locals : Locals)
+      (first rest : List Instruction) (next : Flow → Tree (Op ⊕ Call) Value) {here : ℕ} {s : Core}
       → AreTyped Public context types locals
-      → target < count
-      → code_rvalue count rvalue ≡ some first
+      → get_elem? homes target ≡ some home
+      → code_rvalue homes rvalue ≡ some first
       → ((there : ℕ) (now : Core) (last : Locals)
           → AreTyped Public context types last
           → HasRest image over there rest
           → In last now
           → Works (next (normally last)) there now)
-      → HasRest image over here (first ++ (store_home T0 target ∷ rest))
+      → HasRest image over here (first ++ (store_home T0 home ∷ rest))
       → In locals s
       → Works (run_statement context types (assign target rvalue) locals >>= next) here s
-  runs_assign target rvalue locals first rest next {here} {s} are in_range is_first after has
+  runs_assign target home rvalue locals first rest next {here} {s} are in_range is_first after has
         frame =
       by_value (
-        computes_rvalue context has_words none_is {is_low = is_low} {Goal = Goal whole} types room
-          rvalue locals first (known locals are) is_first)
+        computes_rvalue context has_words none_is {is_low = is_low} {Goal = Goal whole} room rvalue
+          locals first (known locals are) is_first)
     where
       whole : Tree (Op ⊕ Call) Value
       whole = run_statement context types (assign target rvalue) locals >>= next
@@ -983,14 +985,14 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       is_plain : whole ≡ from (evaluate context locals rvalue)
       is_plain =
           ap (λ tree. tree >>= finish_with context types locals target >>= next)
-            ((run_covered count context.declarations.target rvalue target first is_first).1
+            ((run_covered homes context.declarations.target rvalue target first is_first).1
               (evaluate context locals rvalue))
 
       by_value :
           (evaluate context locals rvalue ≡ none)
             ⊎ IsComputed context has_words {Public = Public} none_is {image = image} {over = over}
-                {is_low = is_low} {Goal = Goal whole} {start = start} {low = low} {top = top} types
-                room locals first
+                {is_low = is_low} {Goal = Goal whole} {start = start} {low = low} {top = top} room
+                locals first
                 (evaluate context locals rvalue)
           → Works whole here s
       by_value (inl undefined) = fails (
@@ -999,7 +1001,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
           ∙ ap (λ tree. tree >>= next) (fault-bind (finish_with context types locals target))
           ∙ fault-bind next)
       by_value (inr it) =
-          it.computes (store_home T0 target ∷ rest) here s has frame
+          it.computes (store_home T0 home ∷ rest) here s has frame
             λ there loaded has_store kept in_t0.
               subst (λ t. Works t there loaded)
                 (sym (
@@ -1007,7 +1009,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
                   ∙ ap from it.is_found
                   ∙ ap (λ tree. tree >>= next)
                       (pure-bind it.value (finish_with context types locals target))))
-                (keeps_result target it.value it.kind locals rest next are in_range it.is after
+                (keeps_result target home it.value it.kind locals rest next are in_range it.is after
                   has_store kept in_t0)
 
   -- The branch of a `cond`, once `t0` has the condition
@@ -1077,7 +1079,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       → Works (run_statement context types (switch source arms) locals >>= next) here s
   runs_switch source arms targets locals code rest next {here} {s} are is_code has frame go =
       let (test, is_test, more) =
-        bind_found (load_operand count T0 source)
+        bind_found (load_operand homes T0 source)
           (λ test.
             elim (operand_scalar shapes types size source) as (λ _. Option (List Instruction)) [
               | some (an_int own) ↦
@@ -1110,7 +1112,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
 
       by_kind : (found : Option Scalar)
           → operand_scalar shapes types size source ≡ found
-          → (test : List Instruction) → load_operand count T0 source ≡ some test
+          → (test : List Instruction) → load_operand homes T0 source ≡ some test
           → (elim found as (λ _. Option (List Instruction)) [
             | some (an_int own) ↦
                 bind
@@ -1124,8 +1126,8 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
           let (others, is_others, last) =
             bind_found (code_arms shapes types size own (length rest) targets arms)
               (λ others. some (test ++ others)) more in
-          elim (loads_operand context has_words none_is {is_low = is_low} {Goal = Goal whole} types
-            room T0 source locals test refl (known locals are) is_test) [
+          elim (loads_operand context has_words none_is {is_low = is_low} {Goal = Goal whole} room
+            T0 source locals test refl (known locals are) is_test) [
               | inl undefined ↦ fails (
                   ap (λ v. switches arms locals next v) undefined
                   ∙ ap (λ t. t >>= next) (fault-bind _)
@@ -1220,43 +1222,34 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
         → Works (run_statement context types first locals >>= next) here s
     runs_statement (assign target rvalue) targets locals code rest next {here = here} {s = s} are
           below is_code after has frame =
-        let (_, _, more) =
-          bind_found (only_if (ltb target count) target)
-            (λ _.
-              bind (code_value shapes count rvalue)
-                λ first. some (first ++ [ store_home T0 target ]))
+        let (home, in_range, more) =
+          bind_found (get_elem? homes target)
+            (λ home.
+              bind (code_value shapes homes rvalue) λ first. some (first ++ [ store_home T0 home ]))
             is_code in
         let (first, is_first, last) =
-          bind_found (code_value shapes count rvalue)
-            (λ first. some (first ++ [ store_home T0 target ])) more in
-        let in_range : target < count =
-          grind_qf only
-            (only_if_found (ltb target count) target
-              (bind_found (only_if (ltb target count) target)
-                (λ _.
-                  bind (code_value shapes count rvalue)
-                    λ first. some (first ++ [ store_home T0 target ]))
-                is_code).1).0 in
-        by_rvalue rvalue first is_first in_range (
+          bind_found (code_value shapes homes rvalue)
+            (λ first. some (first ++ [ store_home T0 home ])) more in
+        by_rvalue rvalue home first is_first in_range (
           subst (λ them. HasRest image over here them)
             (sym (
                 ap (λ them. them ++ rest)
-                  (some-injective (first ++ [ store_home T0 target ]) code last))
-              ∙ append_assoc first [ store_home T0 target ] rest)
+                  (some-injective (first ++ [ store_home T0 home ]) code last))
+              ∙ append_assoc first [ store_home T0 home ] rest)
             has)
       where
-        by_rvalue : (rvalue : Rvalue) (first : List Instruction)
-            → code_value shapes count rvalue ≡ some first
-            → target < count
-            → HasRest image over here (first ++ (store_home T0 target ∷ rest))
+        by_rvalue : (rvalue : Rvalue) (home : ℕ) (first : List Instruction)
+            → code_value shapes homes rvalue ≡ some first
+            → get_elem? homes target ≡ some home
+            → HasRest image over here (first ++ (store_home T0 home ∷ rest))
             → Works (run_statement context types (assign target rvalue) locals >>= next) here s
-        by_rvalue (load (deref source ty)) first is_first in_range has =
-            runs_load target source ty targets locals first rest next are in_range is_first
+        by_rvalue (load (deref source ty)) home first is_first in_range has =
+            runs_load target home source ty targets locals first rest next are in_range is_first
               after.place has frame
-        by_rvalue (load _) first never _ _ = absurd (none-ne-some first never)
-        by_rvalue rvalue first is_first in_range has =
-            runs_assign target rvalue locals first rest next are in_range is_first after.goes_on has
-              frame
+        by_rvalue (load _) _ first never _ _ = absurd (none-ne-some first never)
+        by_rvalue rvalue home first is_first in_range has =
+            runs_assign target home rvalue locals first rest next are in_range is_first
+              after.goes_on has frame
     runs_statement (store (deref pointer ty) source) targets locals code rest next are _ is_code
           after has frame =
         runs_store pointer source ty targets locals code rest next are is_code after.place has frame
@@ -1264,7 +1257,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
     runs_statement (Statement.cond condition on_true on_false) targets locals code rest next
           {here = here} {s = s} are below is_code after has frame =
         let (test, is_test, a) =
-          bind_found (load_operand count T0 condition)
+          bind_found (load_operand homes T0 condition)
             (λ test. bind (code_body shapes types size (length rest) targets on_false) λ other.
               bind (jump (length other)) λ finish.
                 bind
@@ -1337,8 +1330,8 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
           λ there now has now_in.
             runs_body on_false targets locals other rest next {here = there} {s = now} are below
               is_other after has now_in in
-        elim (loads_operand context has_words none_is {is_low = is_low} {Goal = Goal whole} types
-          room T0 condition locals test refl (known locals are) is_test) [
+        elim (loads_operand context has_words none_is {is_low = is_low} {Goal = Goal whole} room T0
+          condition locals test refl (known locals are) is_test) [
             | inl undefined ↦ fails (
                 ap (λ v. chooses on_true on_false locals next v) undefined
                 ∙ ap (λ t. t >>= next) (fault-bind _)
@@ -1405,11 +1398,11 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
     runs_statement (return source) targets locals code rest next {here = here} {s = s} are below
           is_code after has frame =
         let (first, is_first, last) =
-          bind_found (load_operand count A0 source) (λ code. some (code ++ leave size)) is_code in
+          bind_found (load_operand homes A0 source) (λ code. some (code ++ leave size)) is_code in
         let whole : Tree (Op ⊕ Call) Value =
           run_statement context types (return source) locals >>= next in
-        elim (loads_operand context has_words none_is {is_low = is_low} {Goal = Goal whole} types
-          room A0 source locals first refl (known locals are) is_first) [
+        elim (loads_operand context has_words none_is {is_low = is_low} {Goal = Goal whole} room A0
+          source locals first refl (known locals are) is_first) [
             | inl undefined ↦ fails (ap (λ v. ending next v) undefined ∙ fault-bind next)
             | inr it ↦
                 it.loads (leave size ++ rest) _ _
@@ -1594,5 +1587,6 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       → read T0 now ≡ word_of value
       → Works (finish_with context types at.at.locals at.target value >>= at.at.next) (here + 4) now
   runs_after_load ended at value is now frame in_t0 =
-      keeps_result at.target value at.kind at.at.locals at.at.rest at.at.next at.at.are_typed
-        at.is_home is (ways_on ended at.at.place).goes_on at.at.is_here.1 frame in_t0
+      keeps_result at.target at.home value at.kind at.at.locals at.at.rest at.at.next
+        at.at.are_typed at.is_home is (ways_on ended at.at.place).goes_on at.at.is_here.1 frame
+        in_t0

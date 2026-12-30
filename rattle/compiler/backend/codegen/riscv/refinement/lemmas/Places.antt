@@ -10,7 +10,7 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.riscv_assembler.specs.Instructions use Instruction, Load, Store, T0, T1
 from Rattle.riscv_assembler.specs.Machine use Core, read
 from Rattle.riscv_refinement.specs.Code use
-    Scalar, Shapes, back_by, code_body, has_zeros, jump, moved_bytes, store_home, width_of
+    Scalar, Shapes, back_by, code_body, has_zeros, homes_of, jump, moved_bytes, store_home, width_of
 from Rattle.riscv_refinement.specs.Lemmas.Bodies use words
 from Rattle.riscv_refinement.specs.Lemmas.Contents use layout_for
 from Rattle.riscv_refinement.specs.Lemmas.Runs use HasRest, InFrame
@@ -136,7 +136,7 @@ mod _ (context : Context) (types : List Ty) where
       pub locals : Locals
       pub are_typed : AreTyped Public context types locals
       pub is_here : HasRest image over here (back_by (length inside) ∷ rest)
-      pub has_frame : InFrame start low top (words locals) s
+      pub has_frame : InFrame (homes_of shapes types) start low top (words locals) s
       pub is_tree : tree ≡ step (iterate (iteration body) locals >>= next)
 
     -- What a run through the function's code has in common wherever it stops
@@ -149,19 +149,20 @@ mod _ (context : Context) (types : List Ty) where
       pub locals : Locals
       pub are_typed : AreTyped Public context types locals
       pub is_here : HasRest image over here (code ++ rest)
-      pub has_frame : InFrame start low top (words locals) s
+      pub has_frame : InFrame (homes_of shapes types) start low top (words locals) s
 
     mod _ (Public : Provenance → Type 0) (start : Core) (low top : ℕ)
         (tree : Tree (Op ⊕ Call) Value) (here : ℕ) (s : Core) where
       -- MIR is about to load through a pointer, and the code is too.
       pub record IsLoad : Type 0 where
         pub target : Local
-        pub is_home : target < length types
+        pub home : ℕ
+        pub is_home : get_elem? (homes_of shapes types) target ≡ some home
         pub kind : Scalar
         pub can : CanCarry kind
         pub at :
             IsAt Public start low top
-              [ Load T0 (has_zeros kind) (width_of kind) T0 0, store_home T0 target ]
+              [ Load T0 (has_zeros kind) (width_of kind) T0 0, store_home T0 home ]
               here s
         pub pointer : Pointer
         pub is_public : Public pointer.provenance

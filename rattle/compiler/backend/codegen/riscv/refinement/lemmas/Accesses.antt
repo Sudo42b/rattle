@@ -3,7 +3,7 @@
 
 -- MIR's load or store goes first, and lets the code touch those bytes.
 
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌
 from Rattle.riscv_assembler.specs.Machine use Core, load, stored
 from Rattle.riscv_refinement.specs.Lemmas.Contents use stored_alike
 from Rattle.riscv_refinement.specs.Lemmas.Places use AreTyped
@@ -31,7 +31,7 @@ from native.Bool use eqb
 from native.List use get_elem?
 from std.Bool use Bool, false, true, ◌&&◌
 from std.List use List
-from std.Option use Option, some
+from std.Option use Option
 from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
 
 -- MIR has this byte, and has made such an access to it since it last synchronized.
@@ -161,31 +161,36 @@ with_bytes s bytes = record s { bytes = bytes }
 
 -- A store outside the frame changes what a caller sees, but no home.
 pub frame_after_access :
-    {start s : Core} {count low top : ℕ} {word : ℕ → Option ℕ} (size address stores : ℕ)
-    → HasRoom count low top
-    → ((local n : ℕ) → word local ≡ some n → local < count)
+    {start s : Core} {homes : List ℕ} {room_size low top : ℕ} {word : ℕ → Option ℕ}
+    (size address stores : ℕ)
+    → HasRoom homes room_size low top
     → ((a : ℕ)
         → in_range (range low (top - low)) a ≡ true
         → in_range (range address size) a ≡ false)
-    → InFrame start low top word s
-    → InFrame
+    → InFrame homes start low top word s
+    → InFrame homes
         (with_bytes start (stored size address stores start.bytes))
         low top word
         (with_bytes s (stored size address stores s.bytes))
-frame_after_access {start} {s} {count} {low} {top} size address stores room are_few apart frame =
-    record {
-      has_sp = frame.has_sp;
-      homes = λ local n is_word.
-          let less = are_few local n is_word in
-          load_same 8 (low + 8 * local) s.bytes (stored size address stores s.bytes) (λ i inside.
-            stored_elsewhere size address stores s.bytes (low + 8 * local + i)
-              (apart (low + 8 * local + i) (grind_qf only (inside, less, room.is_size))))
-          ∙ frame.homes local n is_word;
-      keeps_bytes = λ a outside.
-          stored_alike size address stores s.bytes start.bytes a (frame.keeps_bytes a outside);
-      keeps_registers = frame.keeps_registers;
-      are_bytes = stored_are_bytes size address stores s.bytes frame.are_bytes;
-    }
+frame_after_access {start} {s} {low = low} size address stores room apart frame = record {
+  has_sp = frame.has_sp;
+  has_homes = λ local n is_word.
+      let held = frame.has_homes local n is_word in
+      let has_room = (room.are_homes.each local held.home held.is_home).1 in
+      record {
+        home = held.home;
+        is_home = held.is_home;
+        is_there =
+            load_same 8 (low + held.home) s.bytes (stored size address stores s.bytes) (λ i inside.
+              stored_elsewhere size address stores s.bytes (low + held.home + i)
+                (apart (low + held.home + i) (grind_qf only (inside, has_room, room.is_size))))
+            ∙ held.is_there;
+      };
+  keeps_bytes = λ a outside.
+      stored_alike size address stores s.bytes start.bytes a (frame.keeps_bytes a outside);
+  keeps_registers = frame.keeps_registers;
+  are_bytes = stored_are_bytes size address stores s.bytes frame.are_bytes;
+}
 
 pub still_typed :
     {setting : Setting} (Describes : Provenance → Type 0) {memory after : Memory}

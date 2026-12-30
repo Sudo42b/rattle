@@ -1,0 +1,94 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The homes that a frame gives to its locals.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.riscv_refinement.specs.Code use
+    Shapes, end_from, frame_size, home_bytes, homes_from, homes_of
+from Rattle.riscv_refinement.specs.Lemmas.Runs use AreHomes
+from RattleLanguage.Syntax use Ty
+from native.Bool use leb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Option use none-ne-some, some, some-injective
+from std.Path use refl, ◌≡◌
+
+is_room : (bytes : ℕ) → (home_bytes bytes % 8 ≡ 0) × (8 ≤ home_bytes bytes)
+is_room bytes = by_test (leb bytes 8) refl
+  where
+    by_test : (test : Bool)
+        → leb bytes 8 ≡ test
+        → (cond test 8 ((bytes + 7) / 8 * 8) % 8 ≡ 0) × (8 ≤ cond test 8 ((bytes + 7) / 8 * 8))
+    by_test true _ = (refl, omega)
+    by_test false large = (omega, grind_qf only large)
+
+record IsWithin (at end home : ℕ) : Type 0 where
+  is_after : at ≤ home
+  is_word : home % 8 ≡ 0
+  has_room : home + 8 ≤ end
+
+grows : (at : ℕ) (sizes : List ℕ) → at ≤ end_from at sizes
+grows _ [] = omega
+grows at (bytes ∷ rest) = omega only (grows (at + home_bytes bytes) rest)
+
+within : (at : ℕ) (sizes : List ℕ)
+    → at % 8 ≡ 0
+    → (local home : ℕ) → get_elem? (homes_from at sizes) local ≡ some home
+    → IsWithin at (end_from at sizes) home
+within _ [] _ _ home never = absurd (none-ne-some home never)
+within at (bytes ∷ rest) is_word zero home is =
+    let same : at ≡ home = some-injective at home is in
+    let more = grows (at + home_bytes bytes) rest in
+    let room = is_room bytes in
+    record {
+      is_after = omega only same;
+      is_word = omega only (same, is_word);
+      has_room = omega only (same, more, room.1);
+    }
+within at (bytes ∷ rest) is_word (suc local) home is =
+    let room = is_room bytes in
+    let it = within (at + home_bytes bytes) rest (omega only (is_word, room.0)) local home is in
+    record { is_after = omega only it.is_after; is_word = it.is_word; has_room = it.has_room }
+
+are_apart : (at : ℕ) (sizes : List ℕ)
+    → at % 8 ≡ 0
+    → (local other home there : ℕ) → get_elem? (homes_from at sizes) local ≡ some home
+    → get_elem? (homes_from at sizes) other ≡ some there
+    → local < other
+    → home + 8 ≤ there
+are_apart _ [] _ _ _ home _ never _ _ = absurd (none-ne-some home never)
+are_apart _ (_ ∷ _) _ _ zero _ _ _ _ never = absurd (omega only never)
+are_apart at (bytes ∷ rest) is_word zero (suc other) home there is is_other _ =
+    let same : at ≡ home = some-injective at home is in
+    let room = is_room bytes in
+    let it =
+      within (at + home_bytes bytes) rest (omega only (is_word, room.0)) other there is_other in
+    omega only (same, room.1, it.is_after)
+are_apart at (bytes ∷ rest) is_word (suc local) (suc other) home there is is_other less =
+    are_apart (at + home_bytes bytes) rest (omega only (is_word, (is_room bytes).0)) local other
+      home there is is_other (omega only less)
+
+pub are_homes :
+    (shapes : Shapes) (types : List Ty) → AreHomes (homes_of shapes types) (frame_size shapes types)
+are_homes shapes types =
+    let sizes = map shapes.bytes types in
+    record {
+      each = λ local home is.
+          let it = within 0 sizes refl local home is in (it.is_word, omega only it.has_room);
+      apart = are_apart 0 sizes refl;
+    }
+
+pub has_home : (shapes : Shapes) (types : List Ty) (local : ℕ)
+    → local < length types
+    → (home : ℕ) × (get_elem? (homes_of shapes types) local ≡ some home)
+has_home shapes types = from 0 types
+  where
+    from : (at : ℕ) (types : List Ty) (local : ℕ)
+        → local < length types
+        → (home : ℕ) × (get_elem? (homes_from at (map shapes.bytes types)) local ≡ some home)
+    from _ [] _ never = absurd (omega only never)
+    from at (_ ∷ _) zero _ = (at, refl)
+    from at (ty ∷ rest) (suc local) less =
+        from (at + home_bytes (shapes.bytes ty)) rest local (omega only less)

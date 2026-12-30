@@ -48,7 +48,7 @@ from RattleLanguage.Operators use
     binary_mode, binary_value, bool_binary, cast_value, clamp, exact, int_binary, int_result,
     is_shift, saturated_value, truncated_value, unary_mode, unary_value, wrap
 from RattleLanguage.Options use bind, only_if
-from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Options use bind_found
 from RattleLanguage.Proofs.Value use
     eq_of_eqb_IntTy, eqb_IntTy_refl, fits-from_bits, to_bits-from_bits, to_bits-lt
 from RattleLanguage.Syntax use
@@ -61,8 +61,8 @@ from RattleLanguage.Value use
     Provenance, Value, bool, eqb_IntTy, fits, from_bits, int, is_signed, no_provenance, to_bits,
     width
 use native.Bits
-from native.Bool use eqb, ltb
-from native.List use length
+from native.Bool use eqb
+from native.List use get_elem?
 from std.Bool use Bool, cond, false, not, true, ◌||◌
 from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
@@ -94,8 +94,8 @@ words_after locals target value local = either (eqb local target)
     either false = refl
 
 pub run_covered :
-    (count : ℕ) (target : Target) (rvalue : Rvalue) (local : Local) (code : List Instruction)
-    → code_rvalue count rvalue ≡ some code
+    (homes : List ℕ) (target : Target) (rvalue : Rvalue) (local : Local) (code : List Instruction)
+    → code_rvalue homes rvalue ≡ some code
     → (late_method (assign local rvalue) ≡ none)
       × ((action : Option Action) → run_rvalue target rvalue action ≡ run_action action)
 run_covered _ _ (operand _) _ _ _ = (refl, λ _. refl)
@@ -180,11 +180,8 @@ saturates_ints (some (an_int _)) (some (a_pointer _)) code never = absurd (none-
 mod _ (context : Context) (has_words : context.declarations.target.pointer_size ≡ bits64)
     {Public : Provenance → Type 0} (none_is : Public no_provenance) {image : Image} {over : ℕ}
     {is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47}
-    {Goal : ℕ → Core → Type 0} {start : Core} {low top : ℕ} (types : List Ty)
-    (room : HasRoom (length types) low top) where
-  abbrev count : ℕ
-  count = length types
-
+    {Goal : ℕ → Core → Type 0} {start : Core} {homes : List ℕ} {size low top : ℕ}
+    (room : HasRoom homes size low top) where
   abbrev pub Goes : ℕ → Core → Type 0
   Goes = Runs image (range low (top - low)) Goal
 
@@ -193,10 +190,10 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
   Loads d locals code value =
       (rest : List Instruction) (here : ℕ) (s : Core)
       → HasRest image over here (code ++ rest)
-      → InFrame start low top (words locals) s
+      → InFrame homes start low top (words locals) s
       → ((there : ℕ) (after : Core)
           → HasRest image over there rest
-          → InFrame start low top (words locals) after
+          → InFrame homes start low top (words locals) after
           → read d after ≡ word_of value
           → ((other : Register)
               → eqb (number other) (number d) ≡ false
@@ -216,7 +213,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
   pub loads_operand : (d : Register) (source : Operand) (locals : Locals) (code : List Instruction)
       → IsScratch d
       → AreKnown Public locals
-      → load_operand count d source ≡ some code
+      → load_operand homes d source ≡ some code
       → (value_of context locals source ≡ none)
         ⊎ IsLoaded d locals code (value_of context locals source)
   loads_operand d (copy local) locals code scratch known is_code = by_value (locals local) refl
@@ -226,7 +223,8 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
           → (locals local ≡ none) ⊎ IsLoaded d locals code (locals local)
       by_value none is = inl is
       by_value (some value) is =
-          let it = only_if_found (ltb local count) [ load_home d local ] is_code in
+          let (home, is_home, made) =
+            bind_found (get_elem? homes local) (λ home. some [ load_home d home ]) is_code in
           let has_kind = known local value is in
           inr (record {
             value = value;
@@ -234,8 +232,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
             is_found = is;
             is = has_kind.1;
             loads = λ rest here s has frame next.
-                loads_home {is_low = is_low} room d local (word_of value) scratch
-                  (grind_qf only it.0)
+                loads_home {is_low = is_low} room d local home (word_of value) scratch is_home
                   (ap
                     (λ (found : Option Value). elim found as (λ _. Option ℕ) [
                       | some it ↦ some (word_of it)
@@ -243,8 +240,9 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
                     ])
                     is)
                   (word_fits has_kind.0 value has_kind.1)
-                  (subst (λ them. HasRest image over here (them ++ rest)) (sym it.1) has) frame
-                  (next (here + 4));
+                  (subst (λ them. HasRest image over here (them ++ rest))
+                    (sym (some-injective [ load_home d home ] code made)) has)
+                  frame (next (here + 4));
           })
   loads_operand d (constant ty bits) locals code scratch known is_code =
       by_kind (scalar_of ty) refl is_code
@@ -319,10 +317,10 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
     pub is : IsA Public kind value
     pub computes : (rest : List Instruction) (here : ℕ) (s : Core)
         → HasRest image over here (code ++ rest)
-        → InFrame start low top (words locals) s
+        → InFrame homes start low top (words locals) s
         → ((there : ℕ) (after : Core)
             → HasRest image over there rest
-            → InFrame start low top (words locals) after
+            → InFrame homes start low top (words locals) after
             → read T0 after ≡ word_of value
             → Goes there after)
         → Goes here s
@@ -335,12 +333,12 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       × IsA Public kind value
       × ((rest : List Instruction) (here : ℕ) (s : Core)
           → HasRest image over here (code ++ rest)
-          → InFrame start low top (words locals) s
+          → InFrame homes start low top (words locals) s
           → read T0 s ≡ word_of left
           → read T1 s ≡ word_of right
           → ((there : ℕ) (after : Core)
               → HasRest image over there rest
-              → InFrame start low top (words locals) after
+              → InFrame homes start low top (words locals) after
               → read T0 after ≡ word_of value
               → Goes there after)
           → Goes here s)
@@ -372,12 +370,12 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
               → int_binary op own a b ≡ some value
               → (rest : List Instruction) (here : ℕ) (s : Core)
               → HasRest image over here (code ++ rest)
-              → InFrame start low top (words locals) s
+              → InFrame homes start low top (words locals) s
               → read T0 s ≡ word_of (int own a)
               → read T1 s ≡ word_of (int it b)
               → ((there : ℕ) (after : Core)
                   → HasRest image over there rest
-                  → InFrame start low top (words locals) after
+                  → InFrame homes start low top (words locals) after
                   → read T0 after ≡ word_of value
                   → Goes there after)
               → Goes here s)
@@ -459,11 +457,11 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       × IsA Public kind value
       × ((rest : List Instruction) (here : ℕ) (s : Core)
           → HasRest image over here (code ++ rest)
-          → InFrame start low top (words locals) s
+          → InFrame homes start low top (words locals) s
           → read T0 s ≡ word_of v
           → ((there : ℕ) (after : Core)
               → HasRest image over there rest
-              → InFrame start low top (words locals) after
+              → InFrame homes start low top (words locals) after
               → read T0 after ≡ word_of value
               → Goes there after)
           → Goes here s)
@@ -622,7 +620,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       → has_code (some kind) ≡ true
       → some (first ++ others) ≡ some code
       → AreKnown Public locals
-      → load_operand count T0 source ≡ some first
+      → load_operand homes T0 source ≡ some first
       → ((v : Value)
           → IsA Public kind v
           → (E (some v) ≡ none) ⊎ Becomes locals v (E (some v)) others)
@@ -727,14 +725,14 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       → (from to : Ty) (source : Operand) (locals : Locals) (code : List Instruction)
       → AreKnown Public locals
       → bind
-          (load_operand count T0 source)
+          (load_operand homes T0 source)
           (λ first. bind (by (scalar_of from) (scalar_of to)) λ others. some (first ++ others))
         ≡ some code
       → let found = bind (cast_by context locals change from to source) gives in
         (found ≡ none) ⊎ IsComputed locals code found
   casts_operand by change covers converts from to source locals code known is_code =
       let (first, is_first, more) =
-        bind_found (load_operand count T0 source)
+        bind_found (load_operand homes T0 source)
           (λ first. bind (by (scalar_of from) (scalar_of to)) λ others. some (first ++ others))
           is_code in
       let (others, is_others, last) =
@@ -763,7 +761,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
 
   pub computes_rvalue : (rvalue : Rvalue) (locals : Locals) (code : List Instruction)
       → AreKnown Public locals
-      → code_rvalue count rvalue ≡ some code
+      → code_rvalue homes rvalue ≡ some code
       → (evaluate context locals rvalue ≡ none)
         ⊎ IsComputed locals code (evaluate context locals rvalue)
   computes_rvalue (operand source) locals code known is_code =
@@ -888,8 +886,8 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       by_kind : (found : Option Scalar)
           → scalar_of ty ≡ found
           → (others : List Instruction) → operate_on op found ≡ some others
-          → (first second : List Instruction) → load_operand count T0 left ≡ some first
-          → load_operand count T1 right ≡ some second
+          → (first second : List Instruction) → load_operand homes T0 left ≡ some first
+          → load_operand homes T1 right ≡ some second
           → some (first ++ second ++ others) ≡ some code
           → Result
       by_kind none _ others never _ _ _ _ _ = absurd (never_none op others never)
@@ -910,12 +908,12 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       by_parts : Result
       by_parts =
           let (first, is_first, more) =
-            bind_found (load_operand count T0 left)
-              (λ first. bind (load_operand count T1 right) λ second.
+            bind_found (load_operand homes T0 left)
+              (λ first. bind (load_operand homes T1 right) λ second.
                 bind (operate_on op (scalar_of ty)) λ others. some (first ++ second ++ others))
               is_code in
           let (second, is_second, most) =
-            bind_found (load_operand count T1 right)
+            bind_found (load_operand homes T1 right)
               (λ second.
                 bind (operate_on op (scalar_of ty)) λ others. some (first ++ second ++ others))
               more in
@@ -925,7 +923,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
           by_kind (scalar_of ty) refl others is_others first second is_first is_second last
   computes_rvalue (unary op ty source) locals code known is_code =
       let (first, is_first, more) =
-        bind_found (load_operand count T0 source)
+        bind_found (load_operand homes T0 source)
           (λ first. bind (operate_alone op (scalar_of ty)) λ others. some (first ++ others))
           is_code in
       let (others, is_others, last) =
@@ -934,7 +932,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
     where
       by_kind : (found : Option Scalar)
           → scalar_of ty ≡ found
-          → (first others : List Instruction) → load_operand count T0 source ≡ some first
+          → (first others : List Instruction) → load_operand homes T0 source ≡ some first
           → operate_alone op found ≡ some others
           → some (first ++ others) ≡ some code
           → (evaluate context locals (unary op ty source) ≡ none)
