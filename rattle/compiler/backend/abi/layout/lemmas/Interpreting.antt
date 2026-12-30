@@ -56,8 +56,8 @@ from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 pub has_meanings : (items : FixedItems) (table : Table (Bor Item))
     → IsAcyclic table.nodes
     → HasMeanings (known_of items table)
-has_meanings _ table acyclic program is_x86_64 =
-    let it = has_meaning table.nodes acyclic program is_x86_64 λ _. a_const 0 in (it.0, it.1, it.2)
+has_meanings _ table acyclic program lays_out =
+    let it = has_meaning table.nodes acyclic program lays_out λ _. a_const 0 in (it.0, it.1, it.2)
 
 -- ---- The meaning in which the items are all that is declared
 
@@ -75,7 +75,7 @@ pub own_meaning : (known : Known)
     → OwnMeaning known
 own_meaning known unshared distinct has =
     let own = own_program known.items unshared distinct in
-    let (m, same, explains) = has own.program own.is_x86_64 in
+    let (m, same, explains) = has own.program own.lays_out in
     record { meaning = m; fits = (rw same own.includes, explains); types = rw same own.types }
 
 mod _ (known : Known) (own : OwnMeaning known)

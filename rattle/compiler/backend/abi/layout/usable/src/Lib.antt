@@ -1,10 +1,12 @@
 -- Copyright 2026 Anthropic PBC
 -- SPDX-License-Identifier: Apache-2.0
 
--- MIR checks a `repr` at each instance of its type. This library proves that on x86-64 a sensible
--- `repr` always passes, so the compiler checks it once, and the runtime never does.
+-- MIR checks a `repr` at each instance of its type. This library proves that on x86-64, and on each
+-- target that lays out types as it does, a sensible `repr` always passes. So the compiler checks it
+-- once, and the runtime never does.
 --
--- Read `Conditions`, and then the statements in `Proofs/Theorems`.
+-- Read `Conditions` and `Targets`, and then the statements in `Proofs/Theorems`.
 
 pub mod Conditions
 pub mod Proofs
+pub mod Targets

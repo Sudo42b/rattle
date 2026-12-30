@@ -2,6 +2,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 from RattleGenerated.Prelude use ThisTarget
+from RattleUsable.Targets use x86_64_lays_out
 mod Fields {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
 use Rattle.goal_lemmas.specs.Bridge {𝓁} as bridge
@@ -240,7 +241,7 @@ terms-fields-load_size-returns known = elim known.match-load.branch [
       simp (known.end-layouts, way.value-is)
         (λ w target items right.
             let (still, is_for) =
-              (rw way.in-Ok.is at known.load.ensures).sound w.declarations target
+              (rw way.in-Ok.is at known.load.ensures).sound w.declarations (x86_64_lays_out target)
                 (rw (← (rw way.in-Ok.is at known.load.ensures).precedes) items) right in
             (still,
               λ terms (p, exist).
@@ -249,7 +250,7 @@ terms-fields-load_size-returns known = elim known.match-load.branch [
   | inr way ↦ bridge.but known.args.layouts.new (
       simp (known.end-layouts, way.value-is)
         (λ w target items right.
-            (((rw way.in-Err.is at known.load.ensures).sound w.declarations target
+            (((rw way.in-Err.is at known.load.ensures).sound w.declarations (x86_64_lays_out target)
                 (rw (← (rw way.in-Err.is at known.load.ensures).precedes) items) right).0,
               λ _ _. tt),
           refl))

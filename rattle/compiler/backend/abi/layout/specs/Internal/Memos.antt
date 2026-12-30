@@ -41,6 +41,7 @@ from RattleLanguage.Types use
     to_args, variants_of
 from RattleOwnership.References use RefValue as Bor
 from RattleUsable.Conditions use Each, IsProper
+from RattleUsable.Targets use LaysOutLikeX86_64
 from native.List use length
 from std.List use List, map
 use std.Option as maybe
@@ -121,7 +122,7 @@ pub record Has (program : Declarations) (item : Item) : Type 0 where
   pub declares : Declares program item.id item.declaration
   pub root : (root : Root)
       → item.root ≡ Some root
-      → program.target ≡ x86_64
+      → LaysOutLikeX86_64 program.target
       → IsRoot program item.id item.memo.entries root
 
 abbrev pub behind : Bor Item → Item

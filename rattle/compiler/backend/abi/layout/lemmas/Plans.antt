@@ -22,9 +22,9 @@ from Rattle.layout.specs.Types.PlanTagging use Tagging
 from Rattle.layout.specs.Types.Shape use Shape
 from Rattle.layout.specs.Types.ShapeParts use Parts
 from Rattle.layout.types use
-    layout-Layout as Layout, layout-Niche as Niche,
-    third_party-enum_layout-plan-Tagging as Tagging-variants, shape-Parts as Parts-variants,
-    variant-Field as Field, variant-Variant as Variant
+    layout-Layout as Layout, layout-Niche as Niche, shape-Parts as Parts-variants,
+    third_party-enum_layout-plan-Tagging as Tagging-variants, variant-Field as Field,
+    variant-Variant as Variant
 from Rattle.mir.specs.Items use integer_of, repr_of
 from Rattle.mir.specs.Types.Items.ItemRepr use Repr
 from RattleGenerated.Prelude use Ok
@@ -64,6 +64,7 @@ from RattleUsable.Conditions use
 from RattleUsable.Proofs.Repr use align_is_power
 from RattleUsable.Proofs.Theorems use
     arrange_succeeds, arrangement_is_proper, case_fits, distinct_tags
+from RattleUsable.Targets use is_spelled_out
 from native.Bool use eqb, leb
 from native.List use drop, get_elem?, get_or, get_or-drop, length, length-map
 from native.Nat use add-zero, lt_of_lt_of_le, zero-add
@@ -310,7 +311,8 @@ same_field_counts m (first ∷ rest) =
 if_small_on_x86_64 : (m : Meaning) (shape : Shapes.Shape)
     → if_small m.program shape ≡ only_if (leb shape.size (max_type_size x86_64)) shape
 if_small_on_x86_64 m shape =
-    ap (λ target. only_if (leb shape.size (max_type_size target)) shape) m.is_x86_64
+    ap (λ target. only_if (leb shape.size (max_type_size target)) shape)
+      (is_spelled_out _ m.lays_out)
 
 refused_if_large : (m : Meaning) (passes : Bool) (shape : Shapes.Shape)
     → max_type_size x86_64 < shape.size
@@ -335,7 +337,8 @@ pub too_large_has_no_shape :
     → bind (arrange m.program repr types layouts) (if_small m.program) ≡ none
 too_large_has_no_shape m repr types layouts extents same large =
     let shape = shape_on repr layouts x86_64 in
-    ap (λ target. bind (accepted_on repr layouts types target) (if_small m.program)) m.is_x86_64
+    ap (λ target. bind (accepted_on repr layouts types target) (if_small m.program))
+      (is_spelled_out _ m.lays_out)
     ∙ refused_if_large m (tags_differ shape.tags && is_supported x86_64 repr types shape) shape (
         subst (λ it. max_type_size x86_64 < (arrangement_of x86_64 repr it).extent.size) (sym same)
           large)
@@ -461,7 +464,7 @@ mod _ {repr : Syntax.Repr} {old new : List Variant} {plan : Plan}
           arrange_succeeds repr (map (map (value_of m)) (types_in (Parts-variants.Variants old)))
             layouts (same_field_counts m old ∙ ap (map length) (sym same))
             (subst (Each (Each IsProper)) (sym same) proper)
-            (subst (Suits repr) (sym same) plan_suits) is.supported m.program m.is_x86_64
+            (subst (Suits repr) (sym same) plan_suits) is.supported m.program m.lays_out
           ∙ ap (λ b. only_if b shape) allowed
 
 -- This needs no meaning of the handles.

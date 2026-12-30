@@ -19,6 +19,7 @@ from RattleLanguage.Target use x86_64
 from RattleLanguage.Types use Declarations
 from RattleLemmas.Proofs.Tests use eq_of_eqb, eqb_of_eq
 from RattleUsable.Conditions use In
+from RattleUsable.Targets use LaysOutLikeX86_64, x86_64_lays_out
 from native.Bool use eqb
 from std.Bool use cond
 from std.List use List, [], ◌∷◌
@@ -104,7 +105,7 @@ pub record IsTypeIn (items : List Item) (id : ℕ) : Type 0 where
 
 pub record OwnProgram (items : FixedItems) : Type 0 where
   pub program : Declarations
-  pub is_x86_64 : program.target ≡ x86_64
+  pub lays_out : LaysOutLikeX86_64 program.target
   pub includes : Includes program items
   pub types : (id : ℕ) (definition : Syntax.TypeDefinition)
       → program.types id ≡ some definition
@@ -114,7 +115,7 @@ pub own_program :
     (items : FixedItems) → KeepNoLayouts items.1 → AreDistinct items.1 → OwnProgram items
 own_program items unshared distinct = record {
   program = program_of items;
-  is_x86_64 = refl;
+  lays_out = x86_64_lays_out refl;
   includes = (refl,
       λ item is_in.
         let found = is_found items.1 item distinct is_in in

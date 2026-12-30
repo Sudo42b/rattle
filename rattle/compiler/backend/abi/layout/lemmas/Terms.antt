@@ -42,6 +42,7 @@ from RattleLemmas.Results use IfOk
 from RattleLemmas.Tests use IsTrue
 from RattleLists.Elements use at_end, at_map
 from RattleLists.Ends use map_next
+from RattleUsable.Targets use LaysOutLikeX86_64, is_spelled_out
 from native.Bool use eqb
 from native.Decide use ℕ_discrete
 from native.List use
@@ -131,7 +132,7 @@ instantiate_is m generics arguments =
       (λ target.
         environment_by target (part_of m.program m.program.limits.max_type_depth) generics
           arguments)
-      m.is_x86_64
+      (is_spelled_out _ m.lays_out)
 
 pub no_apply : (more : List Types.Concrete) (value : Types.Concrete)
     → as_witness value ≡ none
@@ -166,7 +167,7 @@ mod _ (m : Meaning) (value : Types.Concrete) (id : ℕ) (arguments : List Types.
   part_is zero _ deep = absurd (deep refl)
   part_is (suc depth) _ _ =
       let less : suc depth - 1 ≡ depth = omega in
-      rw (less, is, found, from_args-to_args, m.is_x86_64)
+      rw (less, is, found, from_args-to_args, is_spelled_out _ m.lays_out)
 
   pub method_is : (trait index : ℕ)
       → method_of m.program value trait index []
@@ -377,7 +378,7 @@ pub meaning_for_call :
     (nodes : List Node) (program : Declarations) (generics : Generics)
     (parameters values : List (Result Concrete Error)) (are_known : Bool)
     → IsAcyclic nodes
-    → program.target ≡ x86_64
+    → LaysOutLikeX86_64 program.target
     → ((m : Meaning)
         → m.program ≡ program
         → Explains m nodes
@@ -389,10 +390,10 @@ pub meaning_for_call :
       × Explains m nodes
       × (IsTrue are_known → HasAllValues environment)
       × (HasAllValues environment → Agrees m values environment)
-meaning_for_call nodes program generics parameters values are_known acyclic is_x86_64 loaded
+meaning_for_call nodes program generics parameters values are_known acyclic lays_out loaded
       arguments environment found =
     let (m, same, explains, unknowns) =
-      has_meaning nodes acyclic program is_x86_64 (value_or_zero environment) in
+      has_meaning nodes acyclic program lays_out (value_or_zero environment) in
     let (starts, adds) = loaded m same explains in
     let evaluated =
       sym (instantiate_is m (generics_of generics) arguments)

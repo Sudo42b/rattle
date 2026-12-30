@@ -28,12 +28,12 @@ ghost { from Rattle.layout.types use concrete-Concrete as Concrete };
 ghost { from Rattle.mir.specs.Items use generics_of };
 ghost { from Rattle.std.specs.Collections.Hashed use referent as option_copied };
 ghost { from RattleLanguage.Options use is_some };
-ghost { from RattleLanguage.Target use x86_64 };
 ghost { use RattleLanguage.Types };
 ghost { from RattleLanguage.Types use Declarations };
 ghost { from RattleLemmas.Options use IfSome };
 ghost { from RattleLemmas.Results use IfOk, OnOk };
 ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from RattleUsable.Targets use LaysOutLikeX86_64 };
 ghost { from std.List use map };
 ghost { from std.Option use map as option_map, some };
 
@@ -108,7 +108,7 @@ impl<'a> Layouts<'a> {
         ensures precedes { S-Items.source.precedes items.old items.new }
         ensures sound {
             (program : Declarations)
-            → program.target ≡ x86_64
+            → LaysOutLikeX86_64 program.target
             → S-Items.source.is_in items.new program
             → IfOk result λ layouts. IsFor layouts program (generics_of generics.now)
         }
@@ -167,7 +167,7 @@ impl<'a> Layouts<'a> {
         ensures precedes { S-Items.source.precedes items.old items.new }
         ensures sound {
             (program : Declarations)
-            → program.target ≡ x86_64
+            → LaysOutLikeX86_64 program.target
             → S-Items.source.is_in items.new program
             → IsRightIn self.old program
             → IsRightIn self.new program
@@ -180,7 +180,7 @@ impl<'a> Layouts<'a> {
         }
         ensures handles {
             (program : Declarations)
-            → program.target ≡ x86_64
+            → LaysOutLikeX86_64 program.target
             → S-Items.source.is_in items.new program
             → IsRightIn self.old program
             → generics.now.parameter_count ≡ 0
@@ -238,7 +238,7 @@ impl<'a> Layouts<'a> {
         ensures own { IfOk result (IsFrom self.new) }
         ensures found {
             (program : Declarations)
-            → program.target ≡ x86_64
+            → LaysOutLikeX86_64 program.target
             → S-Items.source.is_in items.new program
             → IsRightIn self.old program
             → StillFind self.old self.new
@@ -310,7 +310,7 @@ impl<'a> Layouts<'a> {
     pub fn shape_of(&self, handle: Concrete) -> Option<ShapeId>
         ensures {
             (program : Declarations) (ty : Types.Concrete)
-            → program.target ≡ x86_64
+            → LaysOutLikeX86_64 program.target
             → IsRightIn self.now program
             → Denotes self.now program handle ty
             → IfSome result λ id. StandsFor self.now program id ty
@@ -333,7 +333,7 @@ impl<'a> Layouts<'a> {
     pub fn note_found(&self)
         ensures {
             (program : Declarations) (handle : Concrete) (ty : Types.Concrete) (id : ShapeId)
-            → program.target ≡ x86_64
+            → LaysOutLikeX86_64 program.target
             → IsRightIn self.now program
             → Denotes self.now program handle ty
             → Finds self.now handle id

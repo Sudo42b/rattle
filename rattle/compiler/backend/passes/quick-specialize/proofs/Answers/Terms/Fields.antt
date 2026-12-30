@@ -2,6 +2,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 from RattleGenerated.Prelude use ThisTarget
+from RattleUsable.Targets use x86_64_lays_out
 mod Fields {𝓁} ⦃this_target : ThisTarget⦄ where
 pub mod Looking
 pub mod LaidProofs
@@ -614,8 +615,8 @@ terms-fields-look_up-returns-clause-steps known =
                 finds = finds;
               }) in
           (kept.0, kept.1, (value, has,
-            known.note_found.ensures.value declarations handle value id made.0.lists.is_for_x86
-              made.0.can_load found.2 finds));
+            known.note_found.ensures.value declarations handle value id
+              (x86_64_lays_out made.0.lists.is_for_x86) made.0.can_load found.2 finds));
     })
 
 pub terms-fields-variant_count-returns-then-not-eq-clause-steps :

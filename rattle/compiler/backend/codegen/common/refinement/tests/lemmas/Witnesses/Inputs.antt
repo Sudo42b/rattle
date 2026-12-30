@@ -18,6 +18,7 @@ from Rattle.o3_interface.specs.Compiled use Input
 from Rattle.o3_refinement_tests.specs.Called use no_declarations
 from Rattle.o3_refinement_tests.specs.Subtract use subtract
 from RattleLanguage.Syntax use Function, FunctionId
+from RattleUsable.Targets use x86_64_lays_out
 from std.Bool use false, true
 from std.List use List as Vec, [], ◌∷◌
 from std.Option use none, none as None
@@ -58,7 +59,7 @@ no_generics = record { parameter_count = 0; terms = [] }
 are_for_plain : IsFor no_layouts no_declarations (record { parameter_count = 0; terms = [] })
 are_for_plain =
     loaded_is_for no_layouts no_declarations no_generics [] (λ _ _ never. absurd (cc only never))
-      refl
+      (x86_64_lays_out refl)
       (λ _ _ _. record {
         entries = λ _ (_, never). absurd (cc only never);
         items = λ _ (_, never). absurd (cc only never);

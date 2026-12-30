@@ -2,6 +2,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 from RattleGenerated.Prelude use ThisTarget
+from RattleUsable.Targets use x86_64_lays_out
 mod Direct {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ◌-◌
 from Rattle.codegen.specs.Lemmas.Joining use every_last
@@ -46,7 +47,7 @@ direct-define_pointee-returns-clause-adds known = elim known.match-define_pointe
               layouts = known.borrow-load-2.new;
               are_right = λ program (is_x86, lent). rw (← header) (
                   rw known.in-Ok.is at
-                    (known.load.ensures.sound program is_x86 lent (
+                    (known.load.ensures.sound program (x86_64_lays_out is_x86) lent (
                       known.requires program
                         (is_x86, known.load.ensures.precedes.had_lent program lent))).1);
               slots = known.new-slots.result;

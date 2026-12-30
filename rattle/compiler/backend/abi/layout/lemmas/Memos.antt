@@ -51,6 +51,7 @@ from RattleLanguage.Types use
 from RattleLemmas.Proofs.Tests use leb_of_le, lt_of_numerals, not-eqb_of_ne
 from RattleLists.Ends use map_next
 from RattleUsable.Conditions use Each, IsPowerOfTwo, IsProper
+from RattleUsable.Targets use is_spelled_out
 from native.Bool use leb
 from native.List use length
 from native.Nat use le_trans, suc-mul, zero-mul
@@ -64,7 +65,8 @@ from std.Path use ap, ap₂, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
 pub if_small_is : (m : Meaning) (shape : Shapes.Shape)
     → if_small m.program shape ≡ only_if (leb shape.size (max_type_size x86_64)) shape
 if_small_is m shape =
-    ap (λ target. only_if (leb shape.size (max_type_size target)) shape) m.is_x86_64
+    ap (λ target. only_if (leb shape.size (max_type_size target)) shape)
+      (is_spelled_out _ m.lays_out)
 
 kept_if_small : (m : Meaning) (option : maybe.Option Shapes.Shape) (shape : Shapes.Shape)
     → bind option (if_small m.program) ≡ some shape
@@ -234,7 +236,7 @@ vector_size_is_power :
     → IsPowerOfTwo (count * layout.size)
 vector_size_is_power m _ (scalar ty) count layout vector found =
     (simd_is_proper x86_64 ty count layout vector
-      (ap (λ target. scalar_layout target ty) (sym m.is_x86_64) ∙ found)).align
+      (ap (λ target. scalar_layout target ty) (sym (is_spelled_out _ m.lays_out)) ∙ found)).align
 vector_size_is_power _ _ _ _ _ vector _ = absurd (true≢false (sym vector))
 
 mod _ (m : Meaning) (element : Concrete) (inner : Measured) (count : ℕ)
@@ -447,7 +449,7 @@ mod _ (m : Meaning) (id : ℕ) (arguments : GenericArgs) (definition : Syntax.Ty
             λ layout. some (record layout { niche = cond own.hides_niche no_niche layout.niche }) in
       let shape =
         bind (shape_by m.program (layout_within m.program depth) ty) (if_small m.program) in
-      ap₂ (λ target it. bind it λ own. finish target own shape) m.is_x86_64 found
+      ap₂ (λ target it. bind it λ own. finish target own shape) (is_spelled_out _ m.lays_out) found
       ∙ elim shape
           as (λ it.
             finish x86_64 definition it ≡ bind it λ own. some (instance_layout definition ty own)) [
@@ -537,10 +539,12 @@ variants_are m id arguments definition found outcome is =
                 (map (map ty_of) definition.variants) =
       λ i. bind (found i) λ own.
         bind
-          (environment_by (m.is_x86_64 i) (part_of m.program m.program.limits.max_type_depth)
-            own.generics (from_args-to_args arguments i))
+          (environment_by (is_spelled_out _ m.lays_out i)
+            (part_of m.program m.program.limits.max_type_depth) own.generics
+            (from_args-to_args arguments i))
           λ environment.
-            traverse (traverse (concrete_type (m.is_x86_64 i) environment)) own.variants in
+            traverse (traverse (concrete_type (is_spelled_out _ m.lays_out i) environment))
+              own.variants in
     unfolded
     ∙ ap₂ (bind {A = Types.Environment} {B = List (List Types.Concrete)}) is (
         fun_ext λ environment.
@@ -566,7 +570,7 @@ shared_is_right m item id ty arguments count depth measured same_id has is count
       (root, has_root, same, parameters, enough) =
     let is_root =
       subst (λ it. IsRoot m.program it item.memo.entries root) same_id
-        (has.root root has_root m.is_x86_64) in
+        (has.root root has_root m.lays_out) in
     let is_instance : IsInstance m.program id ty = record {
       definition = is_root.definition;
       arguments = arguments;

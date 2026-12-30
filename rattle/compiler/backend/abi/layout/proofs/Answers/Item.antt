@@ -67,9 +67,9 @@ item-impl-Item-lay_out-returns-clause-holds generics known = rw known.end-self �
         (cc (rw known.in_ok-unless_missing.is at known.unless_missing.ensures.value)) in
     record {
       declares = has.declares;
-      root = λ own is is_x86_64. subst (IsRoot program _ _) (same_some {b = own} is) (
+      root = λ own is lays_out. subst (IsRoot program _ _) (same_some {b = own} is) (
           laid_out_is_root known.borrow-lay_out_generic.new.nodes program _ _ _ _
-            (rw is_ok at root.acyclic) is_x86_64 found refl
+            (rw is_ok at root.acyclic) lays_out found refl
             λ m same explains.
               let (entries, layout, value) = rw is_ok at (
                 (root.root.at m

@@ -30,6 +30,7 @@ from RattleLanguage.Types use instance_of
 from RattleLemmas.Proofs.Rules use elements
 from RattleLists.Cases use same_some
 from RattleUsable.Conditions use IsProper
+from RattleUsable.Targets use is_spelled_out
 from std.Bool use true≢false
 from std.List use [], map, ◌∷◌
 from std.Logic use inl, inr
@@ -279,7 +280,8 @@ memo-impl-Measured-scalar-returns-clause-layout known = λ m.
     HasLayout-around m.program _ _ 0 refl zero-le known.scalar.ensures.is_proper
       (λ depth _. (layout,
         ap (layout_within m.program (suc depth)) is
-          ∙ ap (λ target. scalar_layout target (ty_of known.unwrap.result)) m.is_x86_64
+          ∙ ap (λ target. scalar_layout target (ty_of known.unwrap.result))
+              (is_spelled_out _ m.lays_out)
           ∙ found,
         same))
       λ _ never. absurd (omega only never)

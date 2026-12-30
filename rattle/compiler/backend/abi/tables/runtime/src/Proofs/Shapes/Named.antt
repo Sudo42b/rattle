@@ -58,6 +58,7 @@ from RattleTables.Stored use Tables
 from RattleTables.Table use slot_at, word_at
 from RattleTables.View use Extends
 from RattleUsable.Proofs.Theorems use arrange_succeeds, arrangement_is_proper
+from RattleUsable.Targets use x86_64_lays_out
 from native.Bool use eqb, leb, ltb
 from native.Decide use ℕ_discrete
 from native.List use length
@@ -237,7 +238,8 @@ mod _ (caller : Caller) {id : TypeId} {recipe : ℕ} (at : TypeAt caller.is_link
           (arrange_succeeds it.repr own_types own_layouts same_counts
             (are_proper caller at arguments _ depth laid_out)
             (repr_suits caller at arguments _ depth laid_out) (grind_qf only at.is_recipe.repr)
-            caller.executable.program.declarations caller.is_linked.is_placed.is_x86_64)
+            caller.executable.program.declarations
+            (x86_64_lays_out caller.is_linked.is_placed.is_x86_64))
         ∙ ap (λ b. only_if b (own_shape plan))
             (can_restrict_is caller.executable.program.declarations id arguments it at.is_declared
                 right_count caller.is_linked.is_placed.is_x86_64 plan.size it.repr.valid

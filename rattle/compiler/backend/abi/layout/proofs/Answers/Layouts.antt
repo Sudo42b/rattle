@@ -205,9 +205,9 @@ pub layouts-impl-Layouts-a-add-returns-in_err-outcome-clause-found :
 layouts-impl-Layouts-a-add-returns-in_err-outcome-clause-found generics known =
     bridge.but known.args.self.new (
       simp known.end-self
-        (λ program is_x86_64 is_in right.
+        (λ program lays_out is_in right.
             let (m, same, explains, _) =
-              has_meaning _ known.note_acyclic.ensures.value program is_x86_64 λ _. a_const 0 in
+              has_meaning _ known.note_acyclic.ensures.value program lays_out λ _. a_const 0 in
             let is_meant = subst (λ it. generics.S-Items.source.is_in _ it) (sym same) is_in in
             let formed =
               (((simp known.end-self at
@@ -245,9 +245,9 @@ pub layouts-impl-Layouts-a-add-returns-clause-found :
     → goal.layouts-impl-Layouts-a-add-returns-clause-found-goal
 layouts-impl-Layouts-a-add-returns-clause-found generics known = bridge.but known.args.self.new (
     simp known.end-self
-      (λ program is_x86_64 is_in right.
+      (λ program lays_out is_in right.
           let (m, same, explains, _) =
-            has_meaning _ known.note_acyclic.ensures.value program is_x86_64 λ _. a_const 0 in
+            has_meaning _ known.note_acyclic.ensures.value program lays_out λ _. a_const 0 in
           let is_meant = subst (λ it. generics.S-Items.source.is_in _ it) (sym same) is_in in
           let formed =
             (((simp known.end-self at
@@ -476,7 +476,7 @@ pub layouts-impl-Layouts-a-load-returns-clause-sound :
     ⦃hidden-0 : id-IdVec-read-Hidden⦄ ⦃hidden-1 : packed-PackedDeclaration-read-Hidden⦄
     → goal.layouts-impl-Layouts-a-load-returns-clause-sound-goal
 layouts-impl-Layouts-a-load-returns-clause-sound generics known =
-    rw known.end-self λ program is_x86_64 is_in was_right.
+    rw known.end-self λ program lays_out is_in was_right.
       let later = λ (m : Meaning) (same : m.program ≡ program).
         (rw known.in_ok-terms_have_values.is at known.add_terms-terms_have_values.ensures.value).at
           m (subst (generics.S-Items.source.is_in known.args.items.new) (sym same) is_in) in
@@ -490,7 +490,7 @@ layouts-impl-Layouts-a-load-returns-clause-sound generics known =
           (later m same explains).1 (was_right m same (earlier m same explains).0) in
       (λ m same explains. (step m same explains).0,
         loaded_is_for _ program known.args.generics.now known.borrow-add_parameters-2.new
-          known.note_acyclic.ensures.value is_x86_64 (λ m same explains. (step m same explains).0)
+          known.note_acyclic.ensures.value lays_out (λ m same explains. (step m same explains).0)
           λ m same explains. ((earlier m same explains).1, (step m same explains).1))
 
 pub layouts-impl-Layouts-a-load-returns-clause-handles :
@@ -520,8 +520,8 @@ layouts-impl-Layouts-a-memo_of-returns known = grind_qf
 
 pub layouts-impl-Layouts-a-note_found-returns : goal.layouts-impl-Layouts-a-note_found-returns-goal
 layouts-impl-Layouts-a-note_found-returns known =
-    λ program handle ty id is_x86_64 right denotes finds. rw finds at (
-      handle_stands known.args.self.now program handle ty known.note_acyclic.ensures.value is_x86_64
+    λ program handle ty id lays_out right denotes finds. rw finds at (
+      handle_stands known.args.self.now program handle ty known.note_acyclic.ensures.value lays_out
         right denotes)
 
 pub layouts-impl-Layouts-a-root_at-returns-then-not-eq :
@@ -571,10 +571,10 @@ unfolding id_of_type
 layouts-impl-Layouts-a-shape-returns known = grind_qf
 
 pub layouts-impl-Layouts-a-shape_of-returns : goal.layouts-impl-Layouts-a-shape_of-returns-goal
-layouts-impl-Layouts-a-shape_of-returns known = λ program ty is_x86_64 right denotes.
+layouts-impl-Layouts-a-shape_of-returns known = λ program ty lays_out right denotes.
     rw known.find.ensures.value (
       handle_stands known.args.self.now program known.args.handle ty
-        known.note_acyclic.ensures.value is_x86_64 right denotes)
+        known.note_acyclic.ensures.value lays_out right denotes)
 
 pub layouts-impl-Layouts-a-size-returns-else-resolve :
     goal.layouts-impl-Layouts-a-size-returns-else-resolve-goal

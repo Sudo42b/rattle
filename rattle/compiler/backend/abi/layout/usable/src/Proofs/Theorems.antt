@@ -20,6 +20,7 @@ from RattleUsable.Conditions use
     is_valid_repr
 from RattleUsable.Proofs.Arrangements use is_accepted, suited_plan_tells
 from RattleUsable.Proofs.Repr use suits_by_test, tags_by_test
+from RattleUsable.Targets use LaysOutLikeX86_64, is_spelled_out
 from native.List use length
 from std.Bool use true
 from std.List use List, map
@@ -46,11 +47,11 @@ pub arrange_succeeds : (repr : Repr) (types : List (List Concrete)) (variants : 
     → is_supported_repr repr ≡ true
     → let it = arrangement_of x86_64 repr (map (map extent_of) variants) in
       (declarations : Declarations)
-      → declarations.target ≡ x86_64
+      → LaysOutLikeX86_64 declarations.target
       → arrange declarations repr types variants
         ≡ only_if (can_restrict types it.extent.size repr.valid) (shape_from it variants)
-arrange_succeeds repr types variants counts proper suits supported _ on_x86_64 =
-    ap (accepted_on repr variants types) on_x86_64
+arrange_succeeds repr types variants counts proper suits supported declarations like =
+    ap (accepted_on repr variants types) (is_spelled_out declarations.target like)
     ∙ is_accepted repr variants types counts proper suits supported
 
 pub arrangement_is_proper : (repr : Repr) (variants : List (List Extent))

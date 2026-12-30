@@ -2,6 +2,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 from RattleGenerated.Prelude use ThisTarget
+from RattleUsable.Targets use x86_64_lays_out
 mod LaidProofs {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ◌-◌
 use Rattle.specializer.crate.needs {𝓁} as goal
@@ -52,8 +53,8 @@ terms-fields-laid_out-returns-clause-steps known = rw (ended_at known.args.terms
       IfSome_weaken known.find-found.result known.find-found.ensures.value λ id there.
         let it = last.laid.0 _ _ there in
         (it.value, it.has_value,
-          known.note_found.ensures.value declarations it.handle it.value id last.lists.is_for_x86
-            last.can_load it.denotes it.finds))
+          known.note_found.ensures.value declarations it.handle it.value id
+            (x86_64_lays_out last.lists.is_for_x86) last.can_load it.denotes it.finds))
 
 pub terms-fields-offset-returns-clause-steps : goal.terms-fields-offset-returns-clause-steps-goal
 terms-fields-offset-returns-clause-steps known = rw known.end-terms (

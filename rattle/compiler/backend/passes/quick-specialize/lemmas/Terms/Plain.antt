@@ -31,6 +31,7 @@ from RattleLanguage.Types use
 from RattleLanguage.Value use bits_type, width
 from RattleUsable.Conditions use Each, IsPowerOfTwo, IsProper, has_own_tag, is_order, is_valid_repr
 from RattleUsable.Proofs.Theorems use arrange_succeeds, layout_is_proper, valid_repr_suits
+from RattleUsable.Targets use x86_64_lays_out
 from native.Bool use all_below_of_forall, eqb, leb, ltb
 from native.List use get_elem?, get_or, length, length-map
 from native.Nat use dvd-mul_right, dvd_trans, mul-le-mul, mul-le-mul_left
@@ -317,7 +318,8 @@ mod _ (declarations : Declarations) where
           let arranged =
             arrange_succeeds default_repr types variants (same_counts field types laid_out)
               (λ row member extent inside. ((small_rows row member).0 extent inside).0)
-              (valid_repr_suits default_repr extents valid) refl declarations on_x86 in
+              (valid_repr_suits default_repr extents valid) refl declarations
+              (x86_64_lays_out on_x86) in
           let shape = shape_from (arrangement_of x86_64 default_repr extents) variants in
           let within = small_arrangement room count extents small_rows in
           let whole = aggregate_layout declarations.target (instance_of id arguments) shape in

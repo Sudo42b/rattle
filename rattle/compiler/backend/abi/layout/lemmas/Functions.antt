@@ -69,6 +69,7 @@ from RattleLists.Cases use not_none, same_some
 from RattleLists.Elements use is_below
 from RattleOwnership.References use RefValue as Bor
 from RattleUsable.Conditions use Each, In, IsPowerOfTwo
+from RattleUsable.Targets use LaysOutLikeX86_64, is_spelled_out
 from native.Bool use eqb
 from native.List use get_elem?, get_elem? as slice_get, get_elem?-eq-get_or, get_or, length
 from native.Nat use add-zero
@@ -337,8 +338,8 @@ mod _ (layouts : Layouts) (program : Declarations) where
     abbrev meaning : Meaning
     meaning = reaches.records.meaning
 
-    is_x86_64 : program.target ≡ x86_64
-    is_x86_64 = rw (← reaches.records.same_program) meaning.is_x86_64
+    lays_out : LaysOutLikeX86_64 program.target
+    lays_out = rw (← reaches.records.same_program) meaning.lays_out
 
     is_scalar : (own : Ty) → scalar_at id.ty ≡ Some own → ty ≡ scalar (ty_of own)
     is_scalar own found = sym reaches.records.value ∙ scalar_at_is meaning id.ty own found
@@ -386,7 +387,7 @@ mod _ (layouts : Layouts) (program : Declarations) where
           root_for_is layouts item_id found id.owner place is in
         let is_root =
           (reaches.items item (in_by_get layouts.table.kept.shared index item at_index)).root root
-            has_root is_x86_64 in
+            has_root lays_out in
         record {
           items = reaches.items;
           memo = item.now.memo;
@@ -445,7 +446,8 @@ mod _ (layouts : Layouts) (program : Declarations) where
             absurd (true≢false (sym (rw missing at (scalar_is_resolved id.home.ty own found))))
         | inr (layout, is) ↦ (layout,
             ap (layout_of program) (is_scalar id.home ty stands.0 own found)
-              ∙ ap (λ target. scalar_layout target (ty_of own)) (is_x86_64 id.home ty stands.0)
+              ∙ ap (λ target. scalar_layout target (ty_of own))
+                  (is_spelled_out _ (lays_out id.home ty stands.0))
               ∙ is,
             scalar_extent_is own layout is
               ∙ sym (ap as_extent kept ∙ extent_with (scalar_extent own)))
@@ -571,7 +573,7 @@ pub loaded_is_for :
     (layouts : Layouts) (program : Declarations) (generics : Generics)
     (parameters : List (Result Concrete Error))
     → IsAcyclic layouts.table.nodes
-    → program.target ≡ x86_64
+    → LaysOutLikeX86_64 program.target
     → IsRightIn layouts program
     → ((m : Meaning)
         → m.program ≡ program
@@ -579,10 +581,10 @@ pub loaded_is_for :
         → Agrees m parameters (map some (first_unknowns m generics.parameter_count))
           × AddsTerms m generics.terms parameters layouts.environment layouts.terms_have_values)
     → IsFor layouts program (generics_of generics)
-loaded_is_for layouts program generics parameters acyclic is_x86_64 right loaded =
+loaded_is_for layouts program generics parameters acyclic lays_out right loaded =
     let call =
       meaning_for_call layouts.table.nodes program generics parameters layouts.environment
-        layouts.terms_have_values acyclic is_x86_64 loaded in
+        layouts.terms_have_values acyclic lays_out loaded in
     record {
       can_load = right;
       has_values = λ arguments environment found. (call arguments environment found).3;
@@ -611,13 +613,13 @@ ids_are_sound layouts program = record {
 pub handle_stands :
     (layouts : Layouts) (program : Declarations) (handle : Concrete) (ty : Types.Concrete)
     → IsAcyclic layouts.table.nodes
-    → program.target ≡ x86_64
+    → LaysOutLikeX86_64 program.target
     → IsRightIn layouts program
     → Denotes layouts program handle ty
     → IfSome (id_for layouts None handle) λ id. StandsFor layouts program id ty
-handle_stands layouts program handle ty acyclic is_x86_64 right denotes =
+handle_stands layouts program handle ty acyclic lays_out right denotes =
     let (m, same, explains, _) =
-      has_meaning layouts.table.nodes acyclic program is_x86_64 λ _. a_const 0 in
+      has_meaning layouts.table.nodes acyclic program lays_out λ _. a_const 0 in
     let valid = right m same explains in
     match_by_cases (id_for layouts None handle) ⊤ (λ id. StandsFor layouts program id ty) (λ _. tt)
       λ id. id_for_stands layouts program None handle ty id (record {
@@ -663,7 +665,7 @@ pub laid_out_is_root :
     (nodes : List Node) (program : Declarations) (id : ℕ) (definition : Syntax.TypeDefinition)
     (memo : List Entry) (root : Root)
     → IsAcyclic nodes
-    → program.target ≡ x86_64
+    → LaysOutLikeX86_64 program.target
     → program.types id ≡ some definition
     → definition.generics.parameter_count ≡ root.parameter_count
     → ((m : Meaning)
@@ -673,14 +675,14 @@ pub laid_out_is_root :
           × HasLayout m.program (value_of m root.ty) root.measured
           × (value_of m root.ty ≡ instance_of id (to_args (first_unknowns m root.parameter_count))))
     → IsRoot program id memo root
-laid_out_is_root nodes program id definition memo root acyclic is_x86_64 found count laid_out =
+laid_out_is_root nodes program id definition memo root acyclic lays_out found count laid_out =
     record {
       definition = definition;
       found = found;
       count = count;
       instances = λ ty it.
           let (m, same, explains, unknowns) =
-            has_meaning nodes acyclic program is_x86_64
+            has_meaning nodes acyclic program lays_out
               λ index. get_or it.arguments index (a_const 0) in
           let (entries, has, value) = laid_out m same explains in
           let counted : length it.arguments ≡ root.parameter_count =

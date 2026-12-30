@@ -1,0 +1,68 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The targets on which every type has the layout that it has on x86-64.
+
+from Prim.Native.Nat use ℕ, ◌^◌
+from RattleLanguage.Target use Endianness, PointerSize, Target, bits64, little_endian, x86_64
+from std.Path use ap, refl, subst, ◌≡◌
+
+-- A layout depends on nothing else about its target.
+pub record LaysOutLikeX86_64 (target : Target) : Type 0 where
+  pub pointer_size : target.pointer_size ≡ bits64
+  pub pointer_align : target.pointer_align ≡ 8
+  pub int_max_align : target.int_max_align ≡ 16
+  pub endianness : target.endianness ≡ little_endian
+
+pub x86_64_lays_out : {target : Target} → target ≡ x86_64 → LaysOutLikeX86_64 target
+x86_64_lays_out is = record {
+  pointer_size = ap (λ (it : Target). it.pointer_size) is;
+  pointer_align = ap (λ (it : Target). it.pointer_align) is;
+  int_max_align = ap (λ (it : Target). it.int_max_align) is;
+  endianness = ap (λ (it : Target). it.endianness) is;
+}
+
+abbrev ArePowers : (pointer_align int_max_align : ℕ) → Type 0
+ArePowers pointer_align int_max_align =
+    (i j : ℕ) × (pointer_align ≡ 2 ^ i) × (int_max_align ≡ 2 ^ j)
+
+abbrev Fields : Type 0
+Fields = PointerSize × ℕ × ℕ × Endianness
+
+mod _ (target : Target) (like : LaysOutLikeX86_64 target) where
+  abbrev with_fields : (fields : Fields) → ArePowers fields.1 fields.2 → Target
+  with_fields (size, pointer, most, order) powers = record target {
+    pointer_size = size;
+    pointer_align = pointer;
+    int_max_align = most;
+    are_powers = powers;
+    endianness = order;
+  }
+
+  pub split :
+      (powers : (i j : ℕ) × (8 ≡ 2 ^ i) × (16 ≡ 2 ^ j)) × (target ≡ record target {
+        pointer_size = bits64;
+        pointer_align = 8;
+        int_max_align = 16;
+        are_powers = powers;
+        endianness = little_endian;
+      })
+  split =
+      subst
+        (λ (fields : Fields).
+          (powers : ArePowers fields.1 fields.2) × (target ≡ with_fields fields powers))
+        (λ i. (like.pointer_size i, like.pointer_align i, like.int_max_align i, like.endianness i))
+        (target.are_powers, refl)
+
+  -- This target, with those fields spelled out. So each layout computes to that on x86-64.
+  abbrev pub spelled_out : Target
+  spelled_out = record target {
+    pointer_size = bits64;
+    pointer_align = 8;
+    int_max_align = 16;
+    are_powers = split.0;
+    endianness = little_endian;
+  }
+
+  pub is_spelled_out : target ≡ spelled_out
+  is_spelled_out = split.1

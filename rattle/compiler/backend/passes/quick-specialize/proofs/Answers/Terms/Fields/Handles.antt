@@ -2,6 +2,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 from RattleGenerated.Prelude use ThisTarget
+from RattleUsable.Targets use x86_64_lays_out
 mod Handles {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ◌+◌, ◌-◌, ◌<◌
 from Rattle.goal_lemmas.specs.Bridge {𝓁} use usual
@@ -49,8 +50,8 @@ terms-fields-handles-add-returns-else-add-clause-steps known =
           let earlier = still_handles denote known.add-handle.ensures.earlier table.handles in
           let laid =
             still_laid denote
-              (known.add-handle.ensures.found declarations table.lists.is_for_x86 lists
-                table.can_load)
+              (known.add-handle.ensures.found declarations (x86_64_lays_out table.lists.is_for_x86)
+                lists table.can_load)
               table.laid in
           let (last, grows) =
             with_handles declarations old _ (λ i. record (trusted_of old) { noted = sym same i })
@@ -82,8 +83,8 @@ terms-fields-handles-add-returns-clause-steps known =
           let earlier = still_handles denote known.add-handle.ensures.earlier table.handles in
           let laid =
             still_laid denote
-              (known.add-handle.ensures.found declarations table.lists.is_for_x86 lists
-                table.can_load)
+              (known.add-handle.ensures.found declarations (x86_64_lays_out table.lists.is_for_x86)
+                lists table.can_load)
               table.laid in
           let (value, has) = is_there (value_of old known.args.term) known.requires.value.2 in
           let own : IsHandle declarations (graph_of old) known.borrow-add-2.new known.args.term
