@@ -9,6 +9,7 @@ ghost { use Rattle.riscv_refinement.specs.Code };
 ghost { from std.List use [] };
 ghost { from std.Option use some };
 
+use crate::carryless::mul_without_carries;
 use crate::emit::emit;
 use crate::statement::narrow;
 use mir::{BinaryOp, IntTy};
@@ -123,6 +124,7 @@ pub(crate) fn pack_or_spread(out: &mut Vec<u8>, op: BinaryOp, own: IntTy) -> Opt
     match op {
         BinaryOp::BitExtract => extract(out, own),
         BinaryOp::BitDeposit => deposit(out, own),
+        BinaryOp::CarrylessMul => mul_without_carries(out, own),
         _ => return None,
     }
     Some(())

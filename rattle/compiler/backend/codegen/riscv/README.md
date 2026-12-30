@@ -41,12 +41,12 @@ whose body has assignments, `cond`, `switch`, `block`, `loop`, `exit`, `return` 
 - `+`, `-`, `*`, `/`, `%` or `abs` of integers, strict, wrapping or saturating, `<<` or `>>`, strict or wrapping, and rotations
 - `&`, `|`, `^`, NAND, NOT or a comparison, of integers or `bool`s, and `min`, `max`, `three_way` or a negation of integers
 - a count of the ones, the leading zeros or the trailing zeros of an integer, and its bytes or bits in reverse order
-- `bit_extract` and `bit_deposit` of integers
+- `bit_extract`, `bit_deposit` and `carryless_mul` of integers
 - a cast from an integer or a `bool` to an integer, strict or truncating, and a saturating cast from an integer to an integer
 
 What is left out:
 
-- Everything else: other operators on bits, memory, calls, 128-bit integers, floats and atomics.
+- Everything else: arithmetic with two results, memory, calls, 128-bit integers, floats and atomics.
 - A jump past more than 262,142 instructions, and a loop with more code than that. `compile` refuses both.
 - A proof that `compile` ends, as on x86.
 - A `Target` for RISC-V. The specs of functions still name x86-64's in places.

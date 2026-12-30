@@ -1,0 +1,87 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code of `carryless_mul`
+
+use Prim.Native.Nat as N
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.riscv_assembler.specs.Instructions use T0, T1
+from Rattle.riscv_assembler.specs.Machine use Core, read
+from Rattle.riscv_refinement.specs.Code use mul_without_carries, narrow
+from Rattle.riscv_refinement.specs.Lemmas.Combs use
+    comb, gather, gather_same, gathered, gathered_is, gathered_small, partner, product, teeth
+from Rattle.riscv_refinement.specs.Lemmas.Results use finish_both, narrows_to
+from Rattle.riscv_refinement.specs.Lemmas.Shifts use width_small
+from Rattle.riscv_refinement.specs.Lemmas.Straight use are_plain, finish
+use Rattle.riscv_refinement.specs.Lemmas.Words
+from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, wide, word_of
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bits use bit_at, carryless_product
+from RattleLanguage.Operators use bitwise
+from RattleLanguage.Proofs.Value use to_bits-from_bits
+from RattleLanguage.Syntax use IntTy, u8
+from RattleLanguage.Value use from_bits, int, to_bits, width
+from SailRV64.Bits use add_bits, shift_left, shift_right, sign_extend
+from SailRV64.Execute use iop_value, mul_value, rop_value, sop_value
+use SailRV64.Syntax
+use native.Bits
+from native.Bits use test_bit, test_bit_def
+from std.Bool use true
+from std.List use ◌++◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub carryless_is_plain : (own : IntTy) → are_plain (mul_without_carries ++ narrow own) ≡ true
+carryless_is_plain u8 = refl
+carryless_is_plain _ = refl
+
+abbrev multiplied : (x y rest first : ℕ) → ℕ
+multiplied x y rest first =
+    mul_value SailRV64.Syntax.low_signed (teeth first x) (teeth (partner rest first) y)
+
+runs : (s : Core)
+    → read T0 (finish mul_without_carries s) ≡ gather (multiplied (read T0 s) (read T1 s))
+unfolding add_bits shift_left shift_right sign_extend iop_value rop_value sop_value
+runs s = refl
+
+teeth_small : (rest x : ℕ) → rest < 4 → teeth rest x < 2 ^ 64
+teeth_small rest x few = omega only (native.Bits.bit_and-le_right x (comb rest),
+    native.Bits.two-pow-le-two-pow rest 3 (omega only few))
+
+pub carryless_result : (own : IntTy) (short : is_short own ≡ true) (a b : ℤ) (s : Core)
+    → read T0 s ≡ wide own (to_bits own a)
+    → read T1 s ≡ wide own (to_bits own b)
+    → read T0 (finish (mul_without_carries ++ narrow own) s)
+      ≡ word_of (int own (bitwise (carryless_product (width own)) own a b))
+carryless_result own short a b s is_x is_y =
+    let w = width own in
+    let x = read T0 s in
+    let y = read T1 s in
+    let e = carryless_product w (to_bits own a) (to_bits own b) in
+    let is : e ≡ gathered x y % 2 ^ w =
+      gathered_is w (to_bits own a) (to_bits own b) x y (width_small own short) (same_bits a x is_x)
+        (same_bits b y is_y) in
+    let less : e < 2 ^ w =
+      subst (λ n. n < 2 ^ w) (sym is) (native.Nat.mod-lt _ (native.Bits.two-pow-pos w)) in
+    ap (read T0) (finish_both mul_without_carries (narrow own) s)
+    ∙ narrows_to own (finish mul_without_carries s) (gathered x y) (from_bits own e) short
+        (runs s ∙ gather_same (multiplied x y) (λ rest. product rest x y) (multiplies x y))
+        (gathered_small x y, sym is ∙ sym (to_bits-from_bits own e less))
+  where
+    multiplies : (x y rest first : ℕ)
+        → rest < 4
+        → first < 4
+        → multiplied x y rest first ≡ product rest x y first
+    multiplies x y rest first _ few =
+        Words.mul_is (teeth first x) (teeth (partner rest first) y) (teeth_small first x few)
+          (teeth_small (partner rest first) y (native.Nat.mod-lt (rest + 4 - first) (omega only)))
+
+    same_bits : (n : ℤ) (word : ℕ)
+        → word ≡ wide own (to_bits own n)
+        → (place : ℕ) → place < width own
+        → bit_at word place ≡ bit_at (to_bits own n) place
+    same_bits n word is place inside =
+        sym (test_bit_def word place)
+        ∙ sym (native.Bits.test_bit-mod-two-pow (width own) word place ∙ grind_qf only inside)
+        ∙ ap (λ n. test_bit n place)
+            (ap (λ n. n % 2 ^ width own) is ∙ Words.word_low own short n n n)
+        ∙ test_bit_def (to_bits own n) place

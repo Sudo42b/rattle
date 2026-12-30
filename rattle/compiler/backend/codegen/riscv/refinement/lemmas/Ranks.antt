@@ -22,10 +22,10 @@ from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
 
 -- ## Parities
 
-abbrev differ : (a b : Bool) → Bool
+abbrev pub differ : (a b : Bool) → Bool
 differ a b = not (beq a b)
 
-abbrev odd : (n : ℕ) → Bool
+abbrev pub odd : (n : ℕ) → Bool
 odd n = eqb (n % 2) 1
 
 -- The parity of the bits at a place and below, `size` of them at most

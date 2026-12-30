@@ -18,15 +18,15 @@ from RattleDenotation.Context use gives
 from RattleDenotation.Expressions use gives_in
 from RattleIntegers.Integer use
     eqb_ℤ, floor_div, leb_ℤ, ltb_ℤ, modulo, neg_ℤ, negsuc, pos, ℤ, ◌%ℤ◌, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌/ℤ◌
-from RattleLanguage.Bits use deposited, extracted, rotated_right
+from RattleLanguage.Bits use carryless_product, deposited, extracted, rotated_right
 from RattleLanguage.Operators use
     clamp, int_binary, int_result, is_shift, ordering, quotient, rotated, wrap
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLanguage.Proofs.Value use fits-from_bits, to_bits-lt
 from RattleLanguage.Syntax use
     BinaryOp, IntTy, Mode, add, any_nan, bit_and, bit_deposit, bit_extract, bit_nand, bit_or,
-    bit_xor, div, eq, ge, gt, i128, i8, le, lt, max, min, mul, ne, rem, rotate_left, rotate_right,
-    saturating, shl, shr, strict, sub, three_way, u128, wrapping
+    bit_xor, carryless_mul, div, eq, ge, gt, i128, i8, le, lt, max, min, mul, ne, rem, rotate_left,
+    rotate_right, saturating, shl, shr, strict, sub, three_way, u128, wrapping
 from RattleLanguage.Value use
     Value, bool, fits, from_bits, int, max_value, min_value, to_bits, width
 use native.Bits
@@ -230,6 +230,9 @@ result_is bit_deposit own a b _ value short _ _ _ found =
 result_is bit_extract own a b _ value short _ _ _ found =
     made_of own (extracted (width own) (to_bits own a) (to_bits own b)) value short
       (extracted_less (width own) (to_bits own a) (to_bits own b)) found
+result_is carryless_mul own a b _ value short _ _ _ found =
+    made_of own (carryless_product (width own) (to_bits own a) (to_bits own b)) value short
+      (small_places (width own) _) found
 result_is bit_xor own a b _ value short _ _ _ found =
     made_of own (N.bit_xor (to_bits own a) (to_bits own b)) value short
       (stays_low (width own) N.bit_xor native.Bits.bit_xor-mod-two-pow (to_bits own a)

@@ -1,0 +1,103 @@
+//! The code of `carryless_mul`. It splits both operands into four combs, each with every fourth bit.
+//! The rows of a product of two combs lie four places apart, so a carry ends before the next column
+//! that counts, and the column's lowest bit is the sum without carries.
+
+ghost { from Prim.Native.Nat use ◌<◌ };
+ghost { from Rattle.mir.specs.Meaning use int_ty_of };
+ghost { from Rattle.riscv_backend.specs.Emits use Emits };
+ghost { from Rattle.riscv_assembler.specs.Instructions use Mul };
+ghost { use Rattle.riscv_refinement.specs.Code };
+ghost { from std.List use ◌++◌ };
+ghost { from std.Option use some };
+
+use crate::emit::emit;
+use crate::statement::narrow;
+use mir::IntTy;
+use riscv_assembler::Instruction::{Multiply, OpImm, Reg, Shift};
+use riscv_assembler::Register::{A0, A1, A2, A3, A4, A5, A6, A7, T0, T1, T2, T3, T4, Zero};
+use riscv_assembler::{ImmOp, MulOp, Op, Register, ShiftOp};
+
+/// Every fourth bit, to `t2`
+fn load_comb(out: &mut Vec<u8>)
+    ensures { Emits out.old (some Code.load_comb) out.new }
+{
+    emit(out, OpImm(ImmOp::Addi, T2, Zero, 273));
+    emit(out, Shift(ShiftOp::Slli, T3, T2, 12));
+    emit(out, Reg(Op::Or, T2, T2, T3));
+    emit(out, Shift(ShiftOp::Slli, T3, T2, 24));
+    emit(out, Reg(Op::Or, T2, T2, T3));
+    emit(out, Shift(ShiftOp::Slli, T3, T2, 16));
+    emit(out, Reg(Op::Or, T2, T2, T3));
+}
+
+fn comb_out(out: &mut Vec<u8>, x: Register, y: Register)
+    ensures { Emits out.old (some (Code.comb_out x y)) out.new }
+{
+    emit(out, Reg(Op::And, x, T0, T2));
+    emit(out, Reg(Op::And, y, T1, T2));
+}
+
+fn comb_all(out: &mut Vec<u8>)
+    ensures { Emits out.old (some Code.comb_all) out.new }
+{
+    comb_out(out, A0, A4);
+    emit(out, Shift(ShiftOp::Slli, T2, T2, 1));
+    comb_out(out, A1, A5);
+    emit(out, Shift(ShiftOp::Slli, T2, T2, 1));
+    comb_out(out, A2, A6);
+    emit(out, Shift(ShiftOp::Slli, T2, T2, 1));
+    comb_out(out, A3, A7);
+}
+
+/// Adds a product to `t3` without carries.
+fn mix_in(out: &mut Vec<u8>, x: Register, y: Register)
+    ensures { Emits out.old (some (Code.mix_in x y)) out.new }
+{
+    emit(out, Multiply(MulOp::Mul, T4, x, y));
+    emit(out, Reg(Op::Xor, T3, T3, T4));
+}
+
+/// The four products whose columns are the places of the comb in `t2`
+fn mix(out: &mut Vec<u8>, a: Register, b: Register, c: Register, d: Register)
+    ensures { Emits out.old (some (Code.mix a b c d)) out.new }
+{
+    emit(out, Multiply(MulOp::Mul, T3, A0, a));
+    mix_in(out, A1, b);
+    mix_in(out, A2, c);
+    mix_in(out, A3, d);
+}
+
+/// Keeps the columns of the comb.
+fn keep_columns(out: &mut Vec<u8>)
+    ensures { Emits out.old (some Code.keep_columns) out.new }
+{
+    emit(out, Reg(Op::And, T3, T3, T2));
+    emit(out, Reg(Op::Or, T0, T0, T3));
+}
+
+fn mix_all(out: &mut Vec<u8>)
+    ensures { Emits out.old (some Code.mix_all) out.new }
+{
+    mix(out, A7, A6, A5, A4);
+    emit(out, Reg(Op::And, T0, T3, T2));
+    emit(out, Shift(ShiftOp::Srli, T2, T2, 1));
+    mix(out, A6, A5, A4, A7);
+    keep_columns(out);
+    emit(out, Shift(ShiftOp::Srli, T2, T2, 1));
+    mix(out, A5, A4, A7, A6);
+    keep_columns(out);
+    emit(out, Shift(ShiftOp::Srli, T2, T2, 1));
+    mix(out, A4, A7, A6, A5);
+    keep_columns(out);
+}
+
+pub(crate) fn mul_without_carries(out: &mut Vec<u8>, own: IntTy)
+    ensures {
+        Emits out.old (some (Code.mul_without_carries ++ Code.narrow (int_ty_of own))) out.new
+    }
+{
+    load_comb(out);
+    comb_all(out);
+    mix_all(out);
+    narrow(out, own);
+}

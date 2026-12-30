@@ -21,10 +21,10 @@
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Rattle.riscv_assembler.specs.Instructions use
-    A0, A1, A2, Add, Addi, Addiw, And, Andi, Bits64, Bne, Branch, Div, Divw, Instruction, Jal, Jalr,
-    Load, Mul, Mulh, Mulhu, Multiply, OpImm, Or, Ra, Reg, RegWord, Register, Rem, Remw, Shift, Sll,
-    Slli, Slt, Sltiu, Sltu, Sp, Sra, Srai, Srl, Srli, Srlw, Store, Sub, T0, T1, T2, T3, T4, T5, T6,
-    Xor, Xori, Zero
+    A0, A1, A2, A3, A4, A5, A6, A7, Add, Addi, Addiw, And, Andi, Bits64, Bne, Branch, Div, Divw,
+    Instruction, Jal, Jalr, Load, Mul, Mulh, Mulhu, Multiply, OpImm, Or, Ra, Reg, RegWord, Register,
+    Rem, Remw, Shift, Sll, Slli, Slt, Sltiu, Sltu, Sp, Sra, Srai, Srl, Srli, Srlw, Store, Sub, T0,
+    T1, T2, T3, T4, T5, T6, Xor, Xori, Zero
 from Rattle.riscv_refinement.specs.Convention use widened, word_register
 from RattleDenotation.Tables use builds_tables
 from RattleIeee.Float use Format
@@ -32,9 +32,9 @@ from RattleLanguage.Options use all, bind, only_if
 from RattleLanguage.Syntax use
     Arms, BinaryOp, Body, Function, Generics, IntTy, Local, Operand, Rvalue, Statement, Ty, UnaryOp,
     abs, add, arm, assign, binary, bit_and, bit_deposit, bit_extract, bit_nand, bit_or, bit_xor,
-    block, cast, constant, copy, count_ones, div, eq, exit, float, ge, gt, i128, i16, i32, i64, i8,
-    int, isize, le, leading_zeros, local_types, loop, lt, max, maybe_nan, min, mul, ne, neg,
-    operand, otherwise, rem, return, reverse_bits, rotate_left, rotate_right, saturating,
+    block, carryless_mul, cast, constant, copy, count_ones, div, eq, exit, float, ge, gt, i128, i16,
+    i32, i64, i8, int, isize, le, leading_zeros, local_types, loop, lt, max, maybe_nan, min, mul,
+    ne, neg, operand, otherwise, rem, return, reverse_bits, rotate_left, rotate_right, saturating,
     saturating_cast, shl, shr, skip, strict, sub, swap_bytes, switch, three_way, trailing_zeros,
     truncating_cast, u128, u16, u32, u64, u8, unary, unreachable, usize, wrapping, ◌⨾◌
 from RattleLanguage.Types use scalar
@@ -259,6 +259,49 @@ spread_all = spread 1 T4 (spread 2 T5 (spread 4 T6 (spread 8 A0 (spread 16 A1 (s
 abbrev pub deposit : IntTy → List Instruction
 deposit ty = find_gaps ty ++ (spread_all ++ (Reg And T0 T0 T1 ∷ narrow ty))
 
+-- Every fourth bit, to `t2`
+abbrev pub load_comb : List Instruction
+load_comb = [ OpImm Addi T2 Zero 273, Shift Slli T3 T2 12, Reg Or T2 T2 T3, Shift Slli T3 T2 24,
+    Reg Or T2 T2 T3, Shift Slli T3 T2 16, Reg Or T2 T2 T3 ]
+
+abbrev pub comb_out : (x y : Register) → List Instruction
+comb_out x y = [ Reg And x T0 T2, Reg And y T1 T2 ]
+
+abbrev pub comb_all : List Instruction
+comb_all =
+    comb_out A0 A4
+    ++ (Shift Slli T2 T2 1
+        ∷ (comb_out A1 A5
+            ++ (Shift Slli T2 T2 1 ∷ (comb_out A2 A6 ++ (Shift Slli T2 T2 1 ∷ comb_out A3 A7)))))
+
+-- Adds a product to `t3` without carries.
+abbrev pub mix_in : (x y : Register) → List Instruction
+mix_in x y = [ Multiply Mul T4 x y, Reg Xor T3 T3 T4 ]
+
+-- The four products whose columns are the places of the comb in `t2`
+abbrev pub mix : (a b c d : Register) → List Instruction
+mix a b c d = Multiply Mul T3 A0 a ∷ (mix_in A1 b ++ (mix_in A2 c ++ mix_in A3 d))
+
+-- Keeps the columns of the comb, and goes on to the comb before it.
+abbrev pub keep_columns : List Instruction
+keep_columns = [ Reg And T3 T3 T2, Reg Or T0 T0 T3 ]
+
+abbrev pub mix_all : List Instruction
+mix_all =
+    mix A7 A6 A5 A4
+    ++ (Reg And T0 T3 T2
+        ∷ (Shift Srli T2 T2 1
+            ∷ (mix A6 A5 A4 A7
+                ++ (keep_columns
+                    ++ (Shift Srli T2 T2 1
+                        ∷ (mix A5 A4 A7 A6
+                            ++ (keep_columns
+                                ++ (Shift Srli T2 T2 1 ∷ (mix A4 A7 A6 A5 ++ keep_columns)))))))))
+
+-- The rows of a product lie four places apart, so a carry ends before the next column that counts.
+abbrev pub mul_without_carries : List Instruction
+mul_without_carries = load_comb ++ (comb_all ++ mix_all)
+
 abbrev pub operate : BinaryOp → IntTy → Code
 operate (add saturating) ty =
     some (unextend ty ++ (add_exactly (is_signed ty) ++ clamp ty (is_signed ty)))
@@ -299,6 +342,7 @@ operate ge ty = some [ less ty T0 T0 T1, OpImm Xori T0 T0 1 ]
 operate three_way ty = some [ less ty T2 T0 T1, less ty T0 T1 T0, Reg Sub T0 T0 T2 ]
 operate bit_deposit ty = some (deposit ty)
 operate bit_extract ty = some (extract ty)
+operate carryless_mul ty = some (mul_without_carries ++ narrow ty)
 operate _ _ = Never
 
 -- A `bool` has the word of the `u8` 0 or 1, and all but one operator give the same for both.

@@ -16,6 +16,8 @@ pub mod Reversing
 pub mod Runs
 pub mod Sail
 pub mod Shifts
+pub mod Carryless
+pub mod Combs
 pub mod Counting
 pub mod Rotations
 pub mod Saturated

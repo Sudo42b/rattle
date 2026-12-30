@@ -417,6 +417,60 @@ counting-count-returns known = elim known.match-op.branch [
   | inr (inr way) ↦ rw way.in-TrailingZeros.is way.count_trailing.ensures.value
 ]
 
+pub carryless-load_comb-returns : goal.carryless-load_comb-returns-goal
+carryless-load_comb-returns known =
+    both
+      (both
+        (both
+          (both
+            (both (both known.emit.ensures.value known.emit-2.ensures.value)
+              known.emit-3.ensures.value)
+            known.emit-4.ensures.value)
+          known.emit-5.ensures.value)
+        known.emit-6.ensures.value)
+      known.emit-7.ensures.value
+
+pub carryless-comb_out-returns : goal.carryless-comb_out-returns-goal
+carryless-comb_out-returns known = both known.emit.ensures.value known.emit-2.ensures.value
+
+pub carryless-comb_all-returns : goal.carryless-comb_all-returns-goal
+carryless-comb_all-returns known = both known.comb_out.ensures.value (
+    both known.emit.ensures.value (
+      both known.comb_out-2.ensures.value (
+        both known.emit-2.ensures.value (
+          both known.comb_out-3.ensures.value
+            (both known.emit-3.ensures.value known.comb_out-4.ensures.value)))))
+
+pub carryless-mix_in-returns : goal.carryless-mix_in-returns-goal
+carryless-mix_in-returns known = both known.emit.ensures.value known.emit-2.ensures.value
+
+pub carryless-mix-returns : goal.carryless-mix-returns-goal
+carryless-mix-returns known = both known.emit.ensures.value (
+    both known.mix_in.ensures.value
+      (both known.mix_in-2.ensures.value known.mix_in-3.ensures.value))
+
+pub carryless-keep_columns-returns : goal.carryless-keep_columns-returns-goal
+carryless-keep_columns-returns known = both known.emit.ensures.value known.emit-2.ensures.value
+
+pub carryless-mix_all-returns : goal.carryless-mix_all-returns-goal
+carryless-mix_all-returns known = both known.mix.ensures.value (
+    both known.emit.ensures.value (
+      both known.emit-2.ensures.value (
+        both known.mix-2.ensures.value (
+          both known.keep_columns.ensures.value (
+            both known.emit-3.ensures.value (
+              both known.mix-3.ensures.value (
+                both known.keep_columns-2.ensures.value (
+                  both known.emit-4.ensures.value
+                    (both known.mix-4.ensures.value known.keep_columns-3.ensures.value)))))))))
+
+pub carryless-mul_without_carries-returns : goal.carryless-mul_without_carries-returns-goal
+carryless-mul_without_carries-returns known =
+    both
+      (both known.load_comb.ensures.value
+        (both known.comb_all.ensures.value known.mix_all.ensures.value))
+      known.narrow.ensures.value
+
 pub packing-find_gaps-returns : goal.packing-find_gaps-returns-goal
 packing-find_gaps-returns known =
     let is_unused : known.saturating_sub-unused.result ≡ 64 - width (int_ty_of known.args.own) =
@@ -488,7 +542,8 @@ packing-deposit-returns known =
 pub packing-pack_or_spread-returns : goal.packing-pack_or_spread-returns-goal
 packing-pack_or_spread-returns known = elim known.match-op.branch [
   | inl way ↦ rw way.in-BitExtract.is way.extract.ensures.value
-  | inr way ↦ rw way.in-BitDeposit.is way.deposit.ensures.value
+  | inr (inl way) ↦ rw way.in-BitDeposit.is way.deposit.ensures.value
+  | inr (inr way) ↦ rw way.in-CarrylessMul.is way.mul_without_carries.ensures.value
 ]
 
 pub reversing-swap_halves-returns : goal.reversing-swap_halves-returns-goal

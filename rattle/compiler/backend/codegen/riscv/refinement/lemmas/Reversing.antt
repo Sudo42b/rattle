@@ -35,11 +35,11 @@ from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
 -- ## Places
 
 -- Whether a test holds for all places below one. It decides what is true of the few places of a word.
-abbrev below : (count : ℕ) (test : ℕ → Bool) → Bool
+abbrev pub below : (count : ℕ) (test : ℕ → Bool) → Bool
 below zero _ = true
 below (suc count) test = test count && below count test
 
-holds : (count : ℕ) (test : ℕ → Bool) (place : ℕ)
+pub holds : (count : ℕ) (test : ℕ → Bool) (place : ℕ)
     → below count test ≡ true
     → place < count
     → test place ≡ true

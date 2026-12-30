@@ -1,0 +1,428 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A product without carries is made of ordinary products of numbers that have only every fourth bit.
+-- A column of such a product has at most 15 ones below the top, so its carries end before the next
+-- column, and its lowest bit is the parity.
+
+use Prim.Native.Nat as N
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.riscv_refinement.specs.Lemmas.Ranks use differ, odd
+from Rattle.riscv_refinement.specs.Lemmas.Reversing use below, holds
+from Rattle.riscv_refinement.specs.Lemmas.Rotations use from_own_bits
+from RattleLanguage.Bits use bit_at, carryless_product, count_places, from_places, sum_places
+use native.Bits
+from native.Bits use test_bit, test_bit_def, two-pow-pos
+from native.Bool use eqb, ltb
+use native.Nat
+from native.Nat use div-add-mod, lt_of_le_of_lt, pow-add, pow-suc, zero-add
+from std.Bool use Bool, beq, cond, false, true, ◌&&◌, ◌||◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## One column
+
+-- What the rows have below a column: `x` has a row at each of its bits, and `y` is in every row.
+abbrev under_column : (row : ℕ → Bool) (y column count : ℕ) → ℕ
+under_column row y column count =
+    sum_places count λ i. cond (row i) (2 ^ i * (y % 2 ^ (column - i))) 0
+
+abbrev in_column : (row : ℕ → Bool) (y column count : ℕ) → ℕ
+in_column row y column count = count_places count λ i. row i && bit_at y (column - i)
+
+-- One row, cut at the column
+cut_row : (y column i : ℕ)
+    → i ≤ column
+    → 2 ^ i * y
+      ≡ 2 ^ i * (y % 2 ^ (column - i))
+        + cond (bit_at y (column - i)) 1 0 * 2 ^ column
+        + 2 ^ (column + 1) * (y / 2 ^ (column - i) / 2)
+cut_row y column i less =
+    let p = 2 ^ i in
+    let q = 2 ^ (column - i) in
+    let high = y / q in
+    let whole : p * q ≡ 2 ^ column =
+      sym (pow-add 2 i (column - i)) ∙ ap (λ n. 2 ^ n) (omega only less) in
+    let twice : 2 ^ (column + 1) ≡ 2 ^ column * 2 =
+      ap (λ n. 2 ^ n) {y = suc column} omega ∙ pow-suc 2 column in
+    let bit : cond (bit_at y (column - i)) 1 0 ≡ high % 2 = is_bit high in
+    ap (λ n. p * n) (sym (div-add-mod y q) ∙ ap (λ n. q * n + y % q) (sym (div-add-mod high 2)))
+    ∙ spread_out p q (high / 2) (high % 2) (y % q)
+    ∙ ap₂ (λ b w. p * (y % q) + b * w + w * 2 * (high / 2)) (sym bit) whole
+    ∙ ap (λ w. p * (y % q) + cond (bit_at y (column - i)) 1 0 * 2 ^ column + w * (high / 2))
+        (sym twice)
+  where
+    is_bit : (n : ℕ) → cond (eqb (n % 2) 1) 1 0 ≡ n % 2
+    is_bit n = grind
+
+    spread_out : (p q h b r : ℕ) → p * (q * (2 * h + b) + r) ≡ p * r + b * (p * q) + p * q * 2 * h
+    spread_out p q h b r = omega
+
+Cut : (x y column count : ℕ) → Type 0
+Cut x y column count =
+    (above : ℕ) × (from_places count (bit_at x) * y
+      ≡ under_column (bit_at x) y column count
+        + in_column (bit_at x) y column count * 2 ^ column
+        + 2 ^ (column + 1) * above)
+
+cut : (x y column count : ℕ) → count ≤ column + 1 → Cut x y column count
+unfolding Cut
+cut x y column zero _ = (0, omega only)
+cut x y column (suc count) less =
+    let rest = cut x y column count (omega only less) in row (bit_at x count) rest.0 rest.1
+  where
+    sums : (p f y u v b n w k h a : ℕ)
+        → p * y ≡ u + b * w + k * h
+        → f * y ≡ v + n * w + k * a
+        → (p + f) * y ≡ (u + v) + (b + n) * w + k * (h + a)
+    sums p f y u v b n w k h a first second = omega only (first, second)
+
+    row : (is_set : Bool) (a : ℕ)
+        → from_places count (bit_at x) * y
+          ≡ under_column (bit_at x) y column count
+            + in_column (bit_at x) y column count * 2 ^ column
+            + 2 ^ (column + 1) * a
+        → (above : ℕ) × ((cond is_set (2 ^ count) 0 + from_places count (bit_at x)) * y
+            ≡ (cond is_set (2 ^ count * (y % 2 ^ (column - count))) 0
+                + under_column (bit_at x) y column count)
+              + (cond (is_set && bit_at y (column - count)) 1 0
+                  + in_column (bit_at x) y column count)
+                * 2 ^ column
+              + 2 ^ (column + 1) * above)
+    row true a is = (y / 2 ^ (column - count) / 2 + a,
+        sums (2 ^ count) _ y _ _ _ _ (2 ^ column) (2 ^ (column + 1)) _ _
+          (cut_row y column count (omega only less)) is)
+    row false a is = (a, omega only is)
+
+column_bit : (x y column : ℕ)
+    → under_column (bit_at x) y column (column + 1) < 2 ^ column
+    → test_bit (x * y) column ≡ odd (in_column (bit_at x) y column (column + 1))
+unfolding Cut
+column_bit x y column small =
+    let w = 2 ^ column in
+    let k = 2 ^ (column + 1) in
+    let u = under_column (bit_at x) y column (column + 1) in
+    let n = in_column (bit_at x) y column (column + 1) in
+    let (a, is) = cut x y column (column + 1) (omega only) in
+    let twice : k ≡ w * 2 = ap (λ n. 2 ^ n) {y = suc column} omega ∙ pow-suc 2 column in
+    let low : from_places (column + 1) (bit_at x) ≡ x % k =
+      from_own_bits (column + 1) x (bit_at x) λ place _. refl in
+    let whole : x * y ≡ u + w * (n + 2 * (a + x / k * y)) =
+      ap (λ x. x * y) (sym (div-add-mod x k))
+      ∙ add_up k (x / k) (x % k) y u (n * w) a (ap (λ x. x * y) (sym low) ∙ is)
+      ∙ ap (λ m. u + n * w + m * (a + x / k * y)) twice
+      ∙ regroup u n w (a + x / k * y) in
+    let halves : x * y / w ≡ n + 2 * (a + x / k * y) =
+      ap (λ m. m / w) whole
+      ∙ native.Nat.add-mul-div_left u _ (two-pow-pos column)
+      ∙ ap (λ m. m + (n + 2 * (a + x / k * y))) (native.Nat.div-eq_of_lt small)
+      ∙ zero-add _ in
+    test_bit_def (x * y) column
+    ∙ ap (λ m. eqb (m % 2) 1) halves
+    ∙ ap (λ m. eqb m 1) (native.Nat.add-mul-mod_self_left n 2 (a + x / k * y))
+  where
+    add_up : (k h r y u n a : ℕ) → r * y ≡ u + n + k * a → (k * h + r) * y ≡ u + n + k * (a + h * y)
+    add_up k h r y u n a is = omega only is
+
+    regroup : (u n w a : ℕ) → u + n * w + w * 2 * a ≡ u + w * (n + 2 * a)
+    regroup u n w a = omega
+
+-- ## Combs
+
+-- Every fourth bit
+abbrev pub comb : (rest : ℕ) → ℕ
+comb rest = 1229782938247303441 * 2 ^ rest
+
+abbrev pub teeth : (rest x : ℕ) → ℕ
+teeth rest x = N.bit_and x (comb rest)
+
+-- What the rows can have below a column at most
+abbrev most_under : (first second column count : ℕ) → ℕ
+most_under first second column count =
+    sum_places count λ i. cond (bit_at (comb first) i) (2 ^ i * (comb second % 2 ^ (column - i))) 0
+
+under_teeth : (first second x y column count : ℕ)
+    → under_column (bit_at (teeth first x)) (teeth second y) column count
+      ≤ most_under first second column count
+under_teeth _ _ _ _ _ zero = omega only
+under_teeth first second x y column (suc count) =
+    let rest = under_teeth first second x y column count in
+    let less : teeth second y % 2 ^ (column - count) ≤ comb second % 2 ^ (column - count) =
+      subst (λ n. n ≤ comb second % 2 ^ (column - count))
+        (sym (native.Bits.bit_and-mod-two-pow (column - count) y (comb second)))
+        (native.Bits.bit_and-le_right _ _) in
+    let is_tooth : bit_at (teeth first x) count ≡ (bit_at x count && bit_at (comb first) count) =
+      sym (test_bit_def (teeth first x) count)
+      ∙ native.Bits.test_bit-bit_and x (comb first) count
+      ∙ ap₂ (λ a b. a && b) (test_bit_def x count) (test_bit_def (comb first) count) in
+    let row = one_row (bit_at x count) (bit_at (comb first) count) (2 ^ count) _ _ less in
+    omega only (rest,
+      subst
+        (λ b.
+          cond b (2 ^ count * (teeth second y % 2 ^ (column - count))) 0
+          ≤ cond (bit_at (comb first) count) (2 ^ count * (comb second % 2 ^ (column - count))) 0)
+        (sym is_tooth) row)
+  where
+    one_row : (a b : Bool) (p m n : ℕ) → m ≤ n → cond (a && b) (p * m) 0 ≤ cond b (p * n) 0
+    one_row true true p m n less = native.Nat.mul-le-mul_left p less
+    one_row false true p m n less = omega only
+    one_row true false p m n less = omega only
+    one_row false false p m n less = omega only
+
+-- The comb of the other operand whose products with this one fall on the places of `rest`
+abbrev pub partner : (rest first : ℕ) → ℕ
+partner rest first = (rest + 4 - first) % 4
+
+abbrev is_clear : (first column : ℕ) → Bool
+is_clear first column =
+    ltb (most_under first (partner (column % 4) first) column (column + 1)) (2 ^ column)
+
+-- One of the four products has the row.
+abbrev meets : (column i first : ℕ) → Bool
+meets column i first =
+    bit_at (comb first) i && bit_at (comb (partner (column % 4) first)) (column - i)
+
+abbrev one : Bool → ℕ
+one b = cond b 1 0
+
+abbrev is_shared : (column i : ℕ) → Bool
+is_shared column i =
+    eqb
+      (one (meets column i 0)
+        + one (meets column i 1)
+        + one (meets column i 2)
+        + one (meets column i 3))
+      1
+
+all_clear : below 64 (λ c. is_clear 0 c && is_clear 1 c && is_clear 2 c && is_clear 3 c) ≡ true
+all_clear = refl
+
+all_shared : below 64 (λ c. below (c + 1) (is_shared c)) ≡ true
+all_shared = refl
+
+abbrev part : (first x y column count : ℕ) → ℕ
+part first x y column count =
+    in_column (bit_at (teeth first x)) (teeth (partner (column % 4) first) y) column count
+
+tooth : (rest x i : ℕ) → bit_at (teeth rest x) i ≡ (bit_at x i && bit_at (comb rest) i)
+tooth rest x i =
+    sym (test_bit_def (teeth rest x) i)
+    ∙ native.Bits.test_bit-bit_and x (comb rest) i
+    ∙ ap₂ (λ a b. a && b) (test_bit_def x i) (test_bit_def (comb rest) i)
+
+shares : (x y column count : ℕ)
+    → column < 64
+    → count ≤ column + 1
+    → in_column (bit_at x) y column count
+      ≡ part 0 x y column count
+        + part 1 x y column count
+        + part 2 x y column count
+        + part 3 x y column count
+shares _ _ _ zero _ _ = omega only
+shares x y column (suc count) inside less =
+    omega only (shares x y column count inside (omega only less), here, in_part 0, in_part 1,
+      in_part 2, in_part 3)
+  where
+    a : Bool
+    a = bit_at x count
+
+    b : Bool
+    b = bit_at y (column - count)
+
+    in_part : (first : ℕ)
+        → one (
+            bit_at (teeth first x) count
+            && bit_at (teeth (partner (column % 4) first) y) (column - count))
+          ≡ one ((a && b) && meets column count first)
+    in_part first = ap one (
+        ap₂ (λ p q. p && q) (tooth first x count)
+          (tooth (partner (column % 4) first) y (column - count))
+        ∙ swap a (bit_at (comb first) count) b
+            (bit_at (comb (partner (column % 4) first)) (column - count)))
+      where
+        swap : (a c b d : Bool) → ((a && c) && (b && d)) ≡ ((a && b) && (c && d))
+        swap true true _ _ = refl
+        swap true false true _ = refl
+        swap true false false _ = refl
+        swap false _ _ _ = refl
+
+    is_one : is_shared column count ≡ true
+    is_one =
+        holds (column + 1) (is_shared column) count
+          (holds 64 (λ c. below (c + 1) (is_shared c)) column all_shared inside) (omega only less)
+
+    split : (both p q r s : Bool)
+        → eqb (one p + one q + one r + one s) 1 ≡ true
+        → one both ≡ one (both && p) + one (both && q) + one (both && r) + one (both && s)
+    split true p q r s is = grind_qf only is
+    split false _ _ _ _ _ = omega only
+
+    here :
+        one (a && b)
+        ≡ one ((a && b) && meets column count 0)
+          + one ((a && b) && meets column count 1)
+          + one ((a && b) && meets column count 2)
+          + one ((a && b) && meets column count 3)
+    here = split (a && b) _ _ _ _ is_one
+
+-- ## The product
+
+abbrev pub product : (rest x y first : ℕ) → ℕ
+product rest x y first = teeth first x * teeth (partner rest first) y % 2 ^ 64
+
+-- The products of one kind of place, `product rest first`, and what is kept of all of them
+abbrev pub mix : (product : ℕ → ℕ) → ℕ
+mix product = N.bit_xor (N.bit_xor (N.bit_xor (product 0) (product 1)) (product 2)) (product 3)
+
+abbrev pub keep : (product : ℕ → ℕ → ℕ) (rest : ℕ) → ℕ
+keep product rest = N.bit_and (mix (product rest)) (comb rest)
+
+abbrev pub gather : (product : ℕ → ℕ → ℕ) → ℕ
+gather product =
+    N.bit_or (N.bit_or (N.bit_or (keep product 3) (keep product 2)) (keep product 1))
+      (keep product 0)
+
+pub gather_same : (f g : ℕ → ℕ → ℕ)
+    → ((rest first : ℕ) → rest < 4 → first < 4 → f rest first ≡ g rest first)
+    → gather f ≡ gather g
+gather_same f g same =
+    ap₂ N.bit_or
+      (ap₂ N.bit_or (ap₂ N.bit_or (at 3 (omega only)) (at 2 (omega only))) (at 1 (omega only)))
+      (at 0 (omega only))
+  where
+    at : (rest : ℕ) → rest < 4 → keep f rest ≡ keep g rest
+    at rest few =
+        ap (λ n. N.bit_and n (comb rest))
+          (ap₂ N.bit_xor
+            (ap₂ N.bit_xor
+              (ap₂ N.bit_xor (same rest 0 few (omega only)) (same rest 1 few (omega only)))
+              (same rest 2 few (omega only)))
+            (same rest 3 few (omega only)))
+
+abbrev pub mixed : (rest x y : ℕ) → ℕ
+mixed rest x y = mix (product rest x y)
+
+abbrev pub kept : (x y rest : ℕ) → ℕ
+kept x y rest = keep (λ rest. product rest x y) rest
+
+abbrev pub gathered : (x y : ℕ) → ℕ
+gathered x y = gather λ rest. product rest x y
+
+product_bit : (first x y column : ℕ)
+    → is_clear first column ≡ true
+    → column < 64
+    → test_bit (teeth first x * teeth (partner (column % 4) first) y % 2 ^ 64) column
+      ≡ odd (part first x y column (column + 1))
+product_bit first x y column clear inside =
+    let second = partner (column % 4) first in
+    let less : most_under first second column (column + 1) < 2 ^ column = grind_qf only clear in
+    native.Bits.test_bit-mod-two-pow 64 (teeth first x * teeth second y) column
+    ∙ ap (λ b. b && test_bit (teeth first x * teeth second y) column) {y = true}
+        (grind_qf only inside)
+    ∙ column_bit (teeth first x) (teeth second y) column
+        (omega only (less, under_teeth first second x y column (column + 1)))
+
+odd_sum : (m n : ℕ) → odd (m + n) ≡ differ (odd m) (odd n)
+odd_sum m n = grind
+
+four :
+    (a b c d : Bool) → (a && b && c && d) ≡ true → (a ≡ true) × (b ≡ true) × (c ≡ true) × (d ≡ true)
+four a b c d is = (grind_qf only is, grind_qf only is, grind_qf only is, grind_qf only is)
+
+mixed_bit : (x y column : ℕ)
+    → column < 64
+    → test_bit (mixed (column % 4) x y) column ≡ odd (in_column (bit_at x) y column (column + 1))
+mixed_bit x y column inside =
+    let clear =
+      holds 64 (λ c. is_clear 0 c && is_clear 1 c && is_clear 2 c && is_clear 3 c) column all_clear
+        inside in
+    let p = λ (first : ℕ). part first x y column (column + 1) in
+    let (c0, c1, c2, c3) = four _ _ _ _ clear in
+    native.Bits.test_bit-bit_xor _ _ column
+    ∙ ap₂ differ
+        (native.Bits.test_bit-bit_xor _ _ column
+          ∙ ap₂ differ
+              (native.Bits.test_bit-bit_xor _ _ column
+                ∙ ap₂ differ (product_bit 0 x y column c0 inside)
+                    (product_bit 1 x y column c1 inside)
+                ∙ sym (odd_sum (p 0) (p 1)))
+              (product_bit 2 x y column c2 inside)
+          ∙ sym (odd_sum (p 0 + p 1) (p 2)))
+        (product_bit 3 x y column c3 inside)
+    ∙ sym (odd_sum (p 0 + p 1 + p 2) (p 3))
+    ∙ ap odd (sym (shares x y column (column + 1) inside (omega only)))
+
+abbrev is_kept : (rest column : ℕ) → Bool
+is_kept rest column = beq (bit_at (comb rest) column) (eqb (column % 4) rest)
+
+all_kept : below 64 (λ c. is_kept 0 c && is_kept 1 c && is_kept 2 c && is_kept 3 c) ≡ true
+all_kept = refl
+
+pub gathered_bit : (x y column : ℕ)
+    → column < 64
+    → test_bit (gathered x y) column ≡ odd (in_column (bit_at x) y column (column + 1))
+gathered_bit x y column inside =
+    let (k0, k1, k2, k3) = four _ _ _ _ (
+      holds 64 (λ c. is_kept 0 c && is_kept 1 c && is_kept 2 c && is_kept 3 c) column all_kept
+        inside) in
+    native.Bits.test_bit-bit_or _ _ column
+    ∙ ap₂ (λ p q. p || q)
+        (native.Bits.test_bit-bit_or _ _ column
+          ∙ ap₂ (λ p q. p || q)
+              (native.Bits.test_bit-bit_or _ _ column
+                ∙ ap₂ (λ p q. p || q) (kept_bit 3 k3) (kept_bit 2 k2))
+              (kept_bit 1 k1))
+        (kept_bit 0 k0)
+    ∙ only_one (column % 4) (λ rest. test_bit (mixed rest x y) column)
+        (native.Nat.mod-lt column (omega only))
+    ∙ mixed_bit x y column inside
+  where
+    kept_bit : (rest : ℕ)
+        → is_kept rest column ≡ true
+        → test_bit (kept x y rest) column
+          ≡ (test_bit (mixed rest x y) column && eqb (column % 4) rest)
+    kept_bit rest is =
+        native.Bits.test_bit-bit_and (mixed rest x y) (comb rest) column
+        ∙ ap (λ b. test_bit (mixed rest x y) column && b)
+            (test_bit_def (comb rest) column ∙ grind_qf only is)
+
+    only_one : (n : ℕ) (f : ℕ → Bool)
+        → n < 4
+        → (((f 3 && eqb n 3) || (f 2 && eqb n 2)) || (f 1 && eqb n 1)) || (f 0 && eqb n 0) ≡ f n
+    only_one zero f _ = grind_qf only
+    only_one (suc zero) f _ = grind_qf only
+    only_one (suc (suc zero)) f _ = grind_qf only
+    only_one (suc (suc (suc zero))) f _ = grind_qf only
+    only_one (suc (suc (suc (suc _)))) _ less = absurd (omega only less)
+
+pub gathered_small : (x y : ℕ) → gathered x y < 2 ^ 64
+gathered_small x y =
+    let less = λ (rest : ℕ) (small : comb rest < 2 ^ 64).
+      lt_of_le_of_lt (native.Bits.bit_and-le_right (mixed rest x y) (comb rest)) small in
+    native.Bits.bit_or-lt-two-pow 64 _ _
+      (native.Bits.bit_or-lt-two-pow 64 _ _
+        (native.Bits.bit_or-lt-two-pow 64 _ _ (less 3 (omega only)) (less 2 (omega only)))
+        (less 1 (omega only)))
+      (less 0 (omega only))
+
+-- The product only sees the bits of the type.
+pub gathered_is : (width a b x y : ℕ)
+    → width ≤ 64
+    → ((place : ℕ) → place < width → bit_at x place ≡ bit_at a place)
+    → ((place : ℕ) → place < width → bit_at y place ≡ bit_at b place)
+    → carryless_product width a b ≡ gathered x y % 2 ^ width
+gathered_is width a b x y few same_a same_b = from_own_bits width (gathered x y) _ λ place inside.
+    sym (
+      sym (test_bit_def (gathered x y) place)
+      ∙ gathered_bit x y place (omega only (few, inside))
+      ∙ ap odd (alike place inside (place + 1) (omega only)))
+  where
+    alike : (place : ℕ)
+        → place < width
+        → (count : ℕ) → count ≤ place + 1
+        → in_column (bit_at x) y place count ≡ in_column (bit_at a) b place count
+    alike place inside zero _ = refl
+    alike place inside (suc count) less =
+        ap₂ (λ p q. cond p 1 0 + q)
+          (ap₂ (λ p q. p && q) (same_a count (omega only (less, inside)))
+            (same_b (place - count) (omega only inside)))
+          (alike place inside count (omega only less))

@@ -195,6 +195,11 @@ is_scratch n =
     || eqb n 10
     || eqb n 11
     || eqb n 12
+    || eqb n 13
+    || eqb n 14
+    || eqb n 15
+    || eqb n 16
+    || eqb n 17
     || eqb n 28
     || eqb n 29
     || eqb n 30
