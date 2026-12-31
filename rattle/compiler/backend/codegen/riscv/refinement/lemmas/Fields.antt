@@ -175,11 +175,12 @@ mod _ (declarations : Declarations) where
             (instance_of id arguments)
           ≡ some plain)
         × (record (restricted declarations.target valid plain) { niche = gap } ≡ layout)
+        × (bind (declarations.types id) (λ definition. some definition.repr.valid) ≡ some valid)
   instance_is depth id arguments layout found =
       let whole =
         composite_layout declarations (layout_within declarations depth)
           (instance_of id arguments) in
-      let (definition, _, more) = bind_found (declarations.types id) _ found in
+      let (definition, is_declared, more) = bind_found (declarations.types id) _ found in
       let narrow = λ (plain : Layout).
         Option.some (restricted declarations.target definition.repr.valid plain) in
       let (narrowed, is_narrow, last) =
@@ -191,7 +192,8 @@ mod _ (declarations : Declarations) where
       let gap = cond definition.hides_niche no_niche narrowed.niche in
       (definition.repr.valid, gap, plain, is_plain,
         ap (λ (it : Layout). record it { niche = gap }) (some-injective _ narrowed same)
-          ∙ some-injective _ layout last)
+          ∙ some-injective _ layout last,
+        ap (λ found. bind found λ definition. some definition.repr.valid) is_declared)
 
   fits_within : (depth : ℕ) (ty : Concrete) (layout : Layout)
       → layout_within declarations depth ty ≡ some layout
@@ -209,7 +211,7 @@ mod _ (declarations : Declarations) where
       if_refused layout
         (composite_refuses (layout_within declarations depth) (simd_of lane count) layout found)
   fits_within (suc depth) (instance_of id arguments) layout found =
-      let (valid, gap, plain, is_plain, same) = instance_is depth id arguments layout found in
+      let (valid, gap, plain, is_plain, same, _) = instance_is depth id arguments layout found in
       if_refused layout (
         subst Refuses same (
           restricted_refuses valid plain (
@@ -289,7 +291,7 @@ mod _ (declarations : Declarations) where
       composite_owned (layout_within declarations depth) (simd_of lane count) layout found
   owned_within (suc depth) (instance_of id arguments) layout found =
       let ty = instance_of id arguments in
-      let (valid, gap, plain, is_plain, same) = instance_is depth id arguments layout found in
+      let (valid, gap, plain, is_plain, same, _) = instance_is depth id arguments layout found in
       subst (Owned ty) same λ nans own variant values its encodes.
         composite_owned (layout_within declarations depth) ty plain is_plain nans own variant values
           its (not_restricted valid plain nans (aggregate own variant values) its encodes).1
@@ -359,7 +361,7 @@ mod _ (declarations : Declarations) where
           by_type (array_of element count) found _ = composite (array_of element count) layout found
           by_type (simd_of lane count) found _ = composite (simd_of lane count) layout found
           by_type (instance_of id arguments) found _ =
-              let (valid, _, plain, is_plain, same) =
+              let (valid, _, plain, is_plain, same, _) =
                 instance_is declarations.limits.max_type_depth id arguments layout found in
               subst (Refuses_it value) same
                 (narrowed valid plain (composite (instance_of id arguments) plain is_plain))
@@ -460,7 +462,7 @@ mod _ (declarations : Declarations) where
       by_type (simd_of lane count) is_layout is_shape =
           composite (simd_of lane count) layout is_layout is_shape encodes
       by_type (instance_of id arguments) is_layout is_shape =
-          let (valid, _, plain, is_plain, same) =
+          let (valid, _, plain, is_plain, same, _) =
             instance_is declarations.limits.max_type_depth id arguments layout is_layout in
           let (same_size, plain_encodes) =
             not_restricted valid plain nans (aggregate own variant values) bytes (

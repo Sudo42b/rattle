@@ -4,11 +4,12 @@
 -- The tree of a covered function, after it has reserved its frame: it faults, or it runs its body
 -- with well-typed arguments in its first locals.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌≤◌
 from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.riscv_assembler.specs.Machine use size
 from Rattle.riscv_refinement.specs.Code use
-    AreSound, IsStruct, Scalar, Shapes, fits_in_words, has_code, has_place, scalar_of, struct_of
-from Rattle.riscv_refinement.specs.Lemmas.Bodies use AreKnown
+    AreSound, IsStruct, Scalar, Shapes, fits_in_words, has_code, has_place, scalar_of, struct_of,
+    takes_slot, widest
 from Rattle.riscv_refinement.specs.Lemmas.Values use
     CanCarry, HasPublic, IsA, carried, type_of_scalar, typed
 from RattleDenotation.Context use Context, concrete, has_type, have_types, type_layout
@@ -27,12 +28,12 @@ from RattleLanguage.Value use Provenance, Value
 from RattleTrees.Node use fault, ◌⊕◌
 from RattleTrees.Proofs.Tree use fault-bind, pure-bind
 from RattleTrees.Tree use Tree, node, ◌>>=◌
-from native.Bool use eqb, leb
+from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, length
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
-from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 eq_of_same_type : (a b : Concrete) → same_type a b ≡ true → a ≡ b
@@ -44,17 +45,35 @@ eq_of_same_type a b = by_decision (compare_concrete a b)
     by_decision (yes same) _ = same
     by_decision (no _) never = absurd (cc only never)
 
-abbrev pub HaveCode : List Ty → Type 0
-HaveCode types = all (λ ty. has_code (scalar_of ty)) types ≡ true
+-- The code can take each of these from a register.
+abbrev pub HaveCode : Shapes → List Ty → Type 0
+HaveCode shapes types = all (takes_slot shapes) types ≡ true
+
+slot_has_place :
+    (shapes : Shapes) (ty : Ty) → takes_slot shapes ty ≡ true → has_place shapes ty ≡ true
+slot_has_place shapes ty = by_code (has_code (scalar_of ty)) (struct_of shapes ty)
+  where
+    by_code : (test : Bool) (found : Option ShapeId)
+        → test || elim found [
+          | some id ↦
+              ltb 16 (shapes.size id) && eqb (shapes.size id % size (widest (shapes.align_of id))) 0
+          | none ↦ false
+        ]
+          ≡ true
+        → test || is_some found ≡ true
+    by_code true _ _ = refl
+    by_code false (some _) _ = refl
+    by_code false none never = never
 
 all_places : (shapes : Shapes) (parameters variables : List Ty)
-    → HaveCode parameters
+    → HaveCode shapes parameters
     → all (has_place shapes) variables ≡ true
     → all (has_place shapes) (parameters ++ variables) ≡ true
 all_places _ [] _ _ places = places
 all_places shapes (ty ∷ rest) variables have places =
+    let here = slot_has_place shapes ty (grind_qf only have) in
     let more = all_places shapes rest variables (grind_qf only have) places in
-    grind_qf only (have, more)
+    grind_qf only (here, more)
 
 -- The scalar of a type that has code
 pub scalar_for : (ty : Ty)
@@ -162,25 +181,6 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
         by_code false (some _) _ = refl
         by_code false none never = never
 
-  -- Each argument is of its parameter's type.
-  pub known_arguments : {Public : Provenance → Type 0} (arguments : List Value) (types : List Ty)
-      → HaveCode types
-      → have_types context arguments types ≡ true
-      → ((local : ℕ) (value : Value)
-          → get_elem? arguments local ≡ some value
-          → HasPublic Public value)
-      → AreKnown Public (get_elem? arguments)
-  known_arguments [] [] _ _ _ local value never = absurd (none-ne-some value never)
-  known_arguments (first ∷ arguments) (ty ∷ types) have right are zero value found =
-      let (kind, _, is) =
-        is_a ty first (grind_qf only have) (grind_qf only right) (are 0 first refl) in
-      (kind, subst (IsA _ kind) (some-injective first value found) is)
-  known_arguments (first ∷ arguments) (ty ∷ types) have right are (suc local) value found =
-      known_arguments arguments types (grind_qf only have) (grind_qf only right) (λ i. are (suc i))
-        local value found
-  known_arguments [] (_ ∷ _) _ never _ _ _ _ = absurd (cc only never)
-  known_arguments (_ ∷ _) [] _ never _ _ _ _ = absurd (cc only never)
-
 -- ## The tree
 
 -- The values of a function's terms, if it takes no generic arguments
@@ -217,7 +217,7 @@ mod _ (declarations : Declarations) (has_words : declarations.target.pointer_siz
     (have_values : HaveValues declarations f.generics) (shapes : Shapes)
     (has_result : fits_in_words shapes f.result ≡ true)
     (sound : Starts declarations f.generics → AreSound shapes (own_context declarations f.generics))
-    (have : HaveCode f.parameters) (places : all (has_place shapes) f.variables ≡ true) where
+    (have : HaveCode shapes f.parameters) (places : all (has_place shapes) f.variables ≡ true) where
   abbrev context : Context
   context = own_context declarations f.generics
 

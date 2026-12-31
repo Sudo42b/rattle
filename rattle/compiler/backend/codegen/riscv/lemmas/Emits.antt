@@ -18,7 +18,7 @@ from Rattle.riscv_refinement.specs.Code use
     Code, Nest, Scalar as Kind, Shapes, a_bool, code_body, code_load, code_of, code_rvalue,
     code_store, convert, convert_saturating, fits_in_words, frame_size, has_code, has_place,
     has_zeros, homes_of, load_operand, moved_whole, natural, operate, operate_alone, operate_on,
-    scalar_of, store_home, store_parameters, width_of
+    scalar_of, take_parameters, takes_slot, width_of
 from Rattle.riscv_refinement.specs.Convention use word_register
 from RattleLanguage.Options use all
 from RattleLanguage.Syntax use
@@ -26,7 +26,7 @@ from RattleLanguage.Syntax use
     unary
 from RattleTables.Requests use Needs
 from native.Bool use eqb, is_le, leb, ltb
-from native.List use get_elem?, get_or, length
+from native.List use get_elem?, length
 from std.Bool use Bool, false, true, ◌||◌
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
@@ -196,16 +196,6 @@ is_number r = grind_qf
 
 -- ## Parameters
 
-pub store_more : (homes : List ℕ) (index count : ℕ) {a b c : Bytes}
-    → 0 < count
-    → Emits a (some [ store_home (word_register index) (get_or homes index 0) ]) b
-    → Emits b (some (store_parameters homes (index + 1) (count - 1))) c
-    → Emits a (some (store_parameters homes index count)) c
-store_more homes index zero less _ _ = absurd (omega only less)
-store_more homes index (suc count) _ first rest =
-    let same : suc count - 1 ≡ count = omega in
-    both first (subst (λ it. Emits _ (some (store_parameters homes (index + 1) it)) _) same rest)
-
 pub is_argument : (index : ℕ) (r : Register)
     → get_elem? [ A0, A1, A2, A3, A4, A5, A6, A7 ] index ≡ some r
     → r ≡ word_register index
@@ -237,19 +227,16 @@ mod _ (f : Function) (answers : Answers) (needs : Needs) (is_plain : Bool) (nest
   abbrev shapes : Shapes
   shapes = shapes_from (ltb 0 (length f.generics.terms)) answers
 
-  abbrev types_have : List Ty → Bool
-  types_have = all λ ty. has_code (scalar_of ty)
-
   pub function_code : {a b c : Bytes}
       → f.generics.parameter_count ≡ 0
       → answers.terms_have_values || eqb (length f.generics.terms) 0 ≡ true
       → length f.parameters ≤ 8
       → frame_size shapes types < 2 ^ 11
       → fits_in_words shapes f.result ≡ true
-      → types_have f.parameters ≡ true
+      → all (takes_slot shapes) f.parameters ≡ true
       → all (has_place shapes) f.variables ≡ true
       → Emits [] (some [ OpImm Addi Register.Sp Register.Sp (2 ^ 12 - frame_size shapes types) ]) a
-      → Emits a (some (store_parameters (homes_of shapes types) 0 (length f.parameters))) b
+      → Emits a (some (take_parameters shapes f.parameters (homes_of shapes types) 0)) b
       → Emits b (code_body shapes types (frame_size shapes types) 0 [] f.body) c
       → Emits [] (code_of (plan_of f answers needs is_plain nest)) c
   function_code generics known few small result parameters variables first second body =

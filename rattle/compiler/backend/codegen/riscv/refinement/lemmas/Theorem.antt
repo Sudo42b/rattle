@@ -14,16 +14,18 @@ from Rattle.riscv_assembler.specs.Machine use
     CanExecute, Core, access_of, destination, effective, execute, read, read_number, set, stored
 from Rattle.riscv_refinement.specs.Code use
     AreSound, Plan, code_body, code_of, fits_in_words, frame_size, has_place, has_zeros, homes_of,
-    is_covered, moved_bytes, store_home, store_parameters, width_of
+    is_covered, moved_bytes, store_home, take_parameters, width_of
 from Rattle.riscv_refinement.specs.Convention use
     HasReturned, Holds, IsStart, Passing, Signature, arguments_end, direct_passing, in_word,
     result_bytes, signature_by, signature_of, type_of, widened, word_passing, word_register
 from Rattle.riscv_refinement.specs.Lemmas.Accesses use
     frame_after_access, loaded_stands, may_load, may_store, still_typed, store_reaches, with_bytes
 from Rattle.riscv_refinement.specs.Lemmas.Arguments use
-    PassesWords, after, direct_words, in_registers, indirect_words, passings, takes_no_stack
-from Rattle.riscv_refinement.specs.Lemmas.Bodies use AreKnown, keeps
-from Rattle.riscv_refinement.specs.Lemmas.Bridge use one_step, runs_on_reach, runs_reach
+    AreArguments, ArePassed, PassesOnce, after, are_passed, arguments_are, directly, indirectly,
+    passed_public, passings, takes_no_stack
+from Rattle.riscv_refinement.specs.Lemmas.Bodies use keeps
+from Rattle.riscv_refinement.specs.Lemmas.Bridge use
+    allowed, one_step, runs_on_by_reach, runs_on_reach, runs_reach
 from Rattle.riscv_refinement.specs.Lemmas.Contents use
     decodes, encodes, layout_for, loaded_word, moved_positive
 from Rattle.riscv_refinement.specs.Lemmas.Functions use
@@ -33,11 +35,11 @@ from Rattle.riscv_refinement.specs.Lemmas.Places use AreTyped, IsHead, IsLoad, I
 from Rattle.riscv_refinement.specs.Lemmas.Returns use
     InRegisters, Returned, comes_back, result_in_registers, same_end, same_registers, starts_as_word
 from Rattle.riscv_refinement.specs.Lemmas.Runs use
-    HasRest, HasRoom, InFrame, Runs, RunsOn, is_scratch, next_is, sets, stored_elsewhere, with_end
+    HasRest, HasRoom, InFrame, MayTake, Runs, RunsOn, from_caller, in_frame, is_scratch, next_is,
+    sets, stored_elsewhere, with_end
 from Rattle.riscv_refinement.specs.Lemmas.Trees use
-    HaveCode, HaveValues, IsEntered, Starts, body_tree, entered, enters, known_arguments,
-    own_context
-from Rattle.riscv_refinement.specs.Lemmas.Values use AnyProvenance, HasPublic, any_public
+    HaveCode, HaveValues, IsEntered, Starts, body_tree, entered, enters, own_context
+from Rattle.riscv_refinement.specs.Lemmas.Values use HasPublic
 from Rattle.riscv_refinement.specs.Lemmas.Words use word_of
 from Rattle.riscv_refinement.specs.Processor use
     AllPass, Allows, Chip, Follows, HasCode, Interface, Shows, core_of, processor_of
@@ -56,7 +58,8 @@ from RattleFunction.Function use
 from RattleFunction.Operations use
     HasFaulted, IsLocal, IsShared, at_builtin, is_readable, is_writable, perform_local, resumed,
     touched_after
-from RattleFunction.Processor use Processor, Setting, function, in_cache, program_in
+use RattleFunction.Processor
+from RattleFunction.Processor use Cpu, Processor, Setting, function, in_cache, program_in
 from RattleFunction.Proofs.Blocks use any_at, by_test, load_is_possible, store_is_possible
 use RattleFunction.Proofs.Frame
 from RattleFunction.Proofs.Frame use
@@ -98,7 +101,7 @@ pub record IsCovered (plan : Plan) (code : List Instruction) : Type 0 where
   pub are_few : length plan.f.parameters ≤ 8
   pub is_small : frame_size plan.shapes (local_types plan.f) < 2 ^ 11
   pub has_result : fits_in_words plan.shapes plan.f.result ≡ true
-  pub have : HaveCode plan.f.parameters
+  pub have : HaveCode plan.shapes plan.f.parameters
   pub places : all (has_place plan.shapes) plan.f.variables ≡ true
   pub body : List Instruction
   pub is_body :
@@ -109,10 +112,9 @@ pub record IsCovered (plan : Plan) (code : List Instruction) : Type 0 where
       ≡ some body
   pub is_code :
       (OpImm Addi Sp Sp (2 ^ 12 - frame_size plan.shapes (local_types plan.f))
-          ∷ store_parameters
+          ∷ take_parameters plan.shapes plan.f.parameters
               (homes_of plan.shapes (local_types plan.f))
               0
-              (length plan.f.parameters)
         ++ body)
       ≡ code
 
@@ -128,7 +130,7 @@ covered plan code is = by_test (is_covered plan) refl is
 
     whole : List Instruction → List Instruction
     whole body =
-        OpImm Addi Sp Sp (2 ^ 12 - size) ∷ store_parameters homes 0 (length plan.f.parameters)
+        OpImm Addi Sp Sp (2 ^ 12 - size) ∷ take_parameters plan.shapes plan.f.parameters homes 0
         ++ body
 
     by_test : (test : Bool)
@@ -194,10 +196,10 @@ same_count context (_ ∷ arguments) (_ ∷ types) typed =
 same_count _ [] (_ ∷ _) never = absurd (cc only never)
 same_count _ (_ ∷ _) [] never = absurd (cc only never)
 
--- Whichever way in, every argument goes in one word.
+-- Whichever way in, every argument takes one register.
 pub record InWords (setting : Setting) (it : Interface) (site : CallSite) : Type 0 where
   pub passing : Concrete → Passing
-  pub passes : PassesWords passing
+  pub passes : PassesOnce setting.program.declarations passing
   pub is_signature :
       signature_of setting.program.declarations it.declared (routine_of site) site.arguments
       ≡ record {
@@ -214,7 +216,7 @@ in_words setting it
       has_words none_given =
     record {
       passing = direct_passing setting.program.declarations;
-      passes = direct_words setting.program.declarations has_words;
+      passes = directly setting.program.declarations has_words;
       is_signature =
           ap
             (λ (given : List Concrete).
@@ -227,7 +229,11 @@ in_words setting it
 in_words setting it
       record { callee = callee; arguments = arguments; result_type = result_type; way = suc _; .. }
       _ _ =
-    record { passing = word_passing; passes = indirect_words; is_signature = refl }
+    record {
+      passing = word_passing;
+      passes = indirectly setting.program.declarations;
+      is_signature = refl;
+    }
 
 -- ## The theorem
 
@@ -328,7 +334,7 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
         + 4
           * length (
               OpImm Addi Sp Sp (2 ^ 12 - frame)
-                ∷ store_parameters homes 0 (length plan.f.parameters)
+                ∷ take_parameters plan.shapes plan.f.parameters homes 0
               ++ c.body)
 
     -- MIR has this tree left.
@@ -471,10 +477,10 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
       abbrev arguments : List Value
       arguments = site.arguments
 
-      known : AreKnown AnyProvenance (get_elem? arguments)
-      known =
-          known_arguments context has_words arguments plan.f.parameters c.have e.are_typed
-            λ _ value _. any_public value
+      are_arguments : AreArguments context plan.shapes arguments plan.f.parameters
+      are_arguments =
+          arguments_are context plan.shapes has_words are_sound arguments plan.f.parameters c.have
+            e.are_typed
 
       counts : length plan.f.parameters ≡ length arguments
       counts = same_count context arguments plan.f.parameters e.are_typed
@@ -519,7 +525,9 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
 
       ends_at : arguments_end setting signature core ≡ top
       ends_at =
-          let none_there = takes_no_stack w.passing w.passes arguments 0 known (omega only few) in
+          let none_there =
+            takes_no_stack context plan.shapes w.passing w.passes arguments plan.f.parameters 0
+              are_arguments (omega only few) in
           omega only none_there
 
       frame_ends_at : processor.frame_top setting (routine_of site) arguments start.cpu ≡ top
@@ -536,6 +544,12 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
       is_top_low : top < 2 ^ 47
       is_top_low =
           let mapped = valid.0.is_mapped (top - 1) (grind_qf only is_inside_stack) in
+          omega only mapped.1
+
+      is_stack_low : end_of setting.stack < 2 ^ 47
+      is_stack_low =
+          let mapped =
+            valid.0.is_mapped (end_of setting.stack - 1) (grind_qf only is_inside_stack) in
           omega only mapped.1
 
       is_low : (address n : ℕ) → setting.image.bytes address ≡ some n → address < 2 ^ 47
@@ -557,30 +571,25 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
       number_is_word zero = omega
       number_is_word (suc n) = follows.are_words start.cpu.registers (suc n)
 
-      passed : (local : ℕ) (value : Value)
-          → get_elem? arguments local ≡ some value
-          → (read (word_register (0 + local)) core ≡ word_of value)
-            × HasPublic (IsPublic Describes start.memory) value
-      passed =
-          in_registers w.passing w.passes setting is_little has_words (passings w.passing arguments)
-            in_word core (λ r _. number_is_word (number (word_register r))) Describes start.memory
-            (is_private setting start.memory) arguments 0 known (omega only few) s.has_arguments
+      -- What the caller lends lies in its own part of the stack.
+      abbrev lent : ℕ → Bool
+      lent = is_private setting start.memory
 
-      in_place : (local : ℕ) (value : Value)
-          → get_elem? arguments local ≡ some value
-          → read (word_register local) core ≡ word_of value
-      in_place local value found =
-          ap (λ r. read (word_register r) core) omega ∙ (passed local value found).0
+      passed :
+          ArePassed context plan.shapes
+            (IsPublic Describes start.memory)
+            core lent top 0 arguments plan.f.parameters
+      passed =
+          are_passed setting context.environment plan.shapes w.passing w.passes is_little has_words
+            (passings w.passing arguments) in_word core
+            (λ r _. number_is_word (number (word_register r))) Describes start.memory lent top
+            ends_at is_stack_low arguments plan.f.parameters 0 are_arguments (omega only few)
+            s.has_arguments
 
       are_public : (local : ℕ) (value : Value)
           → get_elem? arguments local ≡ some value
           → HasPublic (IsPublic Describes start.memory) value
-      are_public local value found = (passed local value found).1
-
-      known_here : AreKnown (IsPublic Describes start.memory) (get_elem? arguments)
-      known_here =
-          known_arguments context has_words arguments plan.f.parameters c.have e.are_typed
-            are_public
+      are_public = passed_public context plan.shapes arguments plan.f.parameters 0 passed
 
       -- ## The run
 
@@ -1168,31 +1177,51 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
 
       goes : Reaches processor setting (Goal start) base
       goes =
-          goes_on start.touched (frame_at_start entry.is_call.in_sync) valid.0 start tree base.steps
-            start.cpu.registers start.instructions (chip.program_counter start.cpu.registers) core
-            is_later omega
-            (subst
-              (λ t.
-                Goes start.touched (frame_at_start entry.is_call.in_sync) valid.0 t
-                  (chip.program_counter start.cpu.registers) core)
-              (sym body_is)
-              (runs_function context is_little has_words {Public = IsPublic Describes start.memory}
-                tt plan.f plan.shapes are_sound core low top ending is_low room refl s.can_return
-                (number_is_word 1) arguments valid.0.has_bytes few counts known_here in_place c.body
-                {here = chip.program_counter start.cpu.registers}
-                (typed_arguments context arguments plan.f.parameters plan.f.variables e.are_typed
-                  are_public)
-                (λ _. refl) c.is_body
-                (with_end setting.image (chip.program_counter start.cpu.registers)
-                  (OpImm Addi Sp Sp (2 ^ 12 - frame)
-                      ∷ store_parameters homes 0 (length plan.f.parameters)
-                    ++ c.body)
-                  (subst (HasCode setting.image (chip.program_counter start.cpu.registers))
-                    (sym c.is_code)
-                    (is_placed site.callee site.result_type site.way
-                      (chip.program_counter start.cpu.registers) same_id is_own
-                      entry.is_call.is_at)))))
+          runs_on_by_reach follows it setting mine (omega only (is_top_low, room.is_size)) base
+            {May = MayTake mine lent} may_take start.cpu.registers start.instructions
+            (λ after count there last enough done now_shows.
+              finishes start.touched (frame_at_start entry.is_call.in_sync) valid.0 start tree
+                base.steps after count there last is_later (omega only enough)
+                (subst
+                  (λ t.
+                    Finishes context is_little has_words {Public = IsPublic Describes start.memory}
+                      tt plan.f plan.shapes are_sound core low top ending setting.image over t there
+                      last)
+                  (sym body_is) done)
+                now_shows)
+            (runs_function context is_little has_words {Public = IsPublic Describes start.memory} tt
+              plan.f plan.shapes are_sound core low top ending is_low room refl s.can_return
+              (number_is_word 1) lent arguments valid.0.has_bytes passed c.body
+              {here = chip.program_counter start.cpu.registers}
+              (typed_arguments context arguments plan.f.parameters plan.f.variables e.are_typed
+                are_public)
+              (λ _. refl) c.is_body
+              (with_end setting.image (chip.program_counter start.cpu.registers)
+                (OpImm Addi Sp Sp (2 ^ 12 - frame)
+                    ∷ take_parameters plan.shapes plan.f.parameters homes 0
+                  ++ c.body)
+                (subst (HasCode setting.image (chip.program_counter start.cpu.registers))
+                  (sym c.is_code)
+                  (is_placed site.callee site.result_type site.way
+                    (chip.program_counter start.cpu.registers) same_id is_own
+                    entry.is_call.is_at))))
             (record { is_at = refl; register = λ _. refl })
+        where
+          may_take : (cpu : Cpu chip.Registers) (count : ℕ) (access : Option Processor.Access)
+              → MayTake mine lent access
+              → Allows
+                  (plain_rights processor setting (record base { cpu = cpu; instructions = count }))
+                  access
+          may_take cpu count access (in_frame stays) =
+              allowed follows it setting mine (omega only (is_top_low, room.is_size)) base
+                (is_ours start.touched (frame_at_start entry.is_call.in_sync) valid.0) cpu count
+                access stays
+          may_take cpu count _ (from_caller passes) = record {
+            each =
+                λ a above below. let private = passes.each a above below in grind_qf only private;
+            is_low = passes.is_low;
+            is_aligned = passes.is_aligned;
+          }
 
     reaches : Reaches processor setting (Goal start) start
     reaches =

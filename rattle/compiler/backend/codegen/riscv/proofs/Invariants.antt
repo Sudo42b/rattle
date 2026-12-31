@@ -2,7 +2,7 @@
 
 from RattleGenerated.Prelude use ThisTarget
 mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
-from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌
 from Rattle.base.specs.Text use Bytes
 from Rattle.layout.specs.Internal.Functions use answers_of
 from Rattle.layout.specs.Shape use at_field, offsets_in
@@ -16,8 +16,8 @@ from Rattle.riscv_backend.specs.Lemmas.Puts use arms_before
 from Rattle.riscv_backend.specs.Puts use Puts, before, joined
 from Rattle.riscv_backend.specs.Shapes use shapes_from, shapes_in
 from Rattle.riscv_refinement.specs.Code use
-    bytes_of, code_arms, code_body, code_fields, code_tests, copy_steps, end_from, has_code,
-    has_place, homes_from, scalar_of, store_parameters
+    bytes_of, code_arms, code_body, code_fields, code_tests, copy_steps, end_from, has_place,
+    homes_from, take_parameters, takes_slot
 from RattleLanguage.Options use all
 from RattleLanguage.Syntax use Arms, Body
 from native.List use length
@@ -26,11 +26,13 @@ from std.List use List, map, ◌++◌
 from std.Option use some
 from std.Path use ◌≡◌
 
-abbrev pub function-have_code : goal.function-have_code-given {0}
-function-have_code = record {
+abbrev pub function-take_slots : goal.function-take_slots-given {0}
+function-take_slots = record {
   loop-ty = λ now.
-      all (λ ty. has_code (scalar_of ty)) (map ty_of now.ty-iterator) ≡ true
-      → all (λ ty. has_code (scalar_of ty)) (map ty_of now.args.types) ≡ true;
+      let have : List Mir-Ty → Bool = λ types.
+        all (takes_slot (shapes_from now.args.has_terms (answers_of now.args.layouts.now)))
+          (map ty_of types) in
+      have now.ty-iterator ≡ true → have now.args.types ≡ true;
 }
 
 abbrev pub function-have_places : goal.function-have_places-given {0}
@@ -42,13 +44,17 @@ function-have_places = record {
       have now.ty-iterator ≡ true → have now.args.types ≡ true;
 }
 
-abbrev pub function-store_parameters : goal.function-store_parameters-given {0}
-function-store_parameters = record {
-  loop-index = λ now.
-      (last : Bytes)
-      → Emits now.out.old
-          (some (store_parameters now.args.homes.now now.index (now.args.count - now.index))) last
-      → Emits now.args.out.old (some (store_parameters now.args.homes.now 0 now.args.count)) last;
+abbrev pub function-take_parameters : goal.function-take_parameters-given {0}
+function-take_parameters = record {
+  loop-ty = λ now.
+      let shapes = shapes_in now.args.frame.now in
+      let homes = now.args.frame.now.homes in
+      (now.index + length now.ty-iterator ≡ length now.args.types)
+      × ((last : Bytes)
+          → Emits now.out.old
+              (some (take_parameters shapes (map ty_of now.ty-iterator) homes now.index)) last
+          → Emits now.args.out.old
+              (some (take_parameters shapes (map ty_of now.args.types) homes 0)) last);
 }
 
 abbrev pub body-statements_of : goal.body-statements_of-given {0}
@@ -125,5 +131,6 @@ abbrev pub structs-copy : goal.structs-copy-given {0}
 structs-copy = record {
   loop-index = λ now.
       Emits now.args.out.old
-        (some (copy_steps now.args.width now.args.from 0 now.args.to 0 now.index)) now.out.old;
+        (some (copy_steps now.args.base now.args.width now.args.from 0 now.args.to 0 now.index))
+        now.out.old;
 }

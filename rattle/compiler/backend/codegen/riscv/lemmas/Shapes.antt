@@ -128,6 +128,7 @@ mod _ (layouts : Layouts) (declarations : Declarations) (generics : Generics)
               shape = shape;
               has_shape = has_shape;
               has_size = ap (λ (it : Extent). it.size) extent;
+              has_align = ap (λ (it : Extent). it.align) extent;
               no_tag =
                   ap (λ tags. bind (get_elem? tags 0) λ (tag : Option ℕ). tag) (sym matches.tags)
                   ∙ rw has at untagged;

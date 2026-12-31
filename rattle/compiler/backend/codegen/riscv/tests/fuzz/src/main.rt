@@ -1,7 +1,7 @@
 //! Tests the generator against the interpreter, on random functions over integers and pointers. Some
 //! parameters point into 16 bytes of memory, which the function loads from and stores to. It only
 //! passes on the other pointers. Some functions have terms, and locals of random struct types. They may
-//! give back such a struct of up to 16 bytes.
+//! give back such a struct of up to 16 bytes, and take larger ones.
 //!
 //! This prints an assembly file with each function's code, the arguments of its call, and the result
 //! and the memory that the interpreter gives. `check.c` makes the calls on RV64, and `compare.sh` runs it all.
@@ -64,7 +64,7 @@ fn main() {
     check_refusals();
 
     let mut random = Random::new(seed);
-    let (mut code, mut calls) = (String::new(), String::new());
+    let (mut code, mut calls, mut lent) = (String::new(), String::new(), String::new());
     let (mut made, mut faulted) = (0u32, 0u32);
     while made < count {
         let structs = if made % 4 == 3 {
@@ -74,6 +74,7 @@ fn main() {
                 fields: Vec::new(),
                 types: Vec::new(),
                 sizes: Vec::new(),
+                offsets: Vec::new(),
             }
         };
         let (packed, cells) = random_function(&mut random, &structs);
@@ -84,10 +85,17 @@ fn main() {
         };
         let function = packed.get();
         let before = [random.word(), random.word()];
-        let arguments: Vec<u64> = function
+        // A struct has those of its scalars.
+        let arguments: Vec<Vec<u64>> = function
             .parameters
             .clone()
-            .map(|ty| random.bits(ty))
+            .map(|ty| {
+                structs
+                    .scalars_of(ty)
+                    .iter()
+                    .map(|own| random.bits(*own))
+                    .collect()
+            })
             .collect();
         let run = |wanted: Wanted| interpret(&packed, &structs, &cells, &arguments, before, wanted);
         // The first word, the second, and which of their bits the function has to give.
@@ -139,7 +147,15 @@ fn main() {
             let ty = types.next().unwrap_or(Ty::Usize);
             let (kind, bits) = match cells.offset(index as u32) {
                 Some(offset) => (IN_MEMORY, offset as u64),
-                None => (kind(ty), arguments.get(index).copied().unwrap_or(0)),
+                None if structs.fields_of(ty).is_some() => {
+                    lent.push_str(&format!(".balign 32\ns{made}_{index}:\n"));
+                    for byte in structs.bytes_of(ty, &arguments[index], &mut random) {
+                        lent.push_str(&format!(".byte {byte}\n"));
+                    }
+                    calls.push_str(&format!(", {}, s{made}_{index}", kind(Ty::Usize)));
+                    continue;
+                }
+                None => (kind(ty), arguments.get(index).map_or(0, |bits| bits[0])),
             };
             calls.push_str(&format!(", {kind}, {bits}"));
         }
@@ -149,7 +165,7 @@ fn main() {
     }
 
     println!(".text\n.balign 4\n{code}");
-    println!(".section .rodata\n.balign 8\n.globl calls\ncalls:\n{calls}.quad 0");
+    println!(".section .rodata\n.balign 8\n.globl calls\ncalls:\n{calls}.quad 0\n{lent}");
     eprintln!("seed {seed}: {made} functions, and {faulted} left out for undefined behavior");
 }
 
@@ -223,6 +239,8 @@ struct Structs {
     types: Vec<(ItemId, PackedDeclaration)>,
     /// Those of the types, in bytes.
     sizes: Vec<u64>,
+    /// Those of each type's fields
+    offsets: Vec<Vec<u64>>,
 }
 
 impl Structs {
@@ -258,6 +276,34 @@ impl Structs {
         parts
     }
 
+    /// The type itself, if it is a scalar, and else those of its parts.
+    fn scalars_of(&self, ty: Ty) -> Vec<Ty> {
+        if self.fields_of(ty).is_none() {
+            return vec![ty];
+        }
+        self.parts_of(ty).into_iter().map(|part| part.1).collect()
+    }
+
+    /// The struct with these scalars, as memory has it. Its other bytes are random.
+    fn bytes_of(&self, ty: Ty, scalars: &[u64], random: &mut Random) -> Vec<u8> {
+        let size = self.size_of(ty).unwrap_or(0);
+        let mut bytes: Vec<u8> = (0..size).map(|_| random.word() as u8).collect();
+        for ((path, own), bits) in self.parts_of(ty).iter().zip(scalars.iter()) {
+            let (mut at, mut within) = (0, ty);
+            for index in path {
+                let Ty::Term(outer) = within else {
+                    break;
+                };
+                at += self.offsets[outer as usize][*index as usize] as usize;
+                within = self.fields[outer as usize][*index as usize];
+            }
+            for index in 0..width(*own).div_ceil(8) as usize {
+                bytes[at + index] = (*bits >> (index * 8)) as u8;
+            }
+        }
+        bytes
+    }
+
     fn terms(&self) -> TermBuf {
         let mut terms = TermBuf::new();
         for (id, _) in &self.types {
@@ -272,6 +318,7 @@ fn random_structs(random: &mut Random) -> Structs {
         fields: Vec::new(),
         types: Vec::new(),
         sizes: Vec::new(),
+        offsets: Vec::new(),
     };
     for index in 0..random.below(3) + 1 {
         let mut fields: Vec<Ty> = (0..random.below(7)).map(|_| random_type(random)).collect();
@@ -304,11 +351,11 @@ fn random_structs(random: &mut Random) -> Structs {
         structs.types.push((id, declaration));
         structs.fields.push(fields);
     }
-    structs.sizes = sizes(&structs);
+    set_layouts(&mut structs);
     structs
 }
 
-fn sizes(structs: &Structs) -> Vec<u64> {
+fn set_layouts(structs: &mut Structs) {
     let mut items = ItemMap::new(limits::CompilationConfig::default());
     for (id, declaration) in &structs.types {
         items.insert(*id, &declaration.get());
@@ -322,12 +369,18 @@ fn sizes(structs: &Structs) -> Vec<u64> {
     let layouts = Layouts::new(&generics, &mut source)
         .ok()
         .expect("the types have layouts");
-    (0..structs.types.len() as u32)
-        .map(|index| {
-            let id = layouts.shape(Ty::Term(index)).expect("it is a struct");
-            layouts.layout(id).size()
-        })
-        .collect()
+    for index in 0..structs.types.len() {
+        let id = layouts
+            .shape(Ty::Term(index as u32))
+            .expect("it is a struct");
+        let shape = layouts.find_shape(id).expect("it has fields");
+        structs.sizes.push(layouts.layout(id).size());
+        structs.offsets.push(
+            (0..structs.fields[index].len() as u64)
+                .map(|field| shape.offset(0, field).expect("it has this field"))
+                .collect(),
+        );
+    }
 }
 
 fn plain_repr() -> Repr<'static> {
@@ -375,7 +428,7 @@ fn interpret(
     function: &PackedFunction,
     structs: &Structs,
     cells: &Cells,
-    arguments: &[u64],
+    arguments: &[Vec<u64>],
     before: [u64; 2],
     wanted: Wanted,
 ) -> Option<u64> {
@@ -385,13 +438,14 @@ fn interpret(
         program.add_declaration(*id, declaration.clone());
     }
     program.add_function(ItemId::root("f"), "f", function.clone());
-    let mut start = caller(&function.get(), cells, wanted);
+    let mut start = caller(&function.get(), structs, cells, wanted);
     if !structs.fields.is_empty() {
         start = with_terms(&start, structs.terms().as_list());
     }
     program.add_function(id, "start", start);
     let arguments: Vec<u128> = arguments
         .iter()
+        .flatten()
         .chain(before.iter())
         .map(|bits| *bits as u128)
         .collect();
@@ -426,11 +480,17 @@ fn without_non_null(ty: Ty) -> Ty {
 
 /// Calls `f`, and takes the memory's two words after its arguments. The interpreter can't pass a
 /// `NonNull` to the function that it starts with, so this takes and gives raw pointers instead, and
-/// changes their type through memory.
-fn caller(function: &Function<'_>, cells: &Cells, wanted: Wanted) -> PackedFunction {
+/// changes their type through memory. It takes a struct's scalars, and makes the struct.
+fn caller(
+    function: &Function<'_>,
+    structs: &Structs,
+    cells: &Cells,
+    wanted: Wanted,
+) -> PackedFunction {
     let own: Vec<Ty> = function.parameters.clone().collect();
-    let count = own.len() as u32;
-    let (word, first_passed) = (Ty::Int(IntTy::U64), count + 2);
+    let given: Vec<Ty> = own.iter().flat_map(|ty| structs.scalars_of(*ty)).collect();
+    let (count, given_count) = (own.len() as u32, given.len() as u32);
+    let (word, first_passed) = (Ty::Int(IntTy::U64), given_count + 2);
     let slot = first_passed + count;
     let (memory, given_back, last, whole_result) = (slot + 1, slot + 2, slot + 3, slot + 4);
     let place = |ty: Ty| Place {
@@ -446,8 +506,15 @@ fn caller(function: &Function<'_>, cells: &Cells, wanted: Wanted) -> PackedFunct
     };
 
     let mut body = BodyBuf::new();
-    body.push(&Statement::Store(word_at(0), Operand::Copy(count)));
-    body.push(&Statement::Store(word_at(1), Operand::Copy(count + 1)));
+    body.push(&Statement::Store(word_at(0), Operand::Copy(given_count)));
+    body.push(&Statement::Store(word_at(1), Operand::Copy(given_count + 1)));
+    let mut maker = Maker {
+        structs,
+        slot,
+        next: 0,
+        first_local: slot + 5,
+        locals: Vec::new(),
+    };
     let mut passed: Vec<Operand> = Vec::new();
     for index in 0..count {
         let ty = own[index as usize];
@@ -460,10 +527,9 @@ fn caller(function: &Function<'_>, cells: &Cells, wanted: Wanted) -> PackedFunct
                 projections: List::new(&step),
             };
             body.push(&Statement::Assign(target, Rvalue::AddressOf(there)));
+            maker.next += 1;
         } else {
-            let given = Operand::Copy(index);
-            body.push(&Statement::Store(place(without_non_null(ty)), given));
-            body.push(&Statement::Assign(target, Rvalue::Load(place(ty))));
+            maker.make(ty, target, &mut body);
         }
         passed.push(Operand::Copy(target));
     }
@@ -509,7 +575,7 @@ fn caller(function: &Function<'_>, cells: &Cells, wanted: Wanted) -> PackedFunct
     let mut whole = BodyBuf::new();
     whole.push(&Statement::WithStorage(memory, Ty::Int(IntTy::U128), inner.as_body()));
     whole.push(&Statement::Unreachable);
-    let mut parameters: Vec<Ty> = own.iter().map(|ty| without_non_null(*ty)).collect();
+    let mut parameters: Vec<Ty> = given.iter().map(|ty| without_non_null(*ty)).collect();
     parameters.push(word);
     parameters.push(word);
     let mut variables = own;
@@ -518,7 +584,48 @@ fn caller(function: &Function<'_>, cells: &Cells, wanted: Wanted) -> PackedFunct
     variables.push(function.result);
     variables.push(result);
     variables.push(Ty::NonNull);
+    variables.append(&mut maker.locals);
     pack(parameters.as_slice(), result, variables.as_slice(), &whole)
+}
+
+/// Makes arguments for `caller` from its own parameters, in their order.
+#[derive(Drop)]
+struct Maker<'a> {
+    structs: &'a Structs,
+    /// A pointer to 8 bytes
+    slot: u32,
+    /// The next parameter
+    next: u32,
+    first_local: u32,
+    /// New locals for structs in structs, from the first on
+    locals: Vec<Ty>,
+}
+
+impl Maker<'_> {
+    fn make(&mut self, ty: Ty, target: u32, body: &mut BodyBuf) {
+        let structs = self.structs;
+        let Some(fields) = structs.fields_of(ty) else {
+            let place = |ty: Ty| Place {
+                pointer: Operand::Copy(self.slot),
+                ty,
+                projections: List::empty(),
+            };
+            let given = Operand::Copy(self.next);
+            body.push(&Statement::Store(place(without_non_null(ty)), given));
+            body.push(&Statement::Assign(target, Rvalue::Load(place(ty))));
+            self.next += 1;
+            return;
+        };
+        let mut sources: Vec<Operand> = Vec::new();
+        for field in fields {
+            let local = self.first_local + self.locals.len() as u32;
+            self.locals.push(*field);
+            self.make(*field, local, body);
+            sources.push(Operand::Copy(local));
+        }
+        let value = Rvalue::Construct(ty, 0, List::new(sources.as_slice()));
+        body.push(&Statement::Assign(target, value));
+    }
 }
 
 fn random_type(random: &mut Random) -> Ty {
@@ -553,6 +660,24 @@ fn random_function(random: &mut Random, structs: &Structs) -> (PackedFunction, C
             .map(|_| random.below(16) & random.pick(&[8, 12, 14, 15]))
             .collect(),
     };
+    let large: Vec<u32> = (0..structs.sizes.len() as u32)
+        .filter(|index| structs.sizes[*index as usize] > 16)
+        .collect();
+    if !large.is_empty() && count < 50 {
+        let mut room = 1500
+            - types
+                .iter()
+                .map(|ty| structs.size_of(*ty).unwrap_or(8))
+                .sum::<u64>() as i64;
+        for ty in types[..first as usize].iter_mut() {
+            let own = Ty::Term(random.pick(large.as_slice()));
+            let size = structs.size_of(own).unwrap_or(0) as i64;
+            if size <= room && random.one_in(2) {
+                *ty = own;
+                room -= size;
+            }
+        }
+    }
     if !types[..first as usize].contains(&Ty::NonNull) {
         // No constant is a `NonNull`, so there would be nothing to give such a local.
         for ty in types.iter_mut() {
@@ -1275,12 +1400,20 @@ fn check_type_refusals() {
         let local = [Ty::Term(term)];
         assert!(is_refused(&[], word, &local, &plain) != covered.contains(&term));
     }
+    // A struct comes by its address if it has more than 16 bytes, whichever way the call goes.
+    let (most, over) = (Ty::Term(15), Ty::Term(16));
     assert!(is_refused(&[pair], word, &[], &plain));
+    assert!(is_refused(&[most], word, &[], &plain));
+    assert!(!is_refused(&[over], word, &[], &plain));
+    assert!(!is_refused(&[Ty::Term(9)], word, &[], &plain));
+    assert!(!is_refused(&[over; 8], word, &[], &plain));
+    assert!(is_refused(&[over; 9], word, &[], &plain));
+    assert!(is_refused(&[Ty::Term(1)], word, &[], &plain));
+    assert!(is_refused(&[Ty::Term(4)], word, &[], &plain));
     let mut returning = BodyBuf::new();
     returning.push(&Statement::Return(Operand::Copy(0)));
     assert!(!is_refused(&[], pair, &[pair], &returning));
     // A struct of 17 bytes doesn't fit in two registers, and one of 16 does.
-    let (most, over) = (Ty::Term(15), Ty::Term(16));
     assert!(!is_refused(&[], most, &[most], &returning));
     assert!(is_refused(&[], over, &[over], &returning));
     assert!(!is_refused(&[], word, &[over], &plain));

@@ -7,7 +7,7 @@
 typedef unsigned long word;
 
 // A kind is the type's width, plus 1 if it is signed. It is 2 for a pointer this far into `memory`,
-// and 0 for a struct's first word.
+// and 0 for a struct's first word. An argument of 64 bits may be the address of a larger struct.
 struct value { word kind, bits; };
 struct call {
   // The masks have the bits of the two result registers that the function has to give.

@@ -19,7 +19,7 @@ from Rattle.riscv_backend.specs.Lemmas.Unread use in_body
 from Rattle.riscv_backend.specs.Shapes use shapes_from
 from Rattle.riscv_refinement.specs.Code use
     AreSound, Code, IsStruct, Nest, Plan, Shapes, code_of, frame_size, homes_of, is_covered,
-    store_parameters, struct_of
+    struct_of, take_parameters
 from Rattle.riscv_refinement.specs.Lemmas.Contents use AlignsNaturally, natural_is_sound
 from Rattle.riscv_refinement.specs.Lemmas.Theorem use IsCovered, code_implements, covered
 from Rattle.riscv_refinement.specs.Lemmas.Trees use HaveValues, Starts, own_context
@@ -146,7 +146,7 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
           cond (is_covered plan)
             (bind code λ body. some (
               OpImm Addi Sp Sp (2 ^ 12 - size)
-                ∷ store_parameters (homes_of plan.shapes types) 0 (length f.parameters)
+                ∷ take_parameters plan.shapes f.parameters (homes_of plan.shapes types) 0
               ++ body))
             none)
         (in_body (λ _. none) plan.shapes types size 0 [] f.body none_do)

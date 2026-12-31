@@ -3,36 +3,46 @@
 
 -- A covered function's arguments come in `a0` to `a7`, and it stores them in its first homes.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.riscv_assembler.specs.Instructions use Instruction
-from Rattle.riscv_assembler.specs.Machine use Core, read
-from Rattle.riscv_refinement.specs.Code use Scalar, store_parameters
+from Prim use grind_qf, omega, rw, ⊥
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.riscv_assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8
+from Rattle.riscv_assembler.specs.Machine use Core, read, size as size_of
+from Rattle.riscv_refinement.specs.Code use
+    AreSound, IsStruct, Scalar, Shapes, has_code, scalar_of, struct_of, takes_slot, widest
 from Rattle.riscv_refinement.specs.Convention use
-    HasArgument, HasArguments, Holds, Passing, Signature, Taken, after_argument, after_arguments,
-    direct_passing, in_word, slot_word, stack_slot, type_of, widened, word_bytes, word_passing,
-    word_register, word_slot
-from Rattle.riscv_refinement.specs.Lemmas.Bodies use AreKnown, keeps, kept_of, kept_word
+    HasArgument, HasArguments, Holds, IsAlignedFor, IsInCaller, Passing, Signature, Taken,
+    after_argument, after_arguments, arguments_end, by_address, bytes_from, direct_passing, in_word,
+    next_slot, place_for, slot_word, stack_slot, take_next, type_align, type_of, type_size, widened,
+    word_bytes, word_passing, word_register, word_slot
 from Rattle.riscv_refinement.specs.Lemmas.Encodings use held_public, held_word
-from Rattle.riscv_refinement.specs.Lemmas.Runs use
-    HasRest, HasRoom, InFrame, Kept, Runs, a_word, stores_home, with_kept
+from Rattle.riscv_refinement.specs.Lemmas.Reveals use reveals
+from Rattle.riscv_refinement.specs.Lemmas.Runs use IsByte
+from Rattle.riscv_refinement.specs.Lemmas.Structs use IsKept, struct_kept
+from Rattle.riscv_refinement.specs.Lemmas.Trees use is_a, scalar_for
 from Rattle.riscv_refinement.specs.Lemmas.Values use
-    AnyProvenance, HasPublic, IsA, is_bool, is_int, is_ptr, type_of_scalar, word_fits
+    AnyProvenance, HasPublic, IsA, IsOpen, any_public, is_bool, is_int, is_ptr, type_of_scalar
 from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, word_of
+from RattleDenotation.Context use Context, has_type, have_types
 from RattleFunction.Agreement use Encodes, IsPublic
-from RattleFunction.Processor use Image, Setting
-from RattleLanguage.Bytes use range
-from RattleLanguage.Options use bind
-from RattleLanguage.Proofs.Options use bind_found
-from RattleLanguage.Syntax use IntTy, i128, u128
+from RattleFunction.Processor use Encoding, Setting
+from RattleLanguage.Bytes use Bytes, end_of
+from RattleLanguage.Layout use layout_of, shape_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Layout.Shapes use Shape
+from RattleLanguage.Options use all
+from RattleLanguage.Syntax use IntTy, Ty, i128, u128
 from RattleLanguage.Target use bits64, little_endian
-from RattleLanguage.Types use Concrete, Declarations
-from RattleLanguage.Value use Provenance, Value
+from RattleLanguage.Types use
+    Concrete, Declarations, Environment, array_of, instance_of, maybe_uninit_of, scalar, simd_of
+from RattleLanguage.Value use Byte, Provenance, Value, byte, uninit
 from RattleMemory.Memory use Memory
-from native.Bool use eqb, ltb
-from native.List use get_elem?, get_or, length
-from std.Bool use Bool, cond, false, true
-from std.List use List, [], map, ◌++◌, ◌∷◌
-from std.Option use Option, none-ne-some, some, some-injective
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+use native.Nat
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ## Every covered value goes in one word
@@ -50,12 +60,20 @@ short_is_word u128 never = absurd (cc only never)
 short_is_word i128 never = absurd (cc only never)
 short_is_word _ _ = refl
 
+abbrev IsBig : Declarations → Concrete → Layout → Shape → Type 0
+IsBig declarations own layout shape =
+    (layout_of declarations own ≡ some layout)
+    × (shape_of declarations own ≡ some shape)
+    × (16 < layout.size)
+
 -- For either of the two conventions
-pub PassesWords : (Concrete → Passing) → Type 0
-PassesWords passing =
-    (kind : Scalar) (value : Value)
-    → IsA AnyProvenance kind value
-    → passing (type_of value) ≡ in_word
+pub record PassesOnce (declarations : Declarations) (passing : Concrete → Passing) : Type 0 where
+  pub words : (kind : Scalar) (value : Value)
+      → IsA AnyProvenance kind value
+      → passing (type_of value) ≡ in_word
+  pub structs : (own : Concrete) (layout : Layout) (shape : Shape)
+      → IsBig declarations own layout shape
+      → passing own ≡ by_address
 
 pub pointer_is_direct : (declarations : Declarations) (is_non_null : Bool)
     → declarations.target.pointer_size ≡ bits64
@@ -63,20 +81,49 @@ pub pointer_is_direct : (declarations : Declarations) (is_non_null : Bool)
 pointer_is_direct _ false has_words = rw has_words refl
 pointer_is_direct _ true has_words = rw has_words refl
 
-pub direct_words : (declarations : Declarations)
+pub directly : (declarations : Declarations)
     → declarations.target.pointer_size ≡ bits64
-    → PassesWords (direct_passing declarations)
-unfolding PassesWords
-direct_words _ _ _ _ (is_bool _) = refl
-direct_words declarations has_words _ _ (is_ptr _ _ _ _) =
-    pointer_is_direct declarations false has_words
-direct_words declarations _ _ _ (is_int {ty} _ short _) = short_is_direct declarations ty short
+    → PassesOnce declarations (direct_passing declarations)
+directly declarations has_words = record { words = words; structs = structs }
+  where
+    words : (kind : Scalar) (value : Value)
+        → IsA AnyProvenance kind value
+        → direct_passing declarations (type_of value) ≡ in_word
+    words _ _ (is_bool _) = refl
+    words _ _ (is_ptr _ _ _ _) = pointer_is_direct declarations false has_words
+    words _ _ (is_int {ty} _ short _) = short_is_direct declarations ty short
 
-pub indirect_words : PassesWords word_passing
-unfolding PassesWords
-indirect_words _ _ (is_bool _) = refl
-indirect_words _ _ (is_ptr _ _ _ _) = refl
-indirect_words _ _ (is_int {ty} _ short _) = short_is_word ty short
+    structs : (own : Concrete) (layout : Layout) (shape : Shape)
+        → IsBig declarations own layout shape
+        → direct_passing declarations own ≡ by_address
+    structs own layout _ (has_layout, _, big) =
+        let some_are : eqb layout.size 0 ≡ false = grind_qf only big in
+        let over_one : leb layout.size 8 ≡ false = grind_qf only big in
+        let over_two : leb layout.size 16 ≡ false = grind_qf only big in
+        rw has_layout (rw (some_are, over_one, over_two) refl)
+
+pub indirectly : (declarations : Declarations) → PassesOnce declarations word_passing
+indirectly declarations = record {
+  words = words;
+  structs = λ own _ shape it. structs own shape it.1;
+}
+  where
+    words : (kind : Scalar) (value : Value)
+        → IsA AnyProvenance kind value
+        → word_passing (type_of value) ≡ in_word
+    words _ _ (is_bool _) = refl
+    words _ _ (is_ptr _ _ _ _) = refl
+    words _ _ (is_int {ty} _ short _) = short_is_word ty short
+
+    structs : (own : Concrete) (shape : Shape)
+        → shape_of declarations own ≡ some shape
+        → word_passing own ≡ by_address
+    structs (scalar _) shape never = absurd (none-ne-some shape never)
+    structs (instance_of _ _) _ _ = refl
+    structs (array_of _ _) _ _ = refl
+    structs (simd_of _ _) _ _ = refl
+    structs (maybe_uninit_of _) _ _ = refl
+    structs _ _ _ = refl
 
 abbrev pub after : ℕ → Taken
 after count = record { words = count; stack = 0 }
@@ -84,199 +131,336 @@ after count = record { words = count; stack = 0 }
 abbrev pub passings : (Concrete → Passing) → List Value → List Passing
 passings passing = map λ value. passing (type_of value)
 
-mod _ (passing : Concrete → Passing) (passes : PassesWords passing) where
+-- ## What the code takes an argument for
+
+mod _ (context : Context) (shapes : Shapes) where
+  pub data IsArgument (ty : Ty) (value : Value) : Type 0 where
+    a_scalar : (kind : Scalar)
+        → struct_of shapes ty ≡ none
+        → IsA AnyProvenance kind value
+        → IsArgument ty value
+    a_large : (id : ShapeId)
+        → struct_of shapes ty ≡ some id
+        → (struct : IsStruct shapes context ty id)
+        → IsKept context.declarations struct.own struct.layout value
+        → 16 < shapes.size id
+        → shapes.size id % size_of (widest (shapes.align_of id)) ≡ 0
+        → IsArgument ty value
+
+  abbrev pub AreArguments : List Value → List Ty → Type 0
+  AreArguments [] [] = Unit
+  AreArguments (first ∷ arguments) (ty ∷ types) = IsArgument ty first × AreArguments arguments types
+  AreArguments _ _ = ⊥
+
+  pub arguments_are :
+      context.declarations.target.pointer_size ≡ bits64
+      → AreSound shapes context
+      → (arguments : List Value) (types : List Ty) → all (takes_slot shapes) types ≡ true
+      → have_types context arguments types ≡ true
+      → AreArguments arguments types
+  arguments_are _ _ [] [] _ _ = tt
+  arguments_are has_words sound (first ∷ arguments) (ty ∷ types) take right =
+      (by_code (has_code (scalar_of ty)) (struct_of shapes ty) refl refl (grind_qf only take),
+        arguments_are has_words sound arguments types (grind_qf only take) (grind_qf only right))
+    where
+      typed_here : has_type context first ty ≡ true
+      typed_here = grind_qf only right
+
+      by_code : (test : Bool) (found : Option ShapeId)
+          → has_code (scalar_of ty) ≡ test
+          → struct_of shapes ty ≡ found
+          → test || elim found [
+            | some id ↦
+                ltb 16 (shapes.size id)
+                && eqb (shapes.size id % size_of (widest (shapes.align_of id))) 0
+            | none ↦ false
+          ]
+            ≡ true
+          → IsArgument ty first
+      by_code true _ code _ _ =
+          let (_, is_scalar, _) = scalar_for ty code in
+          let (kind, _, is) =
+            is_a context has_words {Public = AnyProvenance} ty first code typed_here
+              (any_public first) in
+          a_scalar kind (rw is_scalar refl) is
+      by_code false (some id) _ is passes =
+          let struct = sound.structs ty id is in
+          a_large id is struct (struct_kept context shapes ty id struct first typed_here)
+            (grind_qf only passes) (grind_qf only passes)
+      by_code false none _ _ never = absurd (cc only never)
+  arguments_are _ _ [] (_ ∷ _) _ never = absurd (cc only never)
+  arguments_are _ _ (_ ∷ _) [] _ never = absurd (cc only never)
+
+  -- How an argument is there when the function starts: as this word, or behind the address that it is.
+  pub data IsPassed (Public : Provenance → Type 0) (start : Core) (lent : ℕ → Bool) (top : ℕ)
+      (ty : Ty) (value : Value) (word : ℕ) : Type 0 where
+    as_its_word : (kind : Scalar)
+        → struct_of shapes ty ≡ none
+        → IsA AnyProvenance kind value
+        → HasPublic Public value
+        → word ≡ word_of value
+        → IsPassed Public start lent top ty value word
+    behind_it : (id : ShapeId)
+        → struct_of shapes ty ≡ some id
+        → (struct : IsStruct shapes context ty id)
+        → IsKept context.declarations struct.own struct.layout value
+        → shapes.size id % size_of (widest (shapes.align_of id)) ≡ 0
+        → HasPublic Public value
+        → (nans : ℕ) (its : Bytes) → struct.layout.encode nans value ≡ some its
+        → word % size_of (widest (shapes.align_of id)) ≡ 0
+        → top ≤ word
+        → word + shapes.size id < 2 ^ 47
+        → ((i : ℕ) → i < shapes.size id → lent (word + i) ≡ true)
+        → ((i : ℕ) → i < shapes.size id → IsByte (its i) (start.bytes (word + i)))
+        → IsPassed Public start lent top ty value word
+
+  abbrev pub ArePassed :
+      (Public : Provenance → Type 0) (start : Core) (lent : ℕ → Bool) (top index : ℕ)
+      → List Value
+      → List Ty
+      → Type 0
+  ArePassed _ _ _ _ _ [] [] = Unit
+  ArePassed Public start lent top index (first ∷ arguments) (ty ∷ types) =
+      IsPassed Public start lent top ty first (read (word_register index) start)
+      × ArePassed Public start lent top (index + 1) arguments types
+  ArePassed _ _ _ _ _ _ _ = ⊥
+
+  pub passed_public :
+      {Public : Provenance → Type 0} {start : Core} {lent : ℕ → Bool} {top : ℕ}
+      (arguments : List Value) (types : List Ty) (index : ℕ)
+      → ArePassed Public start lent top index arguments types
+      → (local : ℕ) (value : Value) → get_elem? arguments local ≡ some value
+      → HasPublic Public value
+  passed_public [] _ _ _ _ value never = absurd (none-ne-some value never)
+  passed_public {Public} (first ∷ _) (_ ∷ _) _ are zero value is =
+      subst (HasPublic Public) (some-injective first value is) (elim are.0 [
+        | as_its_word _ _ _ is_public _ ↦ is_public
+        | behind_it _ _ _ _ _ is_public _ _ _ _ _ _ _ _ ↦ is_public
+      ])
+  passed_public (_ ∷ arguments) (_ ∷ types) index are (suc local) value is =
+      passed_public arguments types (index + 1) are.1 local value is
+  passed_public (_ ∷ _) [] _ never _ _ _ = absurd never
+
+-- An address that suits a type lets each access of a copy be aligned.
+suits : (n align : ℕ) → (n * align) % size_of (widest align) ≡ 0
+suits n align = by_eight (eqb (align % 8) 0) (eqb (align % 4) 0) (eqb (align % 2) 0) refl refl refl
+  where
+    whole : (w : ℕ) → align % w ≡ 0 → (n * align) % w ≡ 0
+    whole w is =
+        native.Nat.mul-mod n align w
+        ∙ ap (λ rest. (n % w * rest) % w) is
+        ∙ ap (λ m. m % w) (native.Nat.mul-zero (n % w))
+        ∙ native.Nat.zero-mod w
+
+    by_eight : (a b c : Bool)
+        → eqb (align % 8) 0 ≡ a
+        → eqb (align % 4) 0 ≡ b
+        → eqb (align % 2) 0 ≡ c
+        → (n * align) % size_of (cond a Bits64 (cond b Bits32 (cond c Bits16 Bits8))) ≡ 0
+    by_eight true _ _ is _ _ = whole 8 (grind_qf only is)
+    by_eight false true _ _ is _ = whole 4 (grind_qf only is)
+    by_eight false false true _ _ is = whole 2 (grind_qf only is)
+    by_eight false false false _ _ _ = omega
+
+mod _ (context : Context) (shapes : Shapes) (passing : Concrete → Passing)
+    (passes : PassesOnce context.declarations passing) where
+  -- A struct's type is that of its value.
+  own_is : {own : Concrete} {layout : Layout} {value : Value}
+      → IsKept context.declarations own layout value
+      → type_of value ≡ own
+  own_is it = ap type_of it.is_value
+
+  is_address : {ty : Ty} {value : Value} (id : ShapeId) (struct : IsStruct shapes context ty id)
+      → IsKept context.declarations struct.own struct.layout value
+      → 16 < shapes.size id
+      → passing (type_of value) ≡ by_address
+  is_address id struct it big =
+      ap passing (own_is it)
+      ∙ passes.structs struct.own struct.layout struct.shape
+          (struct.has_layout, struct.has_shape, omega only (struct.has_size, big))
+
   -- They leave no word on the stack.
-  pub takes_no_stack : (arguments : List Value) (index : ℕ)
-      → AreKnown AnyProvenance (get_elem? arguments)
+  pub takes_no_stack : (arguments : List Value) (types : List Ty) (index : ℕ)
+      → AreArguments context shapes arguments types
       → index + length arguments ≤ 8
       → (after_arguments (passings passing arguments) (after index)).stack ≡ 0
-  unfolding PassesWords
-  takes_no_stack [] _ _ _ = refl
-  takes_no_stack (first ∷ rest) index known few =
-      let (kind, is) = known 0 first refl in
+  takes_no_stack [] _ _ _ _ = refl
+  takes_no_stack (first ∷ arguments) (ty ∷ types) index are few =
       let less : ltb index 8 ≡ true = grind_qf only few in
-      rw (passes kind first is, less)
-        (takes_no_stack rest (index + 1) (λ local. known (suc local)) (omega only few))
+      let more = takes_no_stack arguments types (index + 1) are.1 (omega only few) in
+      elim are.0 [
+        | a_scalar kind _ is ↦ rw (passes.words kind first is, less) more
+        | a_large id _ struct it big _ ↦ rw (is_address id struct it big, less) more
+      ]
+  takes_no_stack (_ ∷ _) [] _ never _ = absurd never
 
-  mod _ (setting : Setting)
-      (is_little : setting.program.declarations.target.endianness ≡ little_endian)
-      (has_words : setting.program.declarations.target.pointer_size ≡ bits64)
-      (parameters : List Passing) (result : Passing) (start : Core)
-      (are_words : (r : ℕ) → r < 8 → read (word_register r) start < 2 ^ 64)
-      (Describes : Provenance → Type 0) (memory : Memory) (is_private : ℕ → Bool) where
-    abbrev signature : Signature
-    signature = record { parameters = parameters; result = result }
+-- ## What the convention gives
 
-    abbrev Has : List Value → ℕ → Type 0
-    Has arguments index =
-        HasArguments setting signature start (Encodes Describes memory) is_private
-          (passings passing arguments) arguments (after index)
+-- A byte of the caller's is the value's own, and as public as it says.
+stands_for : (Describes : Provenance → Type 0) (memory : Memory) (it : Byte) (actual : ℕ)
+    → Encodes Describes memory it actual
+    → IsByte it actual × IsOpen (IsPublic Describes memory) it
+stands_for _ _ uninit _ _ = (tt, tt)
+stands_for _ _ (byte _ _) _ it = it
 
-    peels : (first : Value) (rest : List Value) (index : ℕ) (kind : Scalar)
-        → IsA AnyProvenance kind first
-        → index < 8
+mod _ (setting : Setting) (environment : Environment) (shapes : Shapes)
+    (passing : Concrete → Passing) (passes : PassesOnce setting.program.declarations passing)
+    (is_little : setting.program.declarations.target.endianness ≡ little_endian)
+    (has_words : setting.program.declarations.target.pointer_size ≡ bits64)
+    (parameters : List Passing) (result : Passing) (start : Core)
+    (are_words : (r : ℕ) → r < 8 → read (word_register r) start < 2 ^ 64)
+    (Describes : Provenance → Type 0) (memory : Memory) (is_private : ℕ → Bool) (top : ℕ)
+    (ends_at : arguments_end setting (record { parameters = parameters; result = result }) start
+      ≡ top)
+    (is_near : end_of setting.stack < 2 ^ 47) where
+  abbrev declarations : Declarations
+  declarations = setting.program.declarations
+
+  abbrev context : Context
+  context = record { declarations = declarations; environment = environment }
+
+  abbrev signature : Signature
+  signature = record { parameters = parameters; result = result }
+
+  abbrev Stands : Encoding
+  Stands = Encodes Describes memory
+
+  abbrev Has : List Value → ℕ → Type 0
+  Has arguments index =
+      HasArguments setting signature start Stands is_private (passings passing arguments) arguments
+        (after index)
+
+  mod _ (first : Value) (rest : List Value) (index : ℕ) (small : index < 8) where
+    abbrev word : ℕ
+    word = read (word_register index) start
+
+    less : ltb index 8 ≡ true
+    less = grind_qf only small
+
+    -- Its slot is the register, and the next argument has the next one.
+    peels : (it : Passing)
+        → passing (type_of first) ≡ it
+        → after_argument it (after index) ≡ after (index + 1)
         → Has (first ∷ rest) index
-        → (read (word_register index) start ≡ word_of first)
-          × HasPublic (IsPublic Describes memory) first
+        → HasArgument setting signature start Stands is_private it first (after index)
           × Has rest (index + 1)
-    unfolding PassesWords
-    peels first rest index kind is small has =
-        (held_word setting.program.declarations is_little has_words Describes memory kind first word
-            is (are_words index small) here.0 here.1,
-          held_public setting.program.declarations is_little has_words Describes memory kind first
-            word is here.1,
-          others.1)
-      where
-        word : ℕ
-        word = read (word_register index) start
+    peels it is next has =
+        let Both : Passing → Taken → Type 0 = λ it taken.
+          HasArgument setting signature start Stands is_private it first (after index)
+          × HasArguments setting signature start Stands is_private (passings passing rest) rest
+              taken in
+        subst (Both it) next (subst (λ it. Both it (after_argument it (after index))) is has)
 
-        less : ltb index 8 ≡ true
-        less = grind_qf only small
+    in_slot : slot_word setting signature start (next_slot (after index)) ≡ word
+    in_slot =
+        ap (λ test. slot_word setting signature start (cond test (word_slot index) (stack_slot 0)))
+          less
 
-        Both : Passing → Taken → Type 0
-        Both it taken =
-            HasArgument setting signature start (Encodes Describes memory) is_private it first
-              (after index)
-            × HasArguments setting signature start (Encodes Describes memory) is_private
-                (passings passing rest) rest taken
+    one_taken : take_next (after index) ≡ after (index + 1)
+    one_taken =
+        ap (λ test. cond test (after (index + 1)) (record { words = index; stack = 1 })) less
 
-        others : Both in_word (after (index + 1))
-        others =
-            subst
-              (λ t. Both in_word (cond t (after (index + 1)) (record { words = index; stack = 1 })))
-              less
-              (subst (λ it. Both it (after_argument it (after index))) (passes kind first is) has)
-
-        here :
+  passed_as_word : (ty : Ty) (first : Value) (index : ℕ) (kind : Scalar)
+      → index < 8
+      → struct_of shapes ty ≡ none
+      → IsA AnyProvenance kind first
+      → HasArgument setting signature start Stands is_private in_word first (after index)
+      → IsPassed context shapes
+          (IsPublic Describes memory)
+          start is_private top ty first
+          (read (word_register index) start)
+  passed_as_word ty first index kind small no_struct is has =
+      let (is_wide, holds) =
+        subst
+          (λ word.
             (word ≡ widened (type_of first) word)
-            × Holds setting.program.declarations (Encodes Describes memory) first (word_bytes word)
-        here =
-            subst
-              (λ t.
-                let it =
-                  slot_word setting signature start (cond t (word_slot index) (stack_slot 0)) in
-                (it ≡ widened (type_of first) it)
-                × Holds setting.program.declarations (Encodes Describes memory) first
-                    (word_bytes it))
-              less others.0
+            × Holds declarations Stands first (word_bytes word))
+          (in_slot first [] index small) has in
+      let word = read (word_register index) start in
+      as_its_word kind no_struct is
+        (held_public declarations is_little has_words Describes memory kind first word is holds)
+        (held_word declarations is_little has_words Describes memory kind first word is
+          (are_words index small) is_wide holds)
 
-    pub in_registers : (arguments : List Value) (index : ℕ)
-        → AreKnown AnyProvenance (get_elem? arguments)
-        → index + length arguments ≤ 8
-        → Has arguments index
-        → (local : ℕ) (value : Value) → get_elem? arguments local ≡ some value
-        → (read (word_register (index + local)) start ≡ word_of value)
-          × HasPublic (IsPublic Describes memory) value
-    in_registers [] _ _ _ _ _ value never = absurd (none-ne-some value never)
-    in_registers (first ∷ rest) index known few has zero value found =
-        let is = known 0 first refl in
-        let it = peels first rest index is.0 is.1 (omega only few) has in
-        let same = some-injective first value found in
-        (ap (λ i. read (word_register i) start) omega ∙ it.0 ∙ ap word_of same,
-          subst (HasPublic (IsPublic Describes memory)) same it.1)
-    in_registers (first ∷ rest) index known few has (suc local) value found =
-        let is = known 0 first refl in
-        let it =
-          in_registers rest (index + 1) (λ i. known (suc i)) (omega only few)
-            (peels first rest index is.0 is.1 (omega only few) has).2 local value found in
-        (ap (λ i. read (word_register i) start) omega ∙ it.0, it.1)
+  passed_behind : (ty : Ty) (first : Value) (index : ℕ) (id : ShapeId)
+      → index < 8
+      → struct_of shapes ty ≡ some id
+      → (struct : IsStruct shapes context ty id)
+      → IsKept declarations struct.own struct.layout first
+      → shapes.size id % size_of (widest (shapes.align_of id)) ≡ 0
+      → HasArgument setting signature start Stands is_private by_address first (after index)
+      → IsPassed context shapes
+          (IsPublic Describes memory)
+          start is_private top ty first
+          (read (word_register index) start)
+  passed_behind ty first index id small is struct it whole has =
+      let word = read (word_register index) start in
+      let (caller, (n, suited), holds) =
+        subst
+          (λ word.
+            IsInCaller setting signature start Stands is_private
+              (place_for setting signature start (type_of first) word)
+            × IsAlignedFor setting signature start Stands is_private (type_of first) word
+            × Holds declarations Stands first (bytes_from word start.bytes))
+          (in_slot first [] index small) has in
+      let has_layout : layout_of declarations (type_of first) ≡ some struct.layout =
+        ap (λ own. layout_of declarations own) (ap type_of it.is_value) ∙ struct.has_layout in
+      let same : holds.layout ≡ struct.layout =
+        some-injective holds.layout struct.layout (sym holds.has_layout ∙ has_layout) in
+      let is_size : type_size declarations (type_of first) ≡ shapes.size id =
+        ap (λ (found : Option Layout). elim found as (λ _. ℕ) [ some it ↦ it.size | none ↦ 0 ])
+          has_layout
+        ∙ struct.has_size in
+      let is_align : type_align declarations (type_of first) ≡ shapes.align_of id =
+        ap (λ (found : Option Layout). elim found as (λ _. ℕ) [ some it ↦ it.align | none ↦ 1 ])
+          has_layout
+        ∙ struct.has_align in
+      let encodes : struct.layout.encode holds.nans first ≡ some holds.bytes =
+        ap (λ (layout : Layout). layout.encode holds.nans first) (sym same) ∙ holds.encodes in
+      let same_size : holds.layout.size ≡ shapes.size id =
+        ap (λ (layout : Layout). layout.size) same ∙ struct.has_size in
+      let each : (i : ℕ)
+          → i < shapes.size id
+          → IsByte (holds.bytes i) (start.bytes (word + i))
+            × IsOpen (IsPublic Describes memory) (holds.bytes i) =
+        λ i less.
+          stands_for Describes memory (holds.bytes i) (start.bytes (word + i))
+            (holds.each i (omega only (less, same_size))) in
+      let end = caller.is_above.1 in
+      behind_it id is struct it whole
+        (reveals (IsPublic Describes memory) declarations struct.own struct.layout struct.has_layout
+          holds.nans first holds.bytes encodes
+          λ i less. (each i (omega only (less, struct.has_size))).1)
+        holds.nans holds.bytes encodes
+        (ap (λ a. a % size_of (widest (shapes.align_of id)))
+            (suited ∙ ap (λ align. n * align) is_align)
+          ∙ suits n (shapes.align_of id))
+        (omega only (ends_at, caller.is_above.0)) (omega only (end, is_size, is_near))
+        (λ i less. caller.each (word + i) (grind_qf only (less, is_size))) λ i less. (each i less).0
 
--- ## The stores
-
-pub found_at : (list : List Value) (index : ℕ)
-    → index < length list
-    → (value : Value) × (get_elem? list index ≡ some value)
-found_at [] _ less = absurd (omega only less)
-found_at (first ∷ _) zero _ = (first, refl)
-found_at (_ ∷ rest) (suc index) less = found_at rest index (omega only less)
-
-pub found_within : (list : List Value) (index : ℕ) (value : Value)
-    → get_elem? list index ≡ some value
-    → index < length list
-found_within [] _ value never = absurd (none-ne-some value never)
-found_within (_ ∷ _) zero _ _ = omega
-found_within (_ ∷ rest) (suc index) value found =
-    let less = found_within rest index value found in omega only less
-
-kept_within : (declarations : Declarations) (list : List Value) (index : ℕ) (it : Kept)
-    → keeps declarations (get_elem? list) index ≡ some it
-    → index < length list
-kept_within declarations list index it is_kept =
-    let (value, is, _) = bind_found (get_elem? list index) (kept_of declarations) is_kept in
-    found_within list index value is
-
-pub found_or : (homes : List ℕ) (index home : ℕ)
-    → get_elem? homes index ≡ some home
-    → get_or homes index 0 ≡ home
-found_or [] _ home never = absurd (none-ne-some home never)
-found_or (first ∷ _) zero home is = some-injective first home is
-found_or (_ ∷ rest) (suc index) home is = found_or rest index home is
-
-mod _ {image : Image} {over : ℕ}
-    {is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47}
-    {Goal : ℕ → Core → Type 0} {start : Core} {homes : List ℕ} {size low top : ℕ}
-    (declarations : Declarations) (room : HasRoom homes size low top) (arguments : List Value)
-    (are_few : length arguments ≤ 8)
-    (have_homes : (local : ℕ)
-      → local < length arguments
-      → (home : ℕ) × (get_elem? homes local ≡ some home))
-    (are_words : (local : ℕ) (value : Value)
-      → get_elem? arguments local ≡ some value
-      → read (word_register local) start ≡ word_of value)
-    {Public : Provenance → Type 0} (known : AreKnown Public (get_elem? arguments)) where
-  pub stores_arguments :
-      (left index : ℕ) (rest : List Instruction) (kept : ℕ → Option Kept) {here : ℕ} {s : Core}
-      → index + left ≡ length arguments
-      → ((local : ℕ) → local < index → kept local ≡ keeps declarations (get_elem? arguments) local)
-      → ((r : ℕ) → r < 8 → read (word_register r) s ≡ read (word_register r) start)
-      → HasRest image over here (store_parameters homes index left ++ rest)
-      → InFrame homes start low top kept s
-      → ((there : ℕ) (last : Core)
-          → HasRest image over there rest
-          → InFrame homes start low top (keeps declarations (get_elem? arguments)) last
-          → Runs image (range low (top - low)) Goal there last)
-      → Runs image (range low (top - low)) Goal here s
-  stores_arguments zero index rest kept {here} {s} is_end stored _ has frame next =
-      next here s has (record {
-        has_sp = frame.has_sp;
-        has_homes = λ local it is_kept.
-            let less = kept_within declarations arguments local it is_kept in
-            frame.has_homes local it (stored local (omega only (less, is_end)) ∙ is_kept);
-        keeps_bytes = frame.keeps_bytes;
-        keeps_registers = frame.keeps_registers;
-        are_bytes = frame.are_bytes;
-      })
-  stores_arguments (suc left) index rest kept {here} {s} is_end stored same has frame next =
-      stores_home {is_low = is_low} room (word_register index) index (get_or homes index 0) is_home
-        (subst (λ n. n < 2 ^ 64) (sym in_place) (word_fits is.0 at.0 is.1)) has frame
-        λ last more now others.
-          stores_arguments left (index + 1) rest
-            (with_kept kept index (a_word (read (word_register index) s))) (omega only is_end)
-            (λ local less. by_local local (eqb local index) refl less)
-            (λ r small. others (word_register r) ∙ same r small) more now next
-    where
-      is_home : get_elem? homes index ≡ some (get_or homes index 0)
-      is_home =
-          let (home, found) = have_homes index (omega only is_end) in
-          found ∙ ap some (sym (found_or homes index home found))
-
-      at : (value : Value) × (get_elem? arguments index ≡ some value)
-      at = found_at arguments index (omega only is_end)
-
-      is : (kind : Scalar) × IsA Public kind at.0
-      is = known index at.0 at.1
-
-      in_place : read (word_register index) s ≡ word_of at.0
-      in_place = same index (omega only (is_end, are_few)) ∙ are_words index at.0 at.1
-
-      by_local : (local : ℕ) (test : Bool)
-          → eqb local index ≡ test
-          → local < index + 1
-          → cond test (some (a_word (read (word_register index) s))) (kept local)
-            ≡ keeps declarations (get_elem? arguments) local
-      by_local local true equal _ =
-          let is_same : index ≡ local = grind_qf only equal in
-          ap (λ n. some (a_word n)) in_place
-          ∙ sym (ap (λ found. bind found (kept_of declarations)) at.1 ∙ kept_word declarations is.1)
-          ∙ ap (keeps declarations (get_elem? arguments)) is_same
-      by_local local false differs less = stored local (grind_qf only (differs, less))
+  pub are_passed : (arguments : List Value) (types : List Ty) (index : ℕ)
+      → AreArguments context shapes arguments types
+      → index + length arguments ≤ 8
+      → Has arguments index
+      → ArePassed context shapes
+          (IsPublic Describes memory)
+          start is_private top index arguments types
+  are_passed [] [] _ _ _ _ = tt
+  are_passed (first ∷ rest) (ty ∷ types) index are few has =
+      let small : index < 8 = omega only few in
+      let onward = one_taken first rest index small in
+      elim are.0 [
+        | a_scalar kind no_struct is ↦
+            let (here, others) =
+              peels first rest index small in_word (passes.words kind first is) onward has in
+            (passed_as_word ty first index kind small no_struct is here,
+              are_passed rest types (index + 1) are.1 (omega only few) others)
+        | a_large id is struct it big whole ↦
+            let (here, others) =
+              peels first rest index small by_address
+                (is_address context shapes passing passes id struct it big) onward has in
+            (passed_behind ty first index id small is struct it whole here,
+              are_passed rest types (index + 1) are.1 (omega only few) others)
+      ]
+  are_passed [] (_ ∷ _) _ never _ _ = absurd never
+  are_passed (_ ∷ _) [] _ never _ _ = absurd never

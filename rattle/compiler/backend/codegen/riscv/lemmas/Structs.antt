@@ -9,7 +9,7 @@ from Rattle.mir.specs.Types.Rvalues.Rvalue use Rvalue as Mir-Rvalue
 from Rattle.mir.types use
     rvalue-Operand as Mir-Operand, rvalue-Rvalue as Mir-Rvalue-variants, ty-Ty as Mir-Ty
 from Rattle.riscv_assembler.specs.Instructions use
-    Bits16, Bits32, Bits64, Bits8, Load, Sp, Store, T0, Width
+    Bits16, Bits32, Bits64, Bits8, Load, Register, Sp, Store, T0, Width
 from Rattle.riscv_assembler.specs.Machine use size as size_of
 from Rattle.riscv_backend.specs.Emits use Emits
 from Rattle.riscv_backend.specs.Lemmas.Emits use both, known_code
@@ -66,27 +66,28 @@ few_steps Bits32 _ _ fits = omega only fits
 few_steps Bits64 _ _ fits = omega only fits
 
 -- One more step
-pub step_more : (w : Width) (from to index at into : ℕ) {a b c d : Bytes}
+pub step_more : (base : Register) (w : Width) (from to index at into : ℕ) {a b c d : Bytes}
     → at ≡ from + index * size_of w
     → into ≡ to + index * size_of w
-    → Emits a (some (copy_steps w from 0 to 0 index)) b
-    → Emits b (some [ Load T0 false w Sp at ]) c
+    → Emits a (some (copy_steps base w from 0 to 0 index)) b
+    → Emits b (some [ Load T0 false w base at ]) c
     → Emits c (some [ Store w T0 Sp into ]) d
-    → Emits a (some (copy_steps w from 0 to 0 (suc index))) d
-step_more w from to index at into is_at is_into before first second = both before (
+    → Emits a (some (copy_steps base w from 0 to 0 (suc index))) d
+step_more base w from to index at into is_at is_into before first second = both before (
     subst
-      (λ x. Emits _ (some [ Load T0 false w Sp x, Store w T0 Sp (to + (0 + index * size_of w)) ]) _)
+      (λ x.
+        Emits _ (some [ Load T0 false w base x, Store w T0 Sp (to + (0 + index * size_of w)) ]) _)
       {x = at} {y = from + (0 + index * size_of w)} (omega only is_at)
-      (subst (λ x. Emits _ (some [ Load T0 false w Sp at, Store w T0 Sp x ]) _) {x = into}
+      (subst (λ x. Emits _ (some [ Load T0 false w base at, Store w T0 Sp x ]) _) {x = into}
         {y = to + (0 + index * size_of w)} (omega only is_into) (both first second)))
 
 steps_moved : (w : Width) (from from_at to to_at first into count : ℕ)
     → first ≡ from + from_at
     → into ≡ to + to_at
-    → copy_steps w first 0 into 0 count ≡ copy_steps w from from_at to to_at count
+    → copy_steps Sp w first 0 into 0 count ≡ copy_steps Sp w from from_at to to_at count
 steps_moved _ _ _ _ _ _ _ zero _ _ = refl
 steps_moved w from from_at to to_at first into (suc count) is_first is_into =
-    ap₂ (λ x y. copy_steps w first 0 into 0 count ++ [ Load T0 false w Sp x, Store w T0 Sp y ])
+    ap₂ (λ x y. copy_steps Sp w first 0 into 0 count ++ [ Load T0 false w Sp x, Store w T0 Sp y ])
       {x = first + (0 + count * size_of w)} {y = from + (from_at + count * size_of w)}
       (omega only is_first) (omega only is_into)
     ∙ ap
@@ -106,7 +107,7 @@ pub copied :
     → shapes.size id % size_of (widest (shapes.align_of id)) ≡ 0
     → Emits a
         (some (
-          copy_steps
+          copy_steps Sp
             (widest (shapes.align_of id))
             first 0 into 0
             (shapes.size id / size_of (widest (shapes.align_of id)))))

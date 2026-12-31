@@ -1,0 +1,214 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A value is as public as its bytes: every pointer in it has some.
+
+from Prim use grind_qf, omega
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.riscv_refinement.specs.Lemmas.Encodings use digits_are
+from Rattle.riscv_refinement.specs.Lemmas.Fields use not_restricted
+from Rattle.riscv_refinement.specs.Lemmas.Values use HasPublic, HavePublic, IsOpen
+from RattleIeee.Float use Format
+from RattleLanguage.Bytes use Bytes, from_list, in_range, number_bytes, overwrite
+from RattleLanguage.Layout use layout_of, layout_within, scalar_layout
+from RattleLanguage.Layout.Scalars use
+    Layout, bool_layout, float_layout, int_layout, is_byte, maybe_nan_layout, maybe_uninit_layout,
+    pointer_layout, unit_layout
+from RattleLanguage.Layout.Shapes use
+    Field, Shape, aggregate_layout, encode_fields, encode_variant, field_range, is_number,
+    tag_of_variant, with_tag
+from RattleLanguage.Options use all, only_if
+from RattleLanguage.Proofs.Bytes use overwrite_outside
+from RattleLanguage.Proofs.EveryLayout use Closed, of_every_layout
+from RattleLanguage.Proofs.Layout use
+    Apart, Covered, GoodShape, OfFields, covered_outside, has_bytes, same_type_found, shape_is_good
+from RattleLanguage.Proofs.Options use All, all_at, bind_found, only_if_found
+from RattleLanguage.Proofs.Usable.Checks use is_recognized
+from RattleLanguage.Proofs.Usable.Layouts use is_proper_within
+from RattleLanguage.Syntax use IntTy, Ty
+from RattleLanguage.Target use Endianness, Target, big_endian, little_endian, word_bytes
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use
+    Byte, Provenance, Value, Values, aggregate, any_bytes, bool, float, int, maybe_nan, next_value,
+    no_provenance, no_values, ptr
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (Public : Provenance → Type 0) where
+  abbrev pub Reveals : Layout → Type 0
+  Reveals layout =
+      (nans : ℕ) (value : Value) (its : Bytes)
+      → layout.encode nans value ≡ some its
+      → ((i : ℕ) → i < layout.size → IsOpen Public (its i))
+      → HasPublic Public value
+
+  number_reveals : (order : Endianness) (size n : ℕ) (it : Provenance)
+      → 0 < size
+      → ((i : ℕ) → i < size → IsOpen Public (number_bytes order size n it i))
+      → Public it
+  number_reveals little_endian _ n it some_are are =
+      subst (IsOpen Public) (digits_are n it 0) (are 0 some_are)
+  number_reveals big_endian size n it some_are are =
+      subst (IsOpen Public) (digits_are n it (size - 1 - 0)) (are 0 some_are)
+
+  list_reveals : (list : List Byte)
+      → ((i : ℕ) → i < length list → IsOpen Public (from_list list i))
+      → All (IsOpen Public) list
+  list_reveals [] _ = tt
+  list_reveals (_ ∷ rest) are =
+      (are 0 omega, list_reveals rest λ i less. are (suc i) (omega only less))
+
+  fields_reveal : (target : Target) (nans : ℕ) (fields : List Field) (values : Values) (its : Bytes)
+      → OfFields Reveals fields
+      → Apart target fields
+      → encode_fields nans fields values ≡ some its
+      → ((i : ℕ) → Covered target fields i → IsOpen Public (its i))
+      → HavePublic Public values
+  fields_reveal _ _ _ no_values _ _ _ _ _ = tt
+  fields_reveal target nans (field ∷ fields) (next_value value values) its each apart found are =
+      let (first, is_first, more) =
+        bind_found (field.layout.encode (nans / 256 ^ field.offset) value) _ found in
+      let (rest, is_rest, last) = bind_found (encode_fields nans fields values) _ more in
+      let same = some-injective (overwrite (field_range field) first rest) its last in
+      (each.0 (nans / 256 ^ field.offset) value first is_first λ i less.
+          let is_in : in_range (field_range field) (field.offset + i) ≡ true = grind_qf only less in
+          subst (IsOpen Public)
+            (sym (ap (λ (its : Bytes). its (field.offset + i)) same)
+              ∙ ap
+                  (λ test. elim test as (λ _. Byte) [
+                    | true ↦ first (field.offset + i - field.offset)
+                    | false ↦ rest (field.offset + i)
+                  ])
+                  is_in
+              ∙ ap first {x = field.offset + i - field.offset} {y = i} omega)
+            (are (field.offset + i) (inl is_in)),
+        fields_reveal target nans fields values rest each.1 apart.1 is_rest λ i covered.
+          subst (IsOpen Public)
+            (sym (ap (λ (its : Bytes). its i) same)
+              ∙ ap
+                  (λ test. elim test as (λ _. Byte) [
+                    | true ↦ first (i - field.offset)
+                    | false ↦ rest i
+                  ])
+                  (apart.0 i covered))
+            (are i (inr covered)))
+  fields_reveal _ _ [] (next_value _ _) its _ _ never _ = absurd (none-ne-some its never)
+
+  pointer_reveals : (target : Target) (lowest : ℕ) → Reveals (pointer_layout target lowest)
+  pointer_reveals target lowest _ (ptr p) its found are =
+      let size = word_bytes target in
+      let it =
+        only_if_found (leb lowest p.address && ltb p.address (256 ^ size))
+          (number_bytes target.endianness size p.address p.provenance) found in
+      number_reveals target.endianness size p.address p.provenance
+        (has_bytes target target.pointer_size).0
+        (subst (λ (its : Bytes). (i : ℕ) → i < size → IsOpen Public (its i)) (sym it.1) are)
+  pointer_reveals _ _ _ _ its never _ = absurd (none-ne-some its never)
+
+  -- These hold no pointer.
+  unit_reveals : Reveals unit_layout
+  unit_reveals _ Value.unit _ _ _ = tt
+  unit_reveals _ _ its never _ = absurd (none-ne-some its never)
+
+  bool_reveals : (target : Target) → Reveals (bool_layout target)
+  bool_reveals _ _ (bool _) _ _ _ = tt
+  bool_reveals _ _ _ its never _ = absurd (none-ne-some its never)
+
+  int_reveals : (target : Target) (own : IntTy) → Reveals (int_layout target own)
+  int_reveals _ _ _ (int _ _) _ _ _ = tt
+  int_reveals _ _ _ _ its never _ = absurd (none-ne-some its never)
+
+  float_reveals : (target : Target) (format : Format) → Reveals (float_layout target format)
+  float_reveals _ _ _ (float _ _) _ _ _ = tt
+  float_reveals _ _ _ _ its never _ = absurd (none-ne-some its never)
+
+  maybe_nan_reveals : (target : Target) (format : Format) → Reveals (maybe_nan_layout target format)
+  maybe_nan_reveals _ _ _ (maybe_nan _ _) _ _ _ = tt
+  maybe_nan_reveals _ _ _ _ its never _ = absurd (none-ne-some its never)
+
+  scalar_reveals : (target : Target) (ty : Ty) → elim (scalar_layout target ty) as (λ _. Type 0) [
+    | some layout ↦ Reveals layout
+    | none ↦ Unit
+  ]
+  scalar_reveals _ Ty.unit = unit_reveals
+  scalar_reveals target Ty.bool = bool_reveals target
+  scalar_reveals target (Ty.int own) = int_reveals target own
+  scalar_reveals target (Ty.float format) = float_reveals target format
+  scalar_reveals target (Ty.maybe_nan format) = maybe_nan_reveals target format
+  scalar_reveals target Ty.raw_pointer = pointer_reveals target 0
+  scalar_reveals target Ty.non_null = pointer_reveals target 1
+  scalar_reveals _ _ = tt
+
+  uninit_reveals :
+      (target : Target) (ty : Concrete) (inner : Layout) → Reveals (maybe_uninit_layout ty inner)
+  uninit_reveals target ty inner _ (any_bytes own list) its found are =
+      let (_, sized) =
+        same_type_found target own ty
+          (only_if (eqb (length list) inner.size && all is_byte list) (from_list list)) its found in
+      let (passes, same) =
+        only_if_found (eqb (length list) inner.size && all is_byte list) (from_list list) sized in
+      let is_size : length list ≡ inner.size = grind_qf only passes in
+      list_reveals list λ i less.
+        subst (IsOpen Public) (sym (ap (λ (its : Bytes). its i) same))
+          (are i (omega only (less, is_size)))
+  uninit_reveals _ _ _ _ _ its never _ = absurd (none-ne-some its never)
+
+  shape_reveals : (target : Target) (ty : Concrete) (shape : Shape)
+      → GoodShape target shape
+      → All (OfFields Reveals) shape.variants
+      → Reveals (aggregate_layout target ty shape)
+  shape_reveals target ty shape good each nans (aggregate own variant values) its found are =
+      let (_, encoded) =
+        same_type_found target own ty (encode_variant target ty shape nans variant values) its
+          found in
+      let (fields, has_fields, more) = bind_found (get_elem? shape.variants variant) _ encoded in
+      let (plain, is_plain, last) = bind_found (encode_fields nans fields values) _ more in
+      let this = good.variant variant fields has_fields in
+      fields_reveal target nans fields values plain
+        (all_at _ shape.variants variant fields each has_fields) this.apart is_plain
+        λ i covered.
+          subst (IsOpen Public)
+            (by_tag fields plain (tag_of_variant shape variant) this.recognized last i covered)
+            (are i (this.inside i covered))
+    where
+      by_tag : (fields : List Field) (plain : Bytes) (tag : Option ℕ)
+          → is_recognized shape variant fields tag ≡ true
+          → with_tag target ty shape variant plain tag ≡ some its
+          → (i : ℕ) → Covered target fields i
+          → its i ≡ plain i
+      by_tag fields plain (some n) recognized same i covered =
+          let number = number_bytes target.endianness shape.tag.size n no_provenance in
+          sym (
+            ap (λ (its : Bytes). its i)
+              (some-injective (overwrite shape.tag number plain) its same))
+          ∙ overwrite_outside shape.tag number plain i
+              (covered_outside target shape.tag fields i (grind_qf only recognized) covered)
+      by_tag fields plain none _ same i _ = sym (
+          ap (λ (its : Bytes). its i)
+            (only_if_found (is_number variant shape.untagged) plain same).1)
+  shape_reveals _ _ _ _ _ _ _ its never _ = absurd (none-ne-some its never)
+
+  reveals_closed : (declarations : Declarations) → Closed declarations Reveals
+  reveals_closed declarations = record {
+    of_scalar = scalar_reveals declarations.target;
+    of_maybe_uninit = λ ty inner _. uninit_reveals declarations.target ty inner;
+    of_shape = λ depth ty shape each found _.
+        let (good, fields) =
+          shape_is_good Reveals declarations (layout_within declarations depth) each
+            (is_proper_within declarations depth) ty shape found in
+        shape_reveals declarations.target ty shape good fields;
+    of_restricted = λ _ _ bounds plain _ _ reveals nans value its found.
+        reveals nans value its
+          (not_restricted declarations (some bounds) plain nans value its found).1;
+    with_niche = λ _ _ reveals. reveals;
+  }
+
+  pub reveals : (declarations : Declarations) (ty : Concrete) (layout : Layout)
+      → layout_of declarations ty ≡ some layout
+      → Reveals layout
+  reveals declarations = of_every_layout declarations Reveals (reveals_closed declarations)

@@ -9,8 +9,10 @@ pub mod Encodings
 pub mod Fields
 pub mod Functions
 pub mod Kinds
+pub mod Nans
 pub mod Operators
 pub mod Placements
+pub mod Parameters
 pub mod Places
 pub mod Published
 pub mod Homes
@@ -18,6 +20,7 @@ pub mod Jumps
 pub mod Ranks
 pub mod Packing
 pub mod Results
+pub mod Reveals
 pub mod Returns
 pub mod Reversing
 pub mod Runs

@@ -20,10 +20,11 @@ from Rattle.riscv_refinement.specs.Lemmas.Contents use
 from Rattle.riscv_refinement.specs.Lemmas.Copies use copies, kept_twice, width_positive
 from Rattle.riscv_refinement.specs.Lemmas.Fields use
     Fits, IsField, IsWhole, field_bytes, first_encoded, good_fields, is_aggregate, taken_apart
+from Rattle.riscv_refinement.specs.Lemmas.Nans use UsesOwn, joined
 from Rattle.riscv_refinement.specs.Lemmas.Places use AreTyped
 from Rattle.riscv_refinement.specs.Lemmas.Runs use
-    HasHome, HasRest, HasRoom, InFrame, IsByte, Kept, Runs, loads_part, next_of, some_bytes,
-    stores_part, with_kept
+    HasHome, HasRest, HasRoom, InFrame, IsByte, Kept, Runs, a_struct, closes, loads_part, next_of,
+    opens, some_bytes, stores_part, with_kept
 from Rattle.riscv_refinement.specs.Lemmas.Trees use is_a
 from Rattle.riscv_refinement.specs.Lemmas.Values use
     AnyProvenance, CanCarry, HasPublic, HavePublic, IsA, carried, constant_word, is_bool, is_int,
@@ -37,7 +38,7 @@ from RattleLanguage.Layout use layout_of
 from RattleLanguage.Layout.Scalars use Layout
 from RattleLanguage.Layout.Shapes use Field, encode_fields, field_range
 from RattleLanguage.Options use bind, is_some, only_if, traverse
-from RattleLanguage.Proofs.Layout use Covered, OfFields, layout_sound
+from RattleLanguage.Proofs.Layout use Apart, Covered, OfFields, layout_sound
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLanguage.Syntax use Local, Operand, Ty, constant, copy
 from RattleLanguage.Target use bits64, little_endian
@@ -134,10 +135,9 @@ pub record IsKept (declarations : Declarations) (own : Concrete) (layout : Layou
     : Type 0 where
   pub variant : ℕ
   pub values : Values
-  pub its : Bytes
   pub is_value : value ≡ aggregate own variant values
-  pub encodes : layout.encode 0 value ≡ some its
-  pub kept : kept_of declarations value ≡ some (some_bytes layout.size its)
+  pub kept :
+      kept_of declarations value ≡ some (a_struct layout.size λ nans. layout.encode nans value)
 
 pub struct_kept :
     (context : Context) (shapes : Shapes) (ty : Ty) (id : ShapeId)
@@ -152,47 +152,66 @@ struct_kept context shapes ty id struct value right =
     record {
       variant = it.variant;
       values = it.values;
-      its = its;
       is_value = it.is_value;
-      encodes = encodes;
       kept =
           ap (kept_of context.declarations) it.is_value
           ∙ ap
-              (λ found. bind found λ (layout : Layout).
-                bind (layout.encode 0 (aggregate struct.own it.variant it.values))
-                  λ its. some (some_bytes layout.size its))
+              (λ found. bind found λ (layout : Layout). some (
+                a_struct layout.size
+                  λ nans. layout.encode nans (aggregate struct.own it.variant it.values)))
               struct.has_layout
-          ∙ ap (λ found. bind found λ its. some (some_bytes struct.layout.size its))
-              (ap (struct.layout.encode 0) (sym it.is_value) ∙ encodes);
+          ∙ ap (λ value. some (a_struct struct.layout.size λ nans. struct.layout.encode nans value))
+              (sym it.is_value);
     }
 
--- A struct has the same bytes in a field as in its own home.
-same_bytes :
+-- A struct has the same layout in a field as alone.
+same_layout :
     (declarations : Declarations) (own : Concrete) (layout field : Layout) (value : Value)
-    (it : IsKept declarations own layout value) (nans : ℕ) (first : Bytes)
+    (it : IsKept declarations own layout value) (nans : ℕ) (its : Bytes)
     → layout_of declarations own ≡ some layout
     → IsWhole declarations field
-    → nans ≡ 0
-    → field.encode nans value ≡ some first
-    → (field.size ≡ layout.size) × (it.its ≡ first)
-same_bytes declarations own layout field value it nans first has_layout whole no_nans is_first =
-    let same : field ≡ layout = some-injective field layout (
+    → field.encode nans value ≡ some its
+    → field ≡ layout
+same_layout declarations own layout field value it nans its has_layout whole encodes =
+    some-injective field layout (
       sym (
-        whole nans own it.variant it.values first
-          (ap (field.encode nans) (sym it.is_value) ∙ is_first))
-      ∙ has_layout) in
-    (ap (λ (layout : Layout). layout.size) same,
-      some-injective it.its first (
-        sym it.encodes
-        ∙ ap (λ (layout : Layout). layout.encode 0 value) (sym same)
-        ∙ ap (λ nans. field.encode nans value) (sym no_nans)
-        ∙ is_first))
+        whole nans own it.variant it.values its
+          (ap (field.encode nans) (sym it.is_value) ∙ encodes))
+      ∙ has_layout)
+
+-- The order of two homes doesn't matter.
+swapped : (kept : ℕ → Option Kept) (first second : ℕ) (one two : Kept)
+    → eqb first second ≡ false
+    → with_kept (with_kept kept first one) second two
+      ≡ with_kept (with_kept kept second two) first one
+swapped kept first second one two apart =
+    λ j local. either local (eqb local first) (eqb local second) refl refl j
+  where
+    either : (local : ℕ) (is_first is_second : Bool)
+        → eqb local first ≡ is_first
+        → eqb local second ≡ is_second
+        → cond is_second (some two) (cond is_first (some one) (kept local))
+          ≡ cond is_first (some one) (cond is_second (some two) (kept local))
+    either _ true true one_is two_is = absurd (grind_qf only (apart, one_is, two_is))
+    either _ true false _ _ = refl
+    either _ false _ _ _ = refl
+
+unchanged : (kept : ℕ → Option Kept) (local : ℕ) (it : Kept)
+    → kept local ≡ some it
+    → with_kept kept local it ≡ kept
+unchanged kept local it is = λ j other. either other (eqb other local) refl j
+  where
+    either : (other : ℕ) (test : Bool)
+        → eqb other local ≡ test
+        → cond test (some it) (kept other) ≡ kept other
+    either other true same = sym is ∙ ap kept {x = local} {y = other} (grind_qf only same)
+    either _ false _ = refl
 
 abbrev type_or : Concrete → Value → Concrete
 type_or _ (aggregate own _ _) = own
 type_or otherwise _ = otherwise
 
-all_written : (size : ℕ) (part : Bytes) (i : ℕ)
+pub all_written : (size : ℕ) (part : Bytes) (i : ℕ)
     → i < size
     → overwrite (range 0 size) part (λ _. uninit) i ≡ part i
 all_written size part i less =
@@ -283,7 +302,7 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
           → value_of context locals source ≡ some value
           → operand_scalar types source ≡ some kind
           → has_code (some kind) && eqb (at % moved_bytes kind) 0 ≡ true
-          → field.layout.encode (0 / 256 ^ field.offset) value ≡ some first
+          → field.layout.encode 0 value ≡ some first
           → overwrite (field_range field) first tail ≡ bytes
           → load_operand types homes T0 source ≡ some load
           → HasRest image over here (load ++ (Store (width_of kind) T0 Sp (home + at) ∷ rest))
@@ -313,7 +332,7 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
           fits :
               (field.layout.size ≡ (layout_for context.declarations kind).size)
               × ((layout_for context.declarations kind).encode 0 value ≡ some first)
-          fits = fit (0 / 256 ^ field.offset) kind value first (as_any has_kind.0) is_first
+          fits = fit 0 kind value first (as_any has_kind.0) is_first
 
           is_size : field.layout.size ≡ moved_bytes kind
           is_size = fits.0 ∙ has_size context.declarations kind has_words has_kind.1
@@ -376,27 +395,29 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
                           value first (low + (home + at)) loaded.bytes has_kind.1
                           (as_any has_kind.0) fits.1 i less)))
                     has_store still
-                    λ after more kept.
+                    λ after more kept _.
                       next (there + 4) after more (subst (λ them. Frame them after) together kept)
 
       -- A struct's copy between two homes
       pub runs_copy :
-          (id : ShapeId) (source from_at to_at size_from : ℕ) (its part old : Bytes)
-          (code rest : List Instruction) {here : ℕ} {s : Core}
+          (id : ShapeId) (source from_at to_at size_from : ℕ) (encode : (nans : ℕ) → Option Bytes)
+          (old : Bytes) (code rest : List Instruction) {here : ℕ} {s : Core}
           → copy_from shapes types homes id source target from_at home to_at ≡ some code
-          → keeps context.declarations locals source ≡ some (some_bytes size_from its)
+          → keeps context.declarations locals source ≡ some (a_struct size_from encode)
           → (0 < shapes.size id → from_at + shapes.size id ≤ size_from)
           → (0 < shapes.size id → to_at + shapes.size id ≤ count)
-          → ((i : ℕ) → i < shapes.size id → its (from_at + i) ≡ part i)
           → HasRest image over here (code ++ rest)
           → Frame (Filled old) s
-          → ((there : ℕ) (after : Core)
+          → ((there : ℕ) (after : Core) (nans : ℕ) (its : Bytes)
+              → encode nans ≡ some its
               → HasRest image over there rest
-              → Frame (Filled (overwrite (range to_at (shapes.size id)) part old)) after
+              → Frame
+                  (Filled (overwrite (range to_at (shapes.size id)) (λ i. its (from_at + i)) old))
+                  after
               → Goes there after)
           → Goes here s
-      runs_copy id source from_at to_at size_from its part old code rest {here} {s} is_code is_kept
-            from_inside to_inside same has frame next =
+      runs_copy id source from_at to_at size_from encode old code rest {here} {s} is_code is_kept
+            from_inside to_inside has frame next =
           by_test (eqb source target) refl is_code
         where
           w : Width
@@ -412,6 +433,15 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
               let one = width_positive w in
               let more : suc steps * size_of w ≡ steps * size_of w + size_of w = grind_qf in
               omega only (one, more, whole)
+
+          known : ℕ → Option Kept
+          known = keeps context.declarations locals
+
+          still_kept : (bytes : Bytes)
+              → eqb source target ≡ false
+              → Filled bytes source ≡ some (a_struct size_from encode)
+          still_kept bytes apart =
+              ap (λ test. cond test (some (some_bytes count bytes)) (known source)) apart ∙ is_kept
 
           by_test : (test : Bool)
               → eqb source target ≡ test
@@ -431,21 +461,39 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
                   (eqb (from_at % size_of w) 0
                     && eqb (to_at % size_of w) 0
                     && eqb (shapes.size id % size_of w) 0)
-                  (copy_steps w from from_at home to_at steps) last in
+                  (copy_steps Sp w from from_at home to_at steps) last in
               let whole : steps * size_of w ≡ shapes.size id =
                 let split = native.Nat.div-add-mod' (shapes.size id) (size_of w) in
                 let none_left : shapes.size id % size_of w ≡ 0 = grind_qf only passes in
                 omega only (split, none_left) in
-              copies {is_low = is_low} {Goal = Goal} room (keeps context.declarations locals) target
+              let (nans, its, encodes, opened) =
+                opens source size_from encode (still_kept old apart) frame in
+              let bytes_from = some_bytes size_from its in
+              let part : Bytes = λ i. its (from_at + i) in
+              let itself : with_kept known source bytes_from source ≡ some bytes_from =
+                let same : eqb source source ≡ true = grind_qf in
+                ap (λ test. cond test (some bytes_from) (known source)) same in
+              copies {is_low = is_low} {Goal = Goal} room (with_kept known source bytes_from) target
                 home count is_home w source from size_from from_at to_at its part old steps rest
-                is_from is_kept apart (grind_qf only passes) (grind_qf only passes)
+                is_from itself apart (grind_qf only passes) (grind_qf only passes)
                 (λ some_are. omega only (from_inside (is_positive steps some_are whole), whole))
                 (λ some_are. omega only (to_inside (is_positive steps some_are whole), whole))
-                (λ i less. same i (omega only (less, whole)))
-                (subst (λ them. HasRest image over here (them ++ rest)) (sym is_steps) has) frame
-                λ there after more filled. next there after more (
-                  subst (λ n. Frame (Filled (overwrite (range to_at n) part old)) after) whole
-                    filled)
+                (λ _ _. refl)
+                (subst (λ them. HasRest image over here (them ++ rest)) (sym is_steps) has)
+                (subst (λ them. Frame them s)
+                  (sym (swapped known source target bytes_from (some_bytes count old) apart))
+                  opened)
+                λ there after more filled.
+                  let new = overwrite (range to_at (steps * size_of w)) part old in
+                  next there after nans its encodes more (
+                    subst (λ n. Frame (Filled (overwrite (range to_at n) part old)) after) whole
+                      (subst (λ them. Frame them after)
+                        (unchanged (Filled new) source (a_struct size_from encode)
+                          (still_kept new apart))
+                        (closes source size_from its nans encode encodes (
+                          subst (λ them. Frame them after)
+                            (swapped known source target bytes_from (some_bytes count new) apart)
+                            filled))))
 
       -- Only the bytes inside the target matter.
       pub settled : (old new : Bytes) {s : Core}
@@ -492,24 +540,24 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
       -- Loads an operand and stores it in its field, or copies it there.
       fills_field :
           ((ty : Ty) (id : ShapeId) → struct_of shapes ty ≡ some id → IsStruct shapes context ty id)
-          → (source : Operand) (field : Field) (value : Value) (at : ℕ) (first tail bytes : Bytes)
+          → (source : Operand) (field : Field) (value : Value) (at : ℕ) (first tail : Bytes)
             (code rest : List Instruction) {here : ℕ} {s : Core}
           → IsField context.declarations field.layout
           → ((i : ℕ) → in_range (field_range field) i ≡ true → i < count)
           → field.offset ≡ at
           → value_of context locals source ≡ some value
-          → field.layout.encode (0 / 256 ^ field.offset) value ≡ some first
-          → overwrite (field_range field) first tail ≡ bytes
+          → field.layout.encode 0 value ≡ some first
           → code_field shapes types homes target home at source ≡ some code
           → HasRest image over here (code ++ rest)
           → Frame (Filled tail) s
-          → ((there : ℕ) (after : Core)
+          → ((there : ℕ) (after : Core) (nans : ℕ) (its : Bytes)
+              → field.layout.encode nans value ≡ some its
               → HasRest image over there rest
-              → Frame (Filled bytes) after
+              → Frame (Filled (overwrite (field_range field) its tail)) after
               → Goes there after)
           → Goes here s
-      fills_field structs source field value at first tail bytes code rest {here} {s} is_field
-            inside is_offset is_value is_first joined is_code has frame next =
+      fills_field structs source field value at first tail code rest {here} {s} is_field inside
+            is_offset is_value is_first is_code has frame next =
           by_source source is_value is_code
         where
           scalar : (source : Operand)
@@ -530,16 +578,17 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
               let (passes, same_kind) =
                 only_if_found (has_code (some own) && eqb (at % moved_bytes own) 0) own d in
               let store = Store (width_of kind) T0 Sp (home + at) in
-              fills_one source field value at kind first tail bytes load rest is_field.0 inside
-                is_offset is_value (is_own ∙ ap some same_kind)
+              fills_one source field value at kind first tail
+                (overwrite (field_range field) first tail) load rest is_field.0 inside is_offset
+                is_value (is_own ∙ ap some same_kind)
                 (subst (λ kind. has_code (some kind) && eqb (at % moved_bytes kind) 0 ≡ true)
                   same_kind passes)
-                is_first joined is_load
+                is_first refl is_load
                 (subst (λ them. HasRest image over here them)
                   (ap (λ them. them ++ rest) (sym (some-injective (load ++ [ store ]) code last))
                     ∙ append_assoc load [ store ] rest)
                   has)
-                frame next
+                frame λ there after. next there after 0 first is_first
 
           by_struct : (local : Local) (found : Option ShapeId)
               → struct_at shapes types homes local ≡ found
@@ -559,12 +608,13 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
               let it = struct_kept context shapes ty id struct value (
                 subst (λ ty. has_type context value ty ≡ true)
                   (some-injective other ty (sym is_other ∙ is_ty)) right) in
-              let (same_size, same) =
-                same_bytes context.declarations struct.own struct.layout field.layout value it
-                  (0 / 256 ^ field.offset) first struct.has_layout is_field.1
-                  (native.Nat.zero-div (256 ^ field.offset)) is_first in
-              let is_size : field.layout.size ≡ shapes.size id = same_size ∙ struct.has_size in
-              runs_copy id local 0 at struct.layout.size it.its first tail code rest is_code
+              let same =
+                same_layout context.declarations struct.own struct.layout field.layout value it 0
+                  first struct.has_layout is_field.1 is_first in
+              let is_size : field.layout.size ≡ shapes.size id =
+                ap (λ (layout : Layout). layout.size) same ∙ struct.has_size in
+              runs_copy id local 0 at struct.layout.size (λ nans. struct.layout.encode nans value)
+                tail code rest is_code
                 (ap (λ found. bind found (kept_of context.declarations)) is_value ∙ it.kept)
                 (λ _. omega only struct.has_size)
                 (λ positive.
@@ -572,14 +622,16 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
                     inside (field.offset + (shapes.size id - 1))
                       (grind_qf only (is_size, positive)) in
                   omega only (last, is_offset, positive))
-                (λ i _. ap it.its {x = 0 + i} {y = i} omega ∙ ap (λ (bytes : Bytes). bytes i) same)
                 has frame
-                λ there after more filled. next there after more (
-                  subst (λ them. Frame (Filled them) after)
-                    (ap₂ (λ start size. overwrite (range start size) first tail) (sym is_offset)
-                        (sym is_size)
-                      ∙ joined)
-                    filled)
+                λ there after nans its encodes more filled.
+                  next there after nans its
+                    (ap (λ (layout : Layout). layout.encode nans value) same ∙ encodes) more
+                    (subst (λ them. Frame (Filled them) after)
+                      (ap (λ part. overwrite (range at (shapes.size id)) part tail)
+                          (λ j i. ap its {x = 0 + i} {y = i} omega j)
+                        ∙ ap₂ (λ start size. overwrite (range start size) its tail) (sym is_offset)
+                            (sym is_size))
+                      filled)
 
           by_source : (source : Operand)
               → value_of context locals source ≡ some value
@@ -598,28 +650,32 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
               → offset (index + i) ≡ some at
               → field.offset ≡ at)
           → OfFields (IsField context.declarations) fields
+          → OfFields UsesOwn fields
+          → Apart context.declarations.target fields
           → ((i : ℕ) → Covered context.declarations.target fields i → i < count)
           → traverse (value_of context locals) sources ≡ some values
           → encode_fields 0 fields (to_values values) ≡ some bytes
           → code_fields shapes types homes target home offset index sources ≡ some code
           → HasRest image over here (code ++ rest)
           → Frame (Filled λ _. uninit) s
-          → ((there : ℕ) (after : Core)
+          → ((there : ℕ) (after : Core) (nans : ℕ) (its : Bytes)
+              → encode_fields nans fields (to_values values) ≡ some its
               → HasRest image over there rest
-              → Frame (Filled bytes) after
+              → Frame (Filled its) after
               → Goes there after)
           → Goes here s
-      fills _ [] _ fields values bytes code rest {here} {s} _ _ _ are_values encodes is_code has
+      fills _ [] _ fields values bytes code rest {here} {s} _ _ _ _ _ are_values encodes is_code has
             frame next =
           let none_left = nothing_left fields bytes (
             ap (λ them. encode_fields 0 fields (to_values them))
               (some-injective {A = List Value} [] values are_values)
             ∙ encodes) in
-          next here s
+          next here s 0 bytes encodes
             (subst (λ them. HasRest image over here (them ++ rest))
               (sym (some-injective {A = List Instruction} [] code is_code)) has)
             (subst (λ them. Frame (Filled them) s) none_left frame)
-      fills structs (source ∷ sources) index [] values bytes _ _ _ _ _ are_values encodes _ _ _ _ =
+      fills structs (source ∷ sources) index [] values bytes _ _ _ _ _ _ _ are_values encodes _ _ _
+            _ =
           let (value, _, more) = bind_found (value_of context locals source) _ are_values in
           let (others, _, last) =
             bind_found (traverse (value_of context locals) sources)
@@ -630,15 +686,15 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
                 (some-injective (value ∷ others) values last)
               ∙ encodes))
       fills structs (source ∷ sources) index (field ∷ fields) values bytes code rest {here} {s}
-            offsets each inside are_values encodes is_code has frame next =
+            offsets each uses apart inside are_values encodes is_code has frame next =
           let (value, is_value, more) = bind_found (value_of context locals source) _ are_values in
           let (others, are_others, end) =
             bind_found (traverse (value_of context locals) sources)
               (λ others. some (value ∷ others)) more in
-          let (first, tail, is_first, is_tail, joined) =
+          let same_values : value ∷ others ≡ values = some-injective (value ∷ others) values end in
+          let (first, tail, is_first, is_tail, _) =
             first_encoded context.declarations 0 field fields value (to_values others) bytes (
-              ap (λ them. encode_fields 0 (field ∷ fields) (to_values them))
-                (some-injective (value ∷ others) values end)
+              ap (λ them. encode_fields 0 (field ∷ fields) (to_values them)) same_values
               ∙ encodes) in
           let (later, is_later, a) =
             bind_found (code_fields shapes types homes target home offset (index + 1) sources) _
@@ -651,17 +707,56 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
             (λ i at field is is_at.
               offsets (suc i) at field is
                 (ap offset {x = index + suc i} {y = index + 1 + i} omega ∙ is_at))
-            each.1 (λ i covered. inside i (inr covered)) are_others is_tail is_later
+            each.1 uses.1 apart.1 (λ i covered. inside i (inr covered)) are_others is_tail is_later
             (subst (λ them. HasRest image over here them)
               (ap (λ them. them ++ rest) (sym (some-injective (later ++ own) code last))
                 ∙ append_assoc later own rest)
               has)
             frame
-            λ there now has_load filled.
-              fills_field structs source field value at first tail bytes own rest each.0
+            λ there now nans_after after_it encodes_after has_load filled.
+              fills_field structs source field value at first after_it own rest each.0
                 (λ i within. inside i (inl within))
                 (offsets 0 at field refl (ap offset {x = index + 0} {y = index} omega ∙ is_at))
-                is_value is_first joined is_own has_load filled next
+                is_value
+                (ap (λ nans. field.layout.encode nans value)
+                    (sym (native.Nat.zero-div (256 ^ field.offset)))
+                  ∙ is_first)
+                is_own has_load filled
+                λ last_at last nans_here its encodes_here has_rest done.
+                  let (nans, here_same, after_same) =
+                    joined context.declarations count field fields nans_here nans_after inside apart
+                      uses in
+                  next last_at last nans (overwrite (field_range field) its after_it)
+                    (ap (λ them. encode_fields nans (field ∷ fields) (to_values them))
+                        (sym same_values)
+                      ∙ λ j. bind ((here_same value ∙ encodes_here) j) λ a.
+                        bind ((after_same (to_values others) ∙ encodes_after) j)
+                          λ b. some (overwrite (field_range field) a b))
+                    has_rest done
+
+      -- What the target then holds
+      abbrev pub Moved : (layout : Layout) → Value → ℕ → Option Kept
+      Moved layout value =
+          with_kept (keeps context.declarations locals) target
+            (a_struct layout.size λ nans. layout.encode nans value)
+
+      moved : (layout : Layout) (value : Value) (length nans : ℕ) (part its : Bytes) {s : Core}
+          → layout.size ≡ count
+          → length ≡ count
+          → layout.encode nans value ≡ some its
+          → ((i : ℕ) → i < count → part i ≡ its i)
+          → Frame (Filled (overwrite (range 0 length) part λ _. uninit)) s
+          → Frame (Moved layout value) s
+      moved layout value length nans part its {s} is_count is_length encodes same frame =
+          closes target layout.size its nans (λ nans. layout.encode nans value) encodes
+            (subst
+              (λ size.
+                Frame (with_kept (keeps context.declarations locals) target (some_bytes size its))
+                  s)
+              (sym is_count)
+              (settled (overwrite (range 0 length) part λ _. uninit) its
+                (λ i less. all_written length part i (omega only (less, is_length)) ∙ same i less)
+                frame))
 
       -- Copies a field that is a struct.
       pub takes_struct :
@@ -679,52 +774,67 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
           → Frame (Filled λ _. uninit) s
           → ((there : ℕ) (after : Core)
               → HasRest image over there rest
-              → Frame (Filled it.its) after
+              → Frame (Moved small.layout value) after
               → Goes there after)
           → Goes here s
       takes_struct source ty into id inner own values value at index code rest struct small it
             is_count is_ty is_value is_field is_at is_code has frame next =
           let (other, is_other, right, _) = are source (aggregate own 0 values) is_value in
-          let whole = struct_kept context shapes ty id struct (aggregate own 0 values) (
+          let typed : has_type context (aggregate own 0 values) ty ≡ true =
             subst (λ ty. has_type context (aggregate own 0 values) ty ≡ true)
-              (some-injective other ty (sym is_other ∙ is_ty)) right) in
-          let apart =
-            taken_apart context.declarations own struct.own struct.layout struct.shape 0 0 values
-              whole.its struct.has_layout struct.has_shape struct.no_tag whole.encodes in
-          let (clear, inside, each) =
-            good_fields context.declarations struct.own struct.shape 0 apart.fields struct.has_shape
-              apart.has_fields in
-          let part =
-            field_bytes context.declarations 0 apart.fields values whole.its index value clear each
-              apart.encodes is_field in
-          let is_offset : part.field.offset ≡ at =
-            struct.offsets apart.fields index part.field at apart.has_fields part.has_field is_at in
-          let (same_size, same) =
-            same_bytes context.declarations small.own small.layout part.field.layout value it
-              (0 / 256 ^ part.field.offset) part.own small.has_layout part.fits.1
-              (native.Nat.zero-div (256 ^ part.field.offset)) part.encodes in
-          let is_size : part.field.layout.size ≡ shapes.size inner = same_size ∙ small.has_size in
-          let same_whole = apart.has_size in
+              (some-injective other ty (sym is_other ∙ is_ty)) right in
+          let whole = struct_kept context shapes ty id struct (aggregate own 0 values) typed in
+          let (its, encodes) =
+            struct_bytes context shapes ty id struct (aggregate own 0 values) typed in
+          let known = part_of 0 its encodes in
           let small_size = small.has_size in
-          runs_copy inner source at 0 struct.layout.size whole.its part.own (λ _. uninit) code rest
+          runs_copy inner source at 0 struct.layout.size
+            (λ nans. struct.layout.encode nans (aggregate own 0 values)) (λ _. uninit) code rest
             is_code (ap (λ found. bind found (kept_of context.declarations)) is_value ∙ whole.kept)
-            (λ positive.
-              let last =
-                inside (part.field.offset + (shapes.size inner - 1))
-                  (part.covers (shapes.size inner - 1) (omega only (is_size, positive))) in
-              omega only (last, is_offset, positive, same_whole))
-            (λ _. omega only (is_count, small_size))
-            (λ i less.
-              ap whole.its {x = at + i} {y = part.field.offset + i} (omega only is_offset)
-              ∙ part.is_part i (omega only (less, is_size)))
-            has frame
-            λ there after more filled. next there after more (
-              settled (overwrite (range 0 (shapes.size inner)) part.own λ _. uninit) it.its
-                (λ i less.
-                  all_written (shapes.size inner) part.own i
-                    (omega only (less, is_count, small_size))
-                  ∙ sym (ap (λ (bytes : Bytes). bytes i) same))
-                filled)
+            known.1 (λ _. omega only (is_count, small_size)) has frame
+            λ there after nans its encodes more filled.
+              let ((from, part, encodes_part, same), _) = part_of nans its encodes in
+              next there after more (
+                moved small.layout value (shapes.size inner) from (λ i. its (at + i)) part is_count
+                  (omega only (is_count, small_size)) encodes_part
+                  (λ i less. same i (omega only (less, is_count, small_size))) filled)
+        where
+          -- The field's own part of the struct's bytes, and that it is inside
+          part_of : (nans : ℕ) (its : Bytes)
+              → struct.layout.encode nans (aggregate own 0 values) ≡ some its
+              → ((from : ℕ) × (part : Bytes) × (small.layout.encode from value ≡ some part)
+                  × ((i : ℕ) → i < shapes.size inner → its (at + i) ≡ part i))
+                × (0 < shapes.size inner → at + shapes.size inner ≤ struct.layout.size)
+          part_of nans its encodes =
+              let apart =
+                taken_apart context.declarations own struct.own struct.layout struct.shape nans 0
+                  values its struct.has_layout struct.has_shape struct.no_tag encodes in
+              let (clear, inside, each) =
+                good_fields context.declarations struct.own struct.shape 0 apart.fields
+                  struct.has_shape apart.has_fields in
+              let part =
+                field_bytes context.declarations nans apart.fields values its index value clear each
+                  apart.encodes is_field in
+              let is_offset : part.field.offset ≡ at =
+                struct.offsets apart.fields index part.field at apart.has_fields part.has_field
+                  is_at in
+              let from = nans / 256 ^ part.field.offset in
+              let same =
+                same_layout context.declarations small.own small.layout part.field.layout value it
+                  from part.own small.has_layout part.fits.1 part.encodes in
+              let is_size : part.field.layout.size ≡ shapes.size inner =
+                ap (λ (layout : Layout). layout.size) same ∙ small.has_size in
+              let same_whole = apart.has_size in
+              ((from, part.own,
+                  ap (λ (layout : Layout). layout.encode from value) (sym same) ∙ part.encodes,
+                  λ i less.
+                    ap its {x = at + i} {y = part.field.offset + i} (omega only is_offset)
+                    ∙ part.is_part i (omega only (less, is_size))),
+                λ positive.
+                  let last =
+                    inside (part.field.offset + (shapes.size inner - 1))
+                      (part.covers (shapes.size inner - 1) (omega only (is_size, positive))) in
+                  omega only (last, is_offset, positive, same_whole))
 
       -- Copies a whole struct from another local.
       pub moves_struct :
@@ -740,7 +850,7 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
           → Frame (Filled λ _. uninit) s
           → ((there : ℕ) (after : Core)
               → HasRest image over there rest
-              → Frame (Filled it.its) after
+              → Frame (Moved small.layout value) after
               → Goes there after)
           → Goes here s
       moves_struct source ty into id inner value code rest struct small it is_count is_ty is_value
@@ -757,21 +867,15 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
             ∙ small.has_layout) in
           let same_size = ap (λ (layout : Layout). layout.size) same in
           let is_size = struct.has_size in
-          let same_its : whole.its ≡ it.its = some-injective whole.its it.its (
-            sym whole.encodes
-            ∙ ap (λ (layout : Layout). layout.encode 0 value) same
-            ∙ it.encodes) in
-          runs_copy id source 0 0 struct.layout.size whole.its whole.its (λ _. uninit) code rest
-            is_code (ap (λ found. bind found (kept_of context.declarations)) is_value ∙ whole.kept)
-            (λ _. omega only is_size) (λ _. omega only (is_count, is_size, same_size))
-            (λ i _. ap whole.its {x = 0 + i} {y = i} omega) has frame
-            λ there after more filled. next there after more (
-              settled (overwrite (range 0 (shapes.size id)) whole.its λ _. uninit) it.its
-                (λ i less.
-                  all_written (shapes.size id) whole.its i
-                    (omega only (less, is_count, is_size, same_size))
-                  ∙ ap (λ (bytes : Bytes). bytes i) same_its)
-                filled)
+          runs_copy id source 0 0 struct.layout.size (λ nans. struct.layout.encode nans value)
+            (λ _. uninit) code rest is_code
+            (ap (λ found. bind found (kept_of context.declarations)) is_value ∙ whole.kept)
+            (λ _. omega only is_size) (λ _. omega only (is_count, is_size, same_size)) has frame
+            λ there after nans its encodes more filled. next there after more (
+              moved small.layout value (shapes.size id) nans (λ i. its (0 + i)) its is_count
+                (omega only (is_count, is_size, same_size))
+                (ap (λ (layout : Layout). layout.encode nans value) (sym same) ∙ encodes)
+                (λ i _. ap its {x = 0 + i} {y = i} omega) filled)
 
       -- The fields' values are as public as the operands were.
       pub all_public :
@@ -875,34 +979,30 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
     takes shapes source ty id own values value kind from at index rest {here} {s} struct is_ty
           is_value is_field is_from is_at can aligned is has frame next =
         let (other, is_other, right, _) = are source (aggregate own 0 values) is_value in
-        let (its, encoded) = struct_bytes context shapes ty id struct (aggregate own 0 values) (
+        let whole = struct_kept context shapes ty id struct (aggregate own 0 values) (
           subst (λ ty. has_type context (aggregate own 0 values) ty ≡ true)
             (some-injective other ty (sym is_other ∙ is_ty)) right) in
+        let held =
+          frame.has_homes source
+            (a_struct struct.layout.size λ nans. struct.layout.encode nans (aggregate own 0 values))
+            (ap (λ it. bind it (kept_of context.declarations)) is_value ∙ whole.kept) in
+        let (nans, its, encoded, are_there) = held.is_there in
         let apart =
-          taken_apart context.declarations own struct.own struct.layout struct.shape 0 0 values its
-            struct.has_layout struct.has_shape struct.no_tag encoded in
+          taken_apart context.declarations own struct.own struct.layout struct.shape nans 0 values
+            its struct.has_layout struct.has_shape struct.no_tag encoded in
         let (clear, inside, each) =
           good_fields context.declarations struct.own struct.shape 0 apart.fields struct.has_shape
             apart.has_fields in
         let part =
-          field_bytes context.declarations 0 apart.fields values its index value clear each
+          field_bytes context.declarations nans apart.fields values its index value clear each
             apart.encodes is_field in
         let is_offset : part.field.offset ≡ at =
           struct.offsets apart.fields index part.field at apart.has_fields part.has_field is_at in
         let (same_size, plain) =
-          part.fits.0 (0 / 256 ^ part.field.offset) kind value part.own (as_any is) part.encodes in
+          part.fits.0 (nans / 256 ^ part.field.offset) kind value part.own (as_any is)
+            part.encodes in
         let is_size : part.field.layout.size ≡ moved_bytes kind =
           same_size ∙ has_size context.declarations kind has_words can in
-        let kept : keeps context.declarations locals source
-            ≡ some (some_bytes struct.layout.size its) =
-          ap (λ it. bind it (kept_of context.declarations)) is_value
-          ∙ ap
-              (λ found. bind found λ (layout : Layout).
-                bind (layout.encode 0 (aggregate own 0 values))
-                  λ its. some (some_bytes layout.size its))
-              (ap (layout_of context.declarations) apart.is_own ∙ struct.has_layout)
-          ∙ ap (λ found. bind found λ its. some (some_bytes struct.layout.size its)) encoded in
-        let held = frame.has_homes source (some_bytes struct.layout.size its) kept in
         let same_home : held.home ≡ from =
           some-injective held.home from (sym held.is_home ∙ is_from) in
         let positive = moved_positive kind in
@@ -927,7 +1027,7 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
               (subst (λ a. IsByte (its (part.field.offset + i)) (s.bytes a))
                 {x = low + held.home + (part.field.offset + i)} {y = address + i}
                 (omega only (same_home, is_offset))
-                (held.is_there (part.field.offset + i) (within i less)))) in
+                (are_there (part.field.offset + i) (within i less)))) in
         let sound =
           layout_sound context.declarations (type_of_scalar kind)
             (layout_for context.declarations kind) (layout_is context.declarations kind can) in
@@ -937,4 +1037,4 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
           (omega only (fits, same_home, last, is_offset, same_whole, positive)) aligned positive
           (decodes context.declarations is_little has_words AnyProvenance tt kind part.own value
             address s.bytes can frame.are_bytes stands decoded).1
-          has frame λ after more kept is_word _. next after more kept is_word
+          has frame λ after more kept is_word _ _. next after more kept is_word

@@ -24,13 +24,14 @@ from Rattle.riscv_refinement.specs.Lemmas.Bodies use
 from Rattle.riscv_refinement.specs.Lemmas.Contents use IsMoved, is_moved, layout_for
 from Rattle.riscv_refinement.specs.Lemmas.Fields use good_fields, taken_apart
 from Rattle.riscv_refinement.specs.Lemmas.Jumps use drop-past, goes_back, jumps, passes_unless
+from Rattle.riscv_refinement.specs.Lemmas.Nans use encodes_again, fields_use_own
 from Rattle.riscv_refinement.specs.Lemmas.Places use
     AreBelow, AreTyped, At, IsHead, IsLoad, Waits, are_below, at_end, in_block, in_loop, iteration,
     opened, round, still_below, then_body, then_jump
 from Rattle.riscv_refinement.specs.Lemmas.Returns use Returned, as_word, returns_struct
 from Rattle.riscv_refinement.specs.Lemmas.Runs use
-    HasRest, HasRoom, InFrame, Runs, RunsOn, a_word, ends, loads_constant, next_of, some_bytes,
-    starts, stores_home, with_kept
+    HasRest, HasRoom, InFrame, Runs, RunsOn, a_struct, a_word, closes, ends, loads_constant,
+    next_of, starts, stores_home, with_kept
 from Rattle.riscv_refinement.specs.Lemmas.Structs use
     IsKept, all_public, emptied, fills, moves_struct, not_scalar, struct_bytes, struct_kept, takes,
     takes_struct, value_public
@@ -48,8 +49,6 @@ from RattleDenotation.Operations use Call, Op, for_tables, on_memory
 from RattleDenotation.Tables use late_method
 from RattleFunction.Processor use Image
 from RattleLanguage.Bytes use Bytes, range
-from RattleLanguage.Layout use layout_of
-from RattleLanguage.Layout.Scalars use Layout
 from RattleLanguage.Layout.Shapes use tag_of_variant
 use RattleLanguage.MemoryOp as Mir
 from RattleLanguage.Options use bind, find, is_some, only_if, traverse
@@ -1121,7 +1120,7 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
               let has_fields : get_elem? struct.shape.variants 0 ≡ some apart.fields =
                 ap (get_elem? struct.shape.variants) {x = 0} {y = variant} (sym is_first)
                 ∙ apart.has_fields in
-              let (_, inside, each) =
+              let (clear, inside, each) =
                 good_fields context.declarations struct.own struct.shape 0 apart.fields
                   struct.has_shape has_fields in
               let (no_scalar, is_bytes) = not_scalar shapes own id is_struct in
@@ -1131,12 +1130,7 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
               let enough : home + bytes_of shapes own ≤ next_of homes size target =
                 rooms target home own is_there in_range in
               let is_count : count ≡ bytes_of shapes own = struct.has_size ∙ sym is_bytes in
-              let kept : kept_of context.declarations value ≡ some (some_bytes count its) =
-                ap
-                  (λ found. bind found λ (layout : Layout).
-                    bind (layout.encode 0 value) λ its. some (some_bytes layout.size its))
-                  (ap (layout_of context.declarations) apart.is_own ∙ struct.has_layout)
-                ∙ ap (λ found. bind found λ its. some (some_bytes count its)) encodes in
+              let whole = struct_kept context shapes own id struct value typed_right in
               let goes : next (normally changed) ≡ (
                   or_fault (
                     bind (write context types locals target value)
@@ -1152,12 +1146,22 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
                 (λ i at field is_field is_at.
                   struct.offsets apart.fields i field at has_fields is_field
                     (ap (shapes.offset id 0) {x = i} {y = 0 + i} omega ∙ is_at))
-                each (λ i covered. omega only (inside i covered, apart.has_size)) are_values
+                each
+                (fields_use_own context.declarations struct.own struct.shape 0 apart.fields
+                  struct.has_shape has_fields)
+                clear (λ i covered. omega only (inside i covered, apart.has_size)) are_values
                 apart.encodes is_code has
                 (emptied context is_little has_words none_is types {image = image} {over = over}
                   {is_low = is_low} {Goal = Goal (node fault)} room locals are shapes target home
                   in_range no_word count (shapes.offset id 0) (omega only (enough, is_count)) frame)
-                λ there now has_rest filled.
+                λ there now nans bytes encodes_now has_rest filled.
+                  let again =
+                    encodes_again context.declarations struct.own struct.layout struct.shape nans
+                      variant made (to_values values) apart.fields its bytes struct.has_layout
+                      struct.has_shape
+                      (ap (tag_of_variant struct.shape) {x = variant} {y = 0} is_first
+                        ∙ struct.no_tag)
+                      apart.has_fields encodes_now encodes in
                   subst (λ t. Works t there now) goes
                     (after there now changed
                       (typed_after context types locals target own value are is_there typed_right (
@@ -1171,9 +1175,11 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
                         (λ i local.
                           sym
                             (keeps_after context.declarations locals target value
-                              (some_bytes count its) local kept)
+                              (a_struct count λ nans. struct.layout.encode nans value) local
+                              whole.kept)
                             i)
-                        filled))
+                        (closes target count bytes nans (λ nans. struct.layout.encode nans value)
+                          again filled)))
 
           by_values : (made : Concrete) (found : Option (List Value))
               → concrete context ty ≡ some made
@@ -1238,7 +1244,7 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
                   (with_kept
                     (keeps context.declarations locals)
                     target
-                    (some_bytes small.layout.size it.its))
+                    (a_struct small.layout.size λ nans. small.layout.encode nans value))
                   now
               → Works (finish_with context types locals target value >>= next) there now)
           → Works (finish_with context types locals target value >>= next) here s)
@@ -1279,7 +1285,8 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
                   (λ i local.
                     sym
                       (keeps_after context.declarations locals target value
-                        (some_bytes small.layout.size it.its) local it.kept)
+                        (a_struct small.layout.size λ nans. small.layout.encode nans value) local
+                        it.kept)
                       i)
                   filled))
 
@@ -1354,7 +1361,7 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
                       (with_kept
                         (keeps context.declarations locals)
                         target
-                        (some_bytes small.layout.size it.its))
+                        (a_struct small.layout.size λ nans. small.layout.encode nans value))
                       now
                   → Works whole there now)
               → Works whole here s
@@ -1371,7 +1378,7 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
                     ≡ with_kept
                         (keeps context.declarations locals)
                         target
-                        (some_bytes small.layout.size it.its)
+                        (a_struct small.layout.size λ nans. small.layout.encode nans value)
                         local
               itself local false differs = rw differs refl
               itself local true is_target =

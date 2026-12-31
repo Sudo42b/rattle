@@ -12,6 +12,8 @@ Compiles MIR to RV64IM code, one function at a time, for the calling convention 
 | `refinement/lemmas/Contents.antt` | that a scalar's bytes in memory are those of its word |
 | `refinement/lemmas/Fields.antt`, `Structs.antt` | that a struct's bytes in its home are made of its fields' |
 | `refinement/lemmas/Copies.antt` | that a struct's copy moves its bytes |
+| `refinement/lemmas/Arguments.antt`, `Parameters.antt` | that the arguments are where the convention has them, and that the code puts them in their homes |
+| `refinement/lemmas/Nans.antt`, `Reveals.antt` | that whichever bits a struct's NaNs have, its bytes are one encoding of its value, and that they are as public as it |
 | `refinement/lemmas/Returns.antt` | that a result is in the registers where the convention has it |
 | `refinement/lemmas/Theorem.antt` | that code does what its MIR does |
 | `refinement/lemmas/Sail.antt` | a chip made of the [model after Sail](../../../../rv64-model), which meets `Follows` |
@@ -40,8 +42,8 @@ compiler/backend/codegen/riscv/tests/fuzz/compare.sh bazel-bin/compiler/backend/
 ```
 
 What it takes: functions with no generic parameters, up to 8 parameters and a frame of less than 2 KiB. Their parameters
-are `bool`s, pointers or integers of up to 64 bits. Results may also be structs of up to 16 bytes, and other locals structs of any
-size that fits. The body has assignments, stores, `cond`, `switch`, `block`, `loop`, `exit`, `return` and `unreachable`. A value is one of:
+are `bool`s, pointers, integers of up to 64 bits, or structs of more than 16 bytes. Results may be structs of up to 16 bytes instead,
+and other locals structs of any size that fits. The body has assignments, stores, `cond`, `switch`, `block`, `loop`, `exit`, `return` and `unreachable`. A value is one of:
 
 - an operand, or a load. These are all that a pointer can be so far
 - `+`, `-`, `*`, `/`, `%` or `abs` of integers, strict, wrapping or saturating, `<<` or `>>`, strict or wrapping, and rotations
@@ -61,10 +63,14 @@ function with terms, `bytes_implement` also asks that the `Layouts` is for the p
 A scalar field is moved in one instruction. A struct is copied in steps as wide as its alignment, of at most eight bytes, since a
 misaligned access may trap.
 
+The caller passes a struct of more than 16 bytes by its address, and the function first copies it to its home. It is the only code that
+reads memory outside the frame without a load in MIR. A smaller struct has its bytes in registers in a direct call and its address in
+one through a descriptor, so it would need a second entry.
+
 What is left out:
 
-- Everything else: arithmetic with two results, other places in memory, structs as arguments, results of more
-  than 16 bytes, calls, 128-bit integers, floats and atomics.
+- Everything else: arithmetic with two results, other places in memory, structs of up to 16 bytes
+  as arguments, results of more than 16 bytes, calls, 128-bit integers, floats and atomics.
 - A jump past more than 262,142 instructions, and a loop with more code than that. `compile` refuses both.
 - A proof that `compile` ends, as on x86.
 - A `Target` for RISC-V. The specs of functions still name x86-64's in places.

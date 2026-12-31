@@ -12,7 +12,7 @@ from Rattle.riscv_assembler.specs.Machine use
     CanExecute, Core, access_of, destination, effective, execute, load, read, read_number, set,
     size as width_bytes, stored, write_number
 from Rattle.riscv_refinement.specs.Code use load_constant, load_home, store_home
-from Rattle.riscv_refinement.specs.Processor use HasBytes, HasCode
+from Rattle.riscv_refinement.specs.Processor use AllPass, HasBytes, HasCode
 from RattleFunction.Processor use Access, Image, reads, writes
 from RattleLanguage.Bytes use Bytes, Range, in_range, is_inside, overwrite, range
 from RattleLanguage.Value use Byte, byte, uninit
@@ -125,27 +125,59 @@ StaysIn mine (some (reads part)) = IsMine mine part
 StaysIn mine (some (writes part)) = IsMine mine part
 StaysIn _ _ = ⊥
 
-mod _ (image : Image) (mine : Range) where
-  -- From here the code gets to the goal, and it accesses no memory but `mine`.
-  pub data Runs (Goal : ℕ → Core → Type 0) : ℕ → Core → Type 0 where
-    ends : {here : ℕ} {s : Core} → Goal here s → Runs Goal here s
+-- What the code may do before it has its arguments: read what its caller lent it, besides
+pub data MayTake (mine : Range) (lent : ℕ → Bool) : Option Access → Type 0 where
+  in_frame : {access : Option Access} → StaysIn mine access → MayTake mine lent access
+  from_caller : {part : Range} → AllPass lent part → MayTake mine lent (some (reads part))
+
+mod _ (image : Image) (May : Option Access → Type 0) where
+  -- From here the code gets to the goal, and it makes no accesses but these.
+  pub data RunsBy (Goal : ℕ → Core → Type 0) : ℕ → Core → Type 0 where
+    ends : {here : ℕ} {s : Core} → Goal here s → RunsBy Goal here s
     does : {here : ℕ} {s : Core} (i : Instruction)
         → HasBytes image here (encode i)
         → IsSupported i
         → CanExecute i here s
-        → StaysIn mine (access_of i s)
-        → Runs Goal (destination i here s) (execute i here s)
-        → Runs Goal here s
+        → May (access_of i s)
+        → RunsBy Goal (destination i here s) (execute i here s)
+        → RunsBy Goal here s
 
--- The same, by at least one instruction
-pub data RunsOn (image : Image) (mine : Range) (Goal : ℕ → Core → Type 0) : ℕ → Core → Type 0 where
-  starts : {here : ℕ} {s : Core} (i : Instruction)
-      → HasBytes image here (encode i)
-      → IsSupported i
-      → CanExecute i here s
-      → StaysIn mine (access_of i s)
-      → Runs image mine Goal (destination i here s) (execute i here s)
-      → RunsOn image mine Goal here s
+  -- The same, by at least one instruction
+  pub data RunsOnBy (Goal : ℕ → Core → Type 0) : ℕ → Core → Type 0 where
+    starts : {here : ℕ} {s : Core} (i : Instruction)
+        → HasBytes image here (encode i)
+        → IsSupported i
+        → CanExecute i here s
+        → May (access_of i s)
+        → RunsBy Goal (destination i here s) (execute i here s)
+        → RunsOnBy Goal here s
+
+-- Most code accesses no memory but `mine`.
+abbrev pub Runs : Image → (mine : Range) (Goal : ℕ → Core → Type 0) → ℕ → Core → Type 0
+Runs image mine = RunsBy image (StaysIn mine)
+
+abbrev pub RunsOn : Image → (mine : Range) (Goal : ℕ → Core → Type 0) → ℕ → Core → Type 0
+RunsOn image mine = RunsOnBy image (StaysIn mine)
+
+pub joins :
+    {image : Image} {Few May : Option Access → Type 0} {Goal : ℕ → Core → Type 0} {here : ℕ}
+    {s : Core}
+    → ((access : Option Access) → Few access → May access)
+    → RunsBy image Few (RunsBy image May Goal) here s
+    → RunsBy image May Goal here s
+joins _ (ends more) = more
+joins allows (does {s = s} i bytes supported can few more) =
+    does i bytes supported can (allows (access_of i s) few) (joins allows more)
+
+pub widens :
+    {image : Image} {Few May : Option Access → Type 0} {Goal : ℕ → Core → Type 0} {here : ℕ}
+    {s : Core}
+    → ((access : Option Access) → Few access → May access)
+    → RunsBy image Few Goal here s
+    → RunsBy image May Goal here s
+widens _ (ends done) = ends done
+widens allows (does {s = s} i bytes supported can few more) =
+    does i bytes supported can (allows (access_of i s) few) (widens allows more)
 
 pub code_splits : (image : Image) {over : ℕ} (here : ℕ) (first rest : List Instruction)
     → HasRest image over here (first ++ rest)
@@ -157,10 +189,38 @@ is_long : {i : Instruction} → 0 < length (encode i)
 unfolding Rattle.object.specs.Code.little_endian
 is_long {i} = omega
 
-mod _ (image : Image) {over : ℕ} (mine : Range)
+mod _ (image : Image) (May : Option Access → Type 0) {over : ℕ}
     (is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47)
     {Goal : ℕ → Core → Type 0} where
   -- Any instruction that goes on to the next one
+  pub starts_by : {here : ℕ} {s : Core} (i : Instruction) (rest : List Instruction)
+      → HasRest image over here (i ∷ rest)
+      → CanExecute i here s
+      → destination i here s ≡ add_bits 64 here 4
+      → May (access_of i s)
+      → (HasRest image over (here + 4) rest → RunsBy image May Goal (here + 4) (execute i here s))
+      → RunsOnBy image May Goal here s
+  unfolding add_bits
+  starts_by {here} {s} i rest has can on stays next =
+      let less = is_low (here + 0) _ (has.0.0.byte 0 is_long) in
+      starts i has.0.0 has.0.1 can stays (
+        subst (λ pc. RunsBy image May Goal pc (execute i here s)) (sym (on ∙ omega less))
+          (next has.1))
+
+  pub goes_by : {here : ℕ} {s : Core} (i : Instruction) (rest : List Instruction)
+      → HasRest image over here (i ∷ rest)
+      → CanExecute i here s
+      → destination i here s ≡ add_bits 64 here 4
+      → May (access_of i s)
+      → (HasRest image over (here + 4) rest → RunsBy image May Goal (here + 4) (execute i here s))
+      → RunsBy image May Goal here s
+  goes_by i rest has can on stays next = elim (starts_by i rest has can on stays next) [
+    | starts i bytes supported can stays more ↦ does i bytes supported can stays more
+  ]
+
+mod _ (image : Image) {over : ℕ} (mine : Range)
+    (is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47)
+    {Goal : ℕ → Core → Type 0} where
   pub starts_on : {here : ℕ} {s : Core} (i : Instruction) (rest : List Instruction)
       → HasRest image over here (i ∷ rest)
       → CanExecute i here s
@@ -168,12 +228,7 @@ mod _ (image : Image) {over : ℕ} (mine : Range)
       → StaysIn mine (access_of i s)
       → (HasRest image over (here + 4) rest → Runs image mine Goal (here + 4) (execute i here s))
       → RunsOn image mine Goal here s
-  unfolding add_bits
-  starts_on {here} {s} i rest has can on stays next =
-      let less = is_low (here + 0) _ (has.0.0.byte 0 is_long) in
-      starts i has.0.0 has.0.1 can stays (
-        subst (λ pc. Runs image mine Goal pc (execute i here s)) (sym (on ∙ omega less))
-          (next has.1))
+  starts_on = starts_by image (StaysIn mine) is_low
 
   pub goes_on : {here : ℕ} {s : Core} (i : Instruction) (rest : List Instruction)
       → HasRest image over here (i ∷ rest)
@@ -182,9 +237,7 @@ mod _ (image : Image) {over : ℕ} (mine : Range)
       → StaysIn mine (access_of i s)
       → (HasRest image over (here + 4) rest → Runs image mine Goal (here + 4) (execute i here s))
       → Runs image mine Goal here s
-  goes_on i rest has can on stays next = elim (starts_on i rest has can on stays next) [
-    | starts i bytes supported can stays more ↦ does i bytes supported can stays more
-  ]
+  goes_on = goes_by image (StaysIn mine) is_low
 
 -- The code after the next instruction, which isn't the last thing in the image
 pub next_is : {image : Image} {over : ℕ} (here : ℕ) {i : Instruction} {rest : List Instruction}
@@ -232,14 +285,16 @@ pub record AreHomes (homes : List ℕ) (size : ℕ) : Type 0 where
       → local < other
       → next_of homes size local ≤ there
 
--- What a home holds: a scalar's word, or the bytes that a value has in memory
+-- What a home holds: a scalar's word, some bytes, or a struct's, whose NaNs may have any bits
 pub data Kept : Type 0 where
   a_word : ℕ → Kept
   some_bytes : (size : ℕ) → Bytes → Kept
+  a_struct : (size : ℕ) (encode : (nans : ℕ) → Option Bytes) → Kept
 
 abbrev pub kept_size : Kept → ℕ
 kept_size (a_word _) = 8
 kept_size (some_bytes size _) = size
+kept_size (a_struct size _) = size
 
 abbrev pub IsByte : Byte → (actual : ℕ) → Type 0
 IsByte uninit _ = Unit
@@ -249,6 +304,9 @@ abbrev pub Shows : Kept → (address : ℕ) (bytes : ℕ → ℕ) → Type 0
 Shows (a_word n) address bytes = load 8 address bytes ≡ n
 Shows (some_bytes size its) address bytes =
     (i : ℕ) → i < size → IsByte (its i) (bytes (address + i))
+Shows (a_struct size encode) address bytes =
+    (nans : ℕ) × (its : Bytes) × (encode nans ≡ some its)
+    × ((i : ℕ) → i < size → IsByte (its i) (bytes (address + i)))
 
 pub shows_same : (kept : Kept) (address : ℕ) (old new : ℕ → ℕ)
     → ((i : ℕ) → i < kept_size kept → new (address + i) ≡ old (address + i))
@@ -257,6 +315,8 @@ pub shows_same : (kept : Kept) (address : ℕ) (old new : ℕ → ℕ)
 shows_same (a_word _) address old new same is = load_same 8 address old new same ∙ is
 shows_same (some_bytes _ its) address old new same is =
     λ i less. subst (IsByte (its i)) (sym (same i less)) (is i less)
+shows_same (a_struct _ _) address old new same (nans, its, encodes, is) =
+    (nans, its, encodes, λ i less. subst (IsByte (its i)) (sym (same i less)) (is i less))
 
 pub record HasHome (homes : List ℕ) (low top local : ℕ) (kept : Kept) (bytes : ℕ → ℕ) : Type 0 where
   pub home : ℕ
@@ -313,6 +373,11 @@ mod _ {homes : List ℕ} {start : Core} {low top : ℕ} {kept : ℕ → Option K
   sets r n scratch frame =
       let it = sets_number (number r) n scratch frame in (it.0, it.1, λ other. it.2 (number other))
 
+-- Memory stays when a register is written.
+same_memory : (m n : ℕ) (s : Core) → (write_number m n s).bytes ≡ s.bytes
+same_memory zero _ _ = refl
+same_memory (suc _) _ _ = refl
+
 pub same_register : (m : ℕ) (s : Core) (bytes : ℕ → ℕ)
     → read_number m (record s { bytes = bytes }) ≡ read_number m s
 same_register zero _ _ = refl
@@ -320,6 +385,93 @@ same_register (suc _) _ _ = refl
 
 abbrev pub with_kept : (ℕ → Option Kept) → (local : ℕ) → Kept → ℕ → Option Kept
 with_kept kept local it other = cond (eqb other local) (some it) (kept other)
+
+-- The homes hold something else that their bytes show too.
+pub holds_too : {homes : List ℕ} {start : Core} {low top : ℕ} {old new : ℕ → Option Kept} {s : Core}
+    → InFrame homes start low top old s
+    → ((local : ℕ) (it : Kept) → new local ≡ some it → HasHome homes low top local it s.bytes)
+    → InFrame homes start low top new s
+holds_too frame has = record {
+  has_sp = frame.has_sp;
+  has_homes = has;
+  keeps_bytes = frame.keeps_bytes;
+  keeps_registers = frame.keeps_registers;
+  are_bytes = frame.are_bytes;
+}
+
+mod _ {homes : List ℕ} {start : Core} {low top : ℕ} {kept : ℕ → Option Kept} {s : Core}
+    (local : ℕ) where
+  -- Takes the bytes of a struct for what they are now.
+  pub opens : (size : ℕ) (encode : (nans : ℕ) → Option Bytes)
+      → kept local ≡ some (a_struct size encode)
+      → InFrame homes start low top kept s
+      → (nans : ℕ) × (its : Bytes) × (encode nans ≡ some its)
+        × InFrame homes start low top (with_kept kept local (some_bytes size its)) s
+  opens size encode is frame = (nans, its, encodes,
+      holds_too frame λ other it is_it. either other it (eqb other local) refl is_it)
+    where
+      held : HasHome homes low top local (a_struct size encode) s.bytes
+      held = frame.has_homes local (a_struct size encode) is
+
+      nans : ℕ
+      nans = held.is_there.0
+
+      its : Bytes
+      its = held.is_there.1
+
+      encodes : encode nans ≡ some its
+      encodes = held.is_there.2
+
+      either : (other : ℕ) (it : Kept) (test : Bool)
+          → eqb other local ≡ test
+          → cond test (some (some_bytes size its)) (kept other) ≡ some it
+          → HasHome homes low top other it s.bytes
+      either other it false _ is_it = frame.has_homes other it is_it
+      either other it true same is_it =
+          let itself : other ≡ local = grind_qf only same in
+          subst (λ it. HasHome homes low top other it s.bytes)
+            (some-injective (some_bytes size its) it is_it)
+            (record {
+              home = held.home;
+              is_home = ap (get_elem? homes) {x = other} {y = local} itself ∙ held.is_home;
+              fits = rw itself held.fits;
+              is_there = held.is_there.3;
+            })
+
+  -- What one home holds shows something else too.
+  pub becomes : (old new : Kept)
+      → kept_size new ≤ kept_size old
+      → ((address : ℕ) → Shows old address s.bytes → Shows new address s.bytes)
+      → InFrame homes start low top (with_kept kept local old) s
+      → InFrame homes start low top (with_kept kept local new) s
+  becomes old new smaller same frame =
+      holds_too frame λ other it is_it. either other it (eqb other local) refl is_it
+    where
+      either : (other : ℕ) (it : Kept) (test : Bool)
+          → eqb other local ≡ test
+          → cond test (some new) (kept other) ≡ some it
+          → HasHome homes low top other it s.bytes
+      either other it false differs is_it =
+          frame.has_homes other it (ap (λ test. cond test (some old) (kept other)) differs ∙ is_it)
+      either other it true is_local is_it =
+          let held =
+            frame.has_homes other old (ap (λ test. cond test (some old) (kept other)) is_local) in
+          subst (λ it. HasHome homes low top other it s.bytes) (some-injective new it is_it)
+            (record {
+              home = held.home;
+              is_home = held.is_home;
+              fits = omega only (held.fits, smaller);
+              is_there = same (low + held.home) held.is_there;
+            })
+
+  -- And back
+  pub closes : (size : ℕ) (its : Bytes) (nans : ℕ) (encode : (nans : ℕ) → Option Bytes)
+      → encode nans ≡ some its
+      → InFrame homes start low top (with_kept kept local (some_bytes size its)) s
+      → InFrame homes start low top (with_kept kept local (a_struct size encode)) s
+  closes size its nans encode encodes =
+      becomes (some_bytes size its) (a_struct size encode) omega
+        λ _ is_there. (nans, its, encodes, is_there)
 
 -- A frame for these homes, below `top`
 pub record HasRoom (homes : List ℕ) (size low top : ℕ) : Type 0 where
@@ -581,18 +733,26 @@ mod _ {image : Image} {over : ℕ}
           → ((other : Register)
               → eqb (number other) (number d) ≡ false
               → read other after ≡ read other s)
+          → after.bytes ≡ s.bytes
           → Runs image mine Goal (here + 4) after)
       → Runs image mine Goal here s
   loads_part {s = s} {rest} d has_zeros w local home offset n scratch is_home inside aligned
         positive is has frame next =
       let at =
         part_address local home offset (width_bytes w) s is_home inside positive frame.has_sp in
-      computes {rest = rest} (Load d has_zeros w Sp (home + offset)) d n scratch has tt refl
+      let it = sets d n scratch frame in
+      goes_on image mine is_low (Load d has_zeros w Sp (home + offset)) rest has tt refl
         (subst (λ a. IsMine mine (range a (width_bytes w))) (sym at)
           (part_is_mine local home offset w is_home inside aligned))
-        (ap (λ a. set d (extend_value has_zeros (to_width w) (load (width_bytes w) a s.bytes)) s) at
-          ∙ ap (λ word. set d word s) is)
-        frame next
+        λ more.
+          subst (Runs image mine Goal _)
+            (sym (
+              ap
+                (λ a.
+                  set d (extend_value has_zeros (to_width w) (load (width_bytes w) a s.bytes)) s)
+                at
+              ∙ ap (λ word. set d word s) is))
+            (next (set d n s) more it.0 it.1 it.2 (same_memory (number d) n s))
 
   -- A store of some of the bytes in a home
   pub stores_part :
@@ -620,6 +780,7 @@ mod _ {image : Image} {over : ℕ}
               (with_kept kept local
                 (some_bytes count (overwrite (range offset (width_bytes w)) new old)))
               after
+          → ((other : Register) → read other after ≡ read other s)
           → Runs image mine Goal (here + 4) after)
       → Runs image mine Goal here s
   stores_part {kept} {s = s} {rest} from w local home offset count old new is_home is_kept inside
@@ -635,11 +796,12 @@ mod _ {image : Image} {over : ℕ}
                     stored (width_bytes w) a (truncate (width_bytes w * 8) (read from s)) s.bytes;
               })
               (sym at))
-            (next _ more (
-              stored_inside local home (home + offset) (width_bytes w)
+            (next _ more
+              (stored_inside local home (home + offset) (width_bytes w)
                 (truncate (width_bytes w * 8) (read from s))
                 (some_bytes count (overwrite (range offset (width_bytes w)) new old)) is_home omega
-                room_for fits shows frame))
+                room_for fits shows frame)
+              λ other. same_register (number other) s _)
     where
       held : HasHome homes low top local (some_bytes count old) s.bytes
       held = frame.has_homes local (some_bytes count old) is_kept

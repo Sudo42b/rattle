@@ -18,7 +18,7 @@ use crate::statement::{compute, load_operand, operand_scalar, scalar_of, width_o
 use layout::{Kind, Layouts, Shape, ShapeId};
 use mir::{List, Operand, Rvalue, Ty};
 use riscv_assembler::Instruction::{Load, Store};
-use riscv_assembler::Register::{A0, A1, Sp, T0};
+use riscv_assembler::Register::{self, A0, A1, Sp, T0};
 use riscv_assembler::Width;
 
 /// The type's shape, if it has one variant and no tag.
@@ -313,20 +313,74 @@ fn copy_struct(
     if size > (1 << 11) - first || size > (1 << 11) - into {
         return None;
     }
-    copy(out, width, first, into, size / step as u32);
+    copy(out, width, Sp, first, into, size / step as u32);
     Some(())
 }
 
-/// Copies this many times the width.
-fn copy(out: &mut Vec<u8>, width: Width, from: u32, to: u32, count: u32)
+/// Whether an argument of this type takes one register, however the function is called: a scalar with
+/// code, or a struct of more than two words, whose address the caller passes.
+pub(crate) fn takes_slot(layouts: &Layouts<'_>, has_terms: bool, ty: Ty) -> bool
+    ensures {
+        result ≡ true
+        → Code.takes_slot (shapes_from has_terms (answers_of layouts.now)) (ty_of ty) ≡ true
+    }
+{
+    if scalar_of(ty).is_some() {
+        return true;
+    }
+    let Some((id, _)) = struct_of(layouts, has_terms, ty) else {
+        return false;
+    };
+    let layout = layouts.layout(id);
+    layout.size() > 16 && layout.size() % moved_by(widest(layout.align())) == 0
+}
+
+/// Puts such an argument in its home, from this register.
+pub(crate) fn take_parameter(
+    out: &mut Vec<u8>,
+    frame: &Frame<'_>,
+    ty: Ty,
+    from: Register,
+    home: u32,
+) -> Option<()>
+    requires { home < 2 ^ 11 }
+    ensures {
+        OnSome result (
+          Emits out.old (some (Code.take_parameter (shapes_in frame.now) (ty_of ty) from home))
+            out.new)
+    }
+{
+    let Some((id, _)) = struct_of(frame.layouts, frame.has_terms, ty) else {
+        store_home(out, from, home);
+        return Some(());
+    };
+    let layout = frame.layouts.layout(id);
+    let size = layout.size();
+    if size > 2048 - home as u64 {
+        return None;
+    }
+    let width = widest(layout.align());
+    copy(
+        out,
+        width,
+        from,
+        0,
+        home,
+        size as u32 / moved_by(width) as u32,
+    );
+    Some(())
+}
+
+/// Copies this many times the width to the frame.
+fn copy(out: &mut Vec<u8>, width: Width, base: Register, from: u32, to: u32, count: u32)
     requires {
         (from + count * size_of width ≤ 2 ^ 11) × (to + count * size_of width ≤ 2 ^ 11)
     }
-    ensures { Emits out.old (some (Code.copy_steps width from 0 to 0 count)) out.new }
+    ensures { Emits out.old (some (Code.copy_steps base width from 0 to 0 count)) out.new }
 {
     let step = moved_by(width) as u32;
     for index in 0..count {
-        emit(out, Load(T0, false, width, Sp, from + index * step));
+        emit(out, Load(T0, false, width, base, from + index * step));
         emit(out, Store(width, T0, Sp, to + index * step));
     }
 }

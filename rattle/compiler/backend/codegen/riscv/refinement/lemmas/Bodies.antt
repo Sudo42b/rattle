@@ -26,8 +26,8 @@ from Rattle.riscv_refinement.specs.Lemmas.Results use
 from Rattle.riscv_refinement.specs.Lemmas.Reversing use
     bits_are_plain, bits_result, bytes_are_plain, bytes_result, fits_places
 from Rattle.riscv_refinement.specs.Lemmas.Runs use
-    HasRest, HasRoom, InFrame, IsScratch, Kept, Runs, a_word, loads_constant, loads_home,
-    some_bytes, with_kept
+    HasRest, HasRoom, InFrame, IsScratch, Kept, Runs, a_struct, a_word, loads_constant, loads_home,
+    with_kept
 use Rattle.riscv_refinement.specs.Lemmas.Saturated
 from Rattle.riscv_refinement.specs.Lemmas.Saturated use
     cast_saturated, clamp_is_plain, magnitude_saturated
@@ -71,10 +71,11 @@ from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
--- What a home holds for such a value, if that can be encoded
+-- What a home holds for such a value
 abbrev pub kept_of : Declarations → Value → Option Kept
-kept_of declarations (aggregate own variant fields) = bind (layout_of declarations own) λ layout.
-    bind (layout.encode 0 (aggregate own variant fields)) λ its. some (some_bytes layout.size its)
+kept_of declarations (aggregate own variant fields) =
+    bind (layout_of declarations own) λ layout.
+      some (a_struct layout.size λ nans. layout.encode nans (aggregate own variant fields))
 kept_of _ value = some (a_word (word_of value))
 
 abbrev pub keeps : Declarations → Locals → (local : ℕ) → Option Kept

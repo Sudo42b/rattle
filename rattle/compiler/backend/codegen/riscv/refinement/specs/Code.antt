@@ -163,6 +163,7 @@ pub record IsStruct (shapes : Shapes) (context : Context) (ty : Ty) (id : ShapeI
   pub shape : Shape
   pub has_shape : shape_of context.declarations own ≡ some shape
   pub has_size : layout.size ≡ shapes.size id
+  pub has_align : layout.align ≡ shapes.align_of id
   pub no_tag : tag_of_variant shape 0 ≡ none
   pub offsets : (fields : List Field) (index : ℕ) (field : Field) (offset : ℕ)
       → get_elem? shape.variants 0 ≡ some fields
@@ -246,13 +247,14 @@ widest align =
     cond (eqb (align % 8) 0) Bits64
       (cond (eqb (align % 4) 0) Bits32 (cond (eqb (align % 2) 0) Bits16 Bits8))
 
--- Between two homes, at these places in them. Every step moves as much, since a misaligned access
--- may trap.
-abbrev pub copy_steps : Width → (from from_at to to_at count : ℕ) → List Instruction
-copy_steps _ _ _ _ _ ℕ.zero = []
-copy_steps w from from_at to to_at (ℕ.suc count) =
-    copy_steps w from from_at to to_at count
-    ++ [ Load T0 Bool.false w Sp (from + (from_at + count * size w)),
+-- To a home, from this far above a register, at these places in them. Every step moves as much, since
+-- a misaligned access may trap.
+abbrev pub copy_steps :
+    (base : Register) → Width → (from from_at to to_at count : ℕ) → List Instruction
+copy_steps _ _ _ _ _ _ ℕ.zero = []
+copy_steps base w from from_at to to_at (ℕ.suc count) =
+    copy_steps base w from from_at to to_at count
+    ++ [ Load T0 Bool.false w base (from + (from_at + count * size w)),
         Store w T0 Sp (to + (to_at + count * size w)) ]
 
 -- ## Operators, from `t0` and `t1` to `t0`
@@ -671,7 +673,7 @@ mod _ (shapes : Shapes) (types : List Ty) (homes : List ℕ) where
   code_copy id from from_at to to_at =
       let step = size (widest (shapes.align_of id)) in
       only_if (eqb (from_at % step) 0 && eqb (to_at % step) 0 && eqb (shapes.size id % step) 0)
-        (copy_steps (widest (shapes.align_of id)) from from_at to to_at (shapes.size id / step))
+        (copy_steps Sp (widest (shapes.align_of id)) from from_at to to_at (shapes.size id / step))
 
   -- The same out of a local's home into another's. No type has a field of its own type, so a field
   -- is never copied within one home.
@@ -820,14 +822,31 @@ mod _ (shapes : Shapes) (types : List Ty) (size : ℕ) where  -- of the locals a
 
 -- ## Functions
 
-abbrev pub store_parameters : (homes : List ℕ) (index count : ℕ) → List Instruction
-store_parameters _ _ ℕ.zero = []
-store_parameters homes index (ℕ.suc count) =
-    store_home (word_register index) (get_or homes index 0)
-    ∷ store_parameters homes (index + 1) count
+-- A struct's bytes are behind the address in the register. What the check in `takes_slot` says of
+-- its size makes this a whole copy.
+abbrev pub take_parameter : Shapes → Ty → Register → (home : ℕ) → List Instruction
+take_parameter shapes ty from home = elim (struct_of shapes ty) [
+  | some id ↦
+      let w = widest (shapes.align_of id) in copy_steps from w 0 0 home 0 (shapes.size id / size w)
+  | none ↦ [ store_home from home ]
+]
+
+abbrev pub take_parameters : Shapes → List Ty → (homes : List ℕ) (index : ℕ) → List Instruction
+take_parameters _ [] _ _ = []
+take_parameters shapes (ty ∷ rest) homes index =
+    take_parameter shapes ty (word_register index) (get_or homes index 0)
+    ++ take_parameters shapes rest homes (index + 1)
 
 abbrev pub has_place : Shapes → Ty → Bool
 has_place shapes ty = has_code (scalar_of ty) || is_some (struct_of shapes ty)
+
+-- A parameter that takes one register, for its word or for its address, whichever way the function is
+-- called. A smaller struct takes its address only through a descriptor.
+abbrev pub takes_slot : Shapes → Ty → Bool
+takes_slot shapes ty = has_code (scalar_of ty) || elim (struct_of shapes ty) [
+  | some id ↦ ltb 16 (shapes.size id) && eqb (shapes.size id % size (widest (shapes.align_of id))) 0
+  | none ↦ false
+]
 
 -- A result that comes back in `a0`, or in `a0` and `a1`
 abbrev pub fits_in_words : Shapes → Ty → Bool
@@ -844,7 +863,7 @@ is_covered plan =
     && leb (length f.parameters) 8
     && ltb (frame_size plan.shapes (local_types f)) (2 ^ 11)  -- an immediate of either sign
     && fits_in_words plan.shapes f.result
-    && all (λ ty. has_code (scalar_of ty)) f.parameters
+    && all (takes_slot plan.shapes) f.parameters
     && all (has_place plan.shapes) f.variables
 
 abbrev pub code_of : Plan → Code
@@ -853,8 +872,7 @@ code_of plan =
     let homes = homes_of plan.shapes (local_types f) in
     let size = frame_size plan.shapes (local_types f) in
     cond (is_covered plan)
-      (bind (code_body plan.shapes (local_types f) size 0 [] f.body) λ body.
-        some (
-          OpImm Addi Sp Sp (2 ^ 12 - size) ∷ store_parameters homes 0 (length f.parameters)
-          ++ body))
+      (bind (code_body plan.shapes (local_types f) size 0 [] f.body) λ body. some (
+        OpImm Addi Sp Sp (2 ^ 12 - size) ∷ take_parameters plan.shapes f.parameters homes 0
+        ++ body))
       Never

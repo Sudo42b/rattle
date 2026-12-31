@@ -259,7 +259,7 @@ mod _ (Public : Provenance → Type 0) (none_is : Public no_provenance) where
     opens_within (suc depth) (simd_of lane count) layout found =
         composite_opens depth (opens_within depth) (simd_of lane count) layout found
     opens_within (suc depth) (instance_of id arguments) layout found =
-        let (valid, gap, plain, is_plain, same) =
+        let (valid, gap, plain, is_plain, same, _) =
           instance_is declarations depth id arguments layout found in
         subst Opens same λ nans value its are encodes.
           composite_opens depth (opens_within depth) (instance_of id arguments) plain is_plain nans

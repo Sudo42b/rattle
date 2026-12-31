@@ -7,15 +7,17 @@ from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌
 from Rattle.riscv_assembler.specs.Instructions use Addi, Instruction, Jalr, OpImm, Ra, Sp, T0, Zero
 from Rattle.riscv_assembler.specs.Machine use Core, destination, execute, read, set
 from Rattle.riscv_refinement.specs.Code use
-    AreSound, Shapes, bytes_of, code_body, frame_size, homes_of, leave, store_parameters
+    AreSound, Shapes, bytes_of, code_body, frame_size, homes_of, leave, take_parameters
 from Rattle.riscv_refinement.specs.Convention use word_register
-from Rattle.riscv_refinement.specs.Lemmas.Arguments use stores_arguments
-from Rattle.riscv_refinement.specs.Lemmas.Bodies use AreKnown, keeps
+from Rattle.riscv_refinement.specs.Lemmas.Arguments use ArePassed
+from Rattle.riscv_refinement.specs.Lemmas.Bodies use keeps
 from Rattle.riscv_refinement.specs.Lemmas.Homes use has_home, has_room
+from Rattle.riscv_refinement.specs.Lemmas.Parameters use takes_all
 from Rattle.riscv_refinement.specs.Lemmas.Places use AreTyped, At, IsHead, IsLoad, Waits, at_end
 from Rattle.riscv_refinement.specs.Lemmas.Returns use Returned, as_bytes, as_word
 from Rattle.riscv_refinement.specs.Lemmas.Runs use
-    HasRest, HasRoom, InFrame, Runs, RunsOn, does, ends, goes_on, is_scratch, next_of, starts_on
+    HasRest, HasRoom, InFrame, MayTake, Runs, RunsBy, RunsOn, RunsOnBy, does, ends, goes_on,
+    in_frame, is_scratch, next_of, starts_by, widens
 from Rattle.riscv_refinement.specs.Lemmas.Statements use
     After, runs_after_load, runs_again, runs_body, ways_on
 from Rattle.riscv_refinement.specs.Lemmas.Values use IsA
@@ -24,7 +26,7 @@ from RattleDenotation.Context use Context
 from RattleDenotation.Denotation use Flow, finish_with, normally, returning, run_body
 from RattleDenotation.Expressions use Locals
 from RattleDenotation.Operations use Call, Op
-from RattleFunction.Processor use Image
+from RattleFunction.Processor use Access, Image
 from RattleLanguage.Bytes use in_range, range
 from RattleLanguage.Syntax use Function, Ty, local_types
 from RattleLanguage.Target use bits64, little_endian
@@ -36,25 +38,37 @@ from SailRV64.Execute use iop_value
 from native.Bool use eqb
 use native.List
 from native.List use get_elem?, length
-from std.Bool use false
+from std.Bool use Bool, false
 from std.List use List, [], append-nil, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
-from std.Option use none, none-ne-some, some
+from std.Option use Option, none, none-ne-some, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- `sp` isn't an argument.
 keeps_arguments :
-    (r n : ℕ) → r < 8 → (s : Core) → read (word_register r) (set Sp n s) ≡ read (word_register r) s
-keeps_arguments zero _ _ _ = refl
-keeps_arguments (suc zero) _ _ _ = refl
-keeps_arguments (suc (suc zero)) _ _ _ = refl
-keeps_arguments (suc (suc (suc zero))) _ _ _ = refl
-keeps_arguments (suc (suc (suc (suc zero)))) _ _ _ = refl
-keeps_arguments (suc (suc (suc (suc (suc zero))))) _ _ _ = refl
-keeps_arguments (suc (suc (suc (suc (suc (suc zero)))))) _ _ _ = refl
-keeps_arguments (suc (suc (suc (suc (suc (suc (suc zero))))))) _ _ _ = refl
-keeps_arguments (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) _ less _ =
-    absurd (omega only less)
+    (r n : ℕ) (s : Core) → read (word_register r) (set Sp n s) ≡ read (word_register r) s
+keeps_arguments zero _ _ = refl
+keeps_arguments (suc zero) _ _ = refl
+keeps_arguments (suc (suc zero)) _ _ = refl
+keeps_arguments (suc (suc (suc zero))) _ _ = refl
+keeps_arguments (suc (suc (suc (suc zero)))) _ _ = refl
+keeps_arguments (suc (suc (suc (suc (suc zero))))) _ _ = refl
+keeps_arguments (suc (suc (suc (suc (suc (suc zero)))))) _ _ = refl
+keeps_arguments (suc (suc (suc (suc (suc (suc (suc _))))))) _ _ = refl
+
+type_within :
+    (types : List Ty) (index : ℕ) (ty : Ty) → get_elem? types index ≡ some ty → index < length types
+type_within [] _ ty never = absurd (none-ne-some ty never)
+type_within (_ ∷ _) zero _ _ = omega
+type_within (_ ∷ rest) (suc index) ty is =
+    let less = type_within rest index ty is in omega only less
+
+in_front : (first rest : List Ty) (index : ℕ) (ty : Ty)
+    → get_elem? first index ≡ some ty
+    → get_elem? (first ++ rest) index ≡ some ty
+in_front [] _ _ ty never = absurd (none-ne-some ty never)
+in_front (_ ∷ _) _ zero _ is = is
+in_front (_ ∷ first) rest (suc index) ty is = in_front first rest index ty is
 
 mod _ (context : Context) (is_little : context.declarations.target.endianness ≡ little_endian)
     (has_words : context.declarations.target.pointer_size ≡ bits64) {Public : Provenance → Type 0}
@@ -120,8 +134,8 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
                 has_sp = refl;
                 has_result = elim is_there [
                   | as_word kind is in_a0 ↦ as_word kind is in_a0
-                  | as_bytes own layout it has_layout is_public low high ↦
-                      as_bytes own layout it has_layout is_public low high
+                  | as_bytes own layout it has_layout is_public nans its encodes low high ↦
+                      as_bytes own layout it has_layout is_public nans its encodes low high
                 ];
                 keeps_registers = λ n kept.
                     let differs : eqb (suc n) 2 ≡ false = grind_qf only kept in
@@ -205,25 +219,25 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
             (ended falls) place).goes_on
           there now locals
 
-    mod _ (arguments : List Value) (are_bytes : (a : ℕ) → start.bytes a < 256)
-        (are_few : length arguments ≤ 8) (same_count : length f.parameters ≡ length arguments)
-        (known : AreKnown Public (get_elem? arguments))
-        (in_registers : (local : ℕ) (value : Value)
-          → get_elem? arguments local ≡ some value
-          → read (word_register local) start ≡ word_of value) where
+    -- Until it has its arguments, the code may read what its caller lent it.
+    mod _ (lent : ℕ → Bool) (arguments : List Value) (are_bytes : (a : ℕ) → start.bytes a < 256)
+        (passed : ArePassed context shapes Public start lent top 0 arguments f.parameters) where
+      abbrev May : Option Access → Type 0
+      May = MayTake (range low (top - low)) lent
+
       enters_frame : {tree : Tree (Op ⊕ Call) Value} {here : ℕ} (rest : List Instruction)
           → HasRest image over here (OpImm Addi Sp Sp (2 ^ 12 - size) ∷ rest)
           → ((s : Core)
               → HasRest image over (here + 4) rest
               → InFrame homes start low top (λ _. none) s
-              → ((r : ℕ) → r < 8 → read (word_register r) s ≡ read (word_register r) start)
-              → Goes tree (here + 4) s)
-          → GoesOn tree here start
+              → ((r : ℕ) → read (word_register r) s ≡ read (word_register r) start)
+              → RunsBy image May (Finishes image over tree) (here + 4) s)
+          → RunsOnBy image May (Finishes image over tree) here start
       unfolding iop_value add_bits sign_extend
       enters_frame {tree} rest has go =
-          starts_on image (range low (top - low)) is_low (OpImm Addi Sp Sp (2 ^ 12 - size)) rest has
-            tt refl tt
-            λ more. subst (Goes tree _) (sym lowered) (
+          starts_by image May is_low (OpImm Addi Sp Sp (2 ^ 12 - size)) rest has tt refl
+            (in_frame tt)
+            λ more. subst (RunsBy image May (Finishes image over tree) _) (sym lowered) (
               go (set Sp low start) more
                 (record {
                   has_sp = refl;
@@ -233,43 +247,58 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
                       let differs : eqb (suc n) 2 ≡ false = grind_qf only kept in rw differs refl;
                   are_bytes = are_bytes;
                 })
-                λ r small. keeps_arguments r low small start)
+                λ r. keeps_arguments r low start)
         where
           lowered : execute (OpImm Addi Sp Sp (2 ^ 12 - size)) 0 start ≡ set Sp low start
           lowered =
               ap (λ w. set Sp (add_bits 64 w (sign_extend 12 64 (2 ^ 12 - size))) start) has_sp
               ∙ ap (λ w. set Sp w start) (grind only (room.is_size, room.is_small, room.is_low))
 
-      have_homes :
-          (local : ℕ) → local < length arguments → (home : ℕ) × (get_elem? homes local ≡ some home)
-      have_homes local less =
-          has_home shapes (local_types f) local
-            (omega only (native.List.length-append f.parameters f.variables, same_count, less))
+      have_homes : (local : ℕ) (ty : Ty)
+          → get_elem? f.parameters local ≡ some ty
+          → (home : ℕ) × (get_elem? homes local ≡ some home)
+            × (home + bytes_of shapes ty ≤ next_of homes size local)
+      have_homes local ty is =
+          let less = type_within f.parameters local ty is in
+          let (home, is_home) =
+            has_home shapes (local_types f) local
+              (omega only (native.List.length-append f.parameters f.variables, less)) in
+          (home, is_home,
+            rooms local home ty (in_front f.parameters f.variables local ty is) is_home)
 
       pub runs_function : (body : List Instruction) {here : ℕ}
           → AreTyped Public context (local_types f) (get_elem? arguments)
           → ((last : Locals) → next (normally last) ≡ node fault)
           → code_body shapes (local_types f) size 0 [] f.body ≡ some body
           → HasRest image over here (
-              OpImm Addi Sp Sp (2 ^ 12 - size) ∷ store_parameters homes 0 (length f.parameters)
+              OpImm Addi Sp Sp (2 ^ 12 - size) ∷ take_parameters shapes f.parameters homes 0
               ++ body)
-          → GoesOn
-              (run_body context (local_types f) f.body (get_elem? arguments) >>= next)
+          → RunsOnBy image May
+              (Finishes image over
+                (run_body context (local_types f) f.body (get_elem? arguments) >>= next))
               here start
       runs_function body {here} are_typed falls is_body has =
           let whole : Tree (Op ⊕ Call) Value =
             run_body context (local_types f) f.body (get_elem? arguments) >>= next in
-          enters_frame (store_parameters homes 0 (length f.parameters) ++ body) has
+          enters_frame (take_parameters shapes f.parameters homes 0 ++ body) has
             λ s more frame same.
-              stores_arguments {is_low = is_low} {Goal = Finishes image over whole}
-                context.declarations room arguments are_few have_homes in_registers known
-                (length f.parameters) 0 body (λ _. none) (omega only same_count)
+              takes_all context shapes is_low {Goal = Finishes image over whole} room lent arguments
+                arguments f.parameters 0 body (λ _. none) passed
+                (λ i. ap (get_elem? arguments) {x = i} {y = 0 + i} omega)
+                (λ i ty is.
+                  subst
+                    (λ n.
+                      (home : ℕ) × (get_elem? homes n ≡ some home)
+                      × (home + bytes_of shapes ty ≤ next_of homes size n))
+                    {x = i} {y = 0 + i} omega (have_homes i ty is))
                 (λ _ never. absurd (omega only never)) same more frame
                 λ there last at_body stored.
-                  runs_body context is_little has_words none_is (local_types f) shapes sound size
-                    rooms is_low {Goal = Finishes image over} (λ _ _. inl refl) room next
-                    (λ _ _ _ at. inr (inr at)) f.body [] (get_elem? arguments) body [] next
-                    {here = there} {s = last} are_typed
-                    (λ _ target never. absurd (none-ne-some target never)) is_body (ended falls)
-                    (subst (λ them. HasRest image over there them) (sym (append-nil body)) at_body)
-                    stored
+                  widens (λ _. in_frame)
+                    (runs_body context is_little has_words none_is (local_types f) shapes sound size
+                      rooms is_low {Goal = Finishes image over} (λ _ _. inl refl) room next
+                      (λ _ _ _ at. inr (inr at)) f.body [] (get_elem? arguments) body [] next
+                      {here = there} {s = last} are_typed
+                      (λ _ target never. absurd (none-ne-some target never)) is_body (ended falls)
+                      (subst (λ them. HasRest image over there them) (sym (append-nil body))
+                        at_body)
+                      stored)

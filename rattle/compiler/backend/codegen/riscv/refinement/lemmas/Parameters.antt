@@ -1,0 +1,262 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A covered function's arguments come in `a0` to `a7`, each as its word or as the address of its bytes.
+-- The code puts them in the function's first homes.
+
+from Prim use grind_qf, omega, rw
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.riscv_assembler.specs.Encoding use number
+from Rattle.riscv_assembler.specs.Instructions use Instruction, T0, Width
+from Rattle.riscv_assembler.specs.Machine use Core, read, size as size_of
+from Rattle.riscv_refinement.specs.Code use
+    Shapes, bytes_of, copy_steps, store_home, take_parameter, take_parameters, widest
+from Rattle.riscv_refinement.specs.Convention use word_register
+from Rattle.riscv_refinement.specs.Lemmas.Arguments use ArePassed, IsPassed, as_its_word, behind_it
+from Rattle.riscv_refinement.specs.Lemmas.Bodies use keeps, kept_of, kept_word
+from Rattle.riscv_refinement.specs.Lemmas.Copies use copies_in
+from Rattle.riscv_refinement.specs.Lemmas.Runs use
+    HasHome, HasRest, HasRoom, InFrame, IsByte, Kept, MayTake, RunsBy, a_struct, a_word, becomes,
+    ends, holds_too, in_frame, joins, next_of, some_bytes, stores_home, with_kept
+from Rattle.riscv_refinement.specs.Lemmas.Structs use all_written, not_scalar
+from Rattle.riscv_refinement.specs.Lemmas.Values use word_fits
+from RattleDenotation.Context use Context
+from RattleFunction.Processor use Access, Image
+from RattleLanguage.Bytes use overwrite, range
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Ty
+from RattleLanguage.Value use Provenance, Value, uninit
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or
+use native.Nat
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub found_or : (homes : List ℕ) (index home : ℕ)
+    → get_elem? homes index ≡ some home
+    → get_or homes index 0 ≡ home
+found_or [] _ home never = absurd (none-ne-some home never)
+found_or (first ∷ _) zero home is = some-injective first home is
+found_or (_ ∷ rest) (suc index) home is = found_or rest index home is
+
+-- Copies need `t0`, which has no argument.
+no_scratch : (index : ℕ) → eqb (number (word_register index)) (number T0) ≡ false
+no_scratch zero = refl
+no_scratch (suc zero) = refl
+no_scratch (suc (suc zero)) = refl
+no_scratch (suc (suc (suc zero))) = refl
+no_scratch (suc (suc (suc (suc zero)))) = refl
+no_scratch (suc (suc (suc (suc (suc zero))))) = refl
+no_scratch (suc (suc (suc (suc (suc (suc zero)))))) = refl
+no_scratch (suc (suc (suc (suc (suc (suc (suc _))))))) = refl
+
+mod _ (context : Context) (shapes : Shapes) {image : Image} {over : ℕ}
+    (is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47)
+    {Goal : ℕ → Core → Type 0} {start : Core} {homes : List ℕ} {size low top : ℕ}
+    (room : HasRoom homes size low top) {Public : Provenance → Type 0} (lent : ℕ → Bool) where
+  abbrev May : Option Access → Type 0
+  May = MayTake (range low (top - low)) lent
+
+  abbrev Goes : ℕ → Core → Type 0
+  Goes = RunsBy image May Goal
+
+  -- No argument moves.
+  abbrev Same : (before after : Core) → Type 0
+  Same before after =
+      (index : ℕ) → read (word_register index) after ≡ read (word_register index) before
+
+  abbrev HasOwn : ℕ → Ty → Type 0
+  HasOwn index ty =
+      (home : ℕ) × (get_elem? homes index ≡ some home)
+      × (home + bytes_of shapes ty ≤ next_of homes size index)
+
+  takes_one :
+      (ty : Ty) (value : Value) (index home : ℕ) (rest : List Instruction) (kept : ℕ → Option Kept)
+      {here : ℕ} {s : Core}
+      → IsPassed context shapes Public start lent top ty value (read (word_register index) s)
+      → get_elem? homes index ≡ some home
+      → home + bytes_of shapes ty ≤ next_of homes size index
+      → HasRest image over here (take_parameter shapes ty (word_register index) home ++ rest)
+      → InFrame homes start low top kept s
+      → ((there : ℕ) (after : Core) (it : Kept)
+          → kept_of context.declarations value ≡ some it
+          → HasRest image over there rest
+          → InFrame homes start low top (with_kept kept index it) after
+          → Same s after
+          → Goes there after)
+      → Goes here s
+  takes_one ty value index home rest kept {here} {s} (as_its_word kind is_scalar is _ is_word)
+        is_home _ has frame next =
+      joins (λ _. in_frame)
+        (stores_home {over = over} {is_low = is_low} {Goal = Goes} room {rest = rest}
+          (word_register index) index home is_home
+          (subst (λ n. n < 2 ^ 64) (sym is_word) (word_fits kind value is))
+          (subst
+            (λ (found : Option _). HasRest image over here (
+              elim found as (λ _. List Instruction) [
+                | some id ↦
+                    let w = widest (shapes.align_of id) in
+                    copy_steps (word_register index) w 0 0 home 0 (shapes.size id / size_of w)
+                | none ↦ [ store_home (word_register index) home ]
+              ]
+              ++ rest))
+            is_scalar has)
+          frame
+          λ after more now others. ends (
+            next _ after (a_word (read (word_register index) s))
+              (kept_word context.declarations is ∙ ap (λ n. some (a_word n)) (sym is_word)) more now
+              λ index. others (word_register index)))
+  takes_one ty value index home rest kept {here} {s}
+        (behind_it id is struct it whole _ nans its encodes aligned above near are_lent are_there)
+        is_home fits has frame next =
+      let split = native.Nat.div-add-mod' (shapes.size id) (size_of w) in
+      let all_steps : steps * size_of w ≡ shapes.size id = omega only (split, whole) in
+      let is_bytes = (not_scalar shapes ty id is).1 in
+      let inside = room.are_homes.each index home is_home in
+      let small : count ≤ 2 ^ 11 =
+        omega only (is_bytes, fits, inside.2, room.is_small, struct.has_size) in
+      copies_in {image = image} {over = over} {is_low = is_low} {Goal = Goal} room kept index home
+        count is_home lent (word_register index) w (read (word_register index) s) its (λ _. uninit)
+        steps rest (no_scratch index) refl aligned above (omega only (all_steps, near))
+        (omega only (all_steps, struct.has_size)) small
+        (λ i less. are_lent i (omega only (less, all_steps)))
+        (λ i less. are_there i (omega only (less, all_steps)))
+        (subst
+          (λ (found : Option _). HasRest image over here (
+            elim found as (λ _. List Instruction) [
+              | some id ↦
+                  let w = widest (shapes.align_of id) in
+                  copy_steps (word_register index) w 0 0 home 0 (shapes.size id / size_of w)
+              | none ↦ [ store_home (word_register index) home ]
+            ]
+            ++ rest))
+          is has)
+        (emptied (omega only (fits, is_bytes, struct.has_size)))
+        λ there after more filled others.
+          next there after (a_struct count λ nans. struct.layout.encode nans value) it.kept more
+            (becomes index
+              (some_bytes count (overwrite (range 0 (steps * size_of w)) its λ _. uninit))
+              (a_struct count λ nans. struct.layout.encode nans value) omega
+              (λ address shows. (nans, its, encodes,
+                λ i less.
+                  subst (λ it. IsByte it (after.bytes (address + i)))
+                    (all_written (steps * size_of w) its i
+                      (omega only (less, all_steps, struct.has_size)))
+                    (shows i less)))
+              filled)
+            λ index. others (word_register index) (no_scratch index)
+    where
+      w : Width
+      w = widest (shapes.align_of id)
+
+      steps : ℕ
+      steps = shapes.size id / size_of w
+
+      count : ℕ
+      count = struct.layout.size
+
+      emptied :
+          home + count ≤ next_of homes size index
+          → InFrame homes start low top (with_kept kept index (some_bytes count λ _. uninit)) s
+      emptied room_for = holds_too frame λ local it is. either local it (eqb local index) refl is
+        where
+          either : (local : ℕ) (it : Kept) (test : Bool)
+              → eqb local index ≡ test
+              → cond test (some (some_bytes count λ _. uninit)) (kept local) ≡ some it
+              → HasHome homes low top local it s.bytes
+          either local it false _ is = frame.has_homes local it is
+          either local it true same is =
+              let itself : local ≡ index = grind_qf only same in
+              let long : top - low ≡ size = omega only room.is_size in
+              subst (λ it. HasHome homes low top local it s.bytes)
+                (some-injective (some_bytes count λ _. uninit) it is)
+                (record {
+                  home = home;
+                  is_home = ap (get_elem? homes) {x = local} {y = index} itself ∙ is_home;
+                  fits = rw (itself, long) room_for;
+                  is_there = λ _ _. tt;
+                })
+
+  mod _ (arguments : List Value) where
+    abbrev Known : ℕ → Option Kept
+    Known = keeps context.declarations (get_elem? arguments)
+
+    pub takes_all :
+        (left : List Value) (types : List Ty) (index : ℕ) (rest : List Instruction)
+        (kept : ℕ → Option Kept) {here : ℕ} {s : Core}
+        → ArePassed context shapes Public start lent top index left types
+        → ((i : ℕ) → get_elem? left i ≡ get_elem? arguments (index + i))
+        → ((i : ℕ) (ty : Ty) → get_elem? types i ≡ some ty → HasOwn (index + i) ty)
+        → ((local : ℕ) → local < index → kept local ≡ Known local)
+        → Same start s
+        → HasRest image over here (take_parameters shapes types homes index ++ rest)
+        → InFrame homes start low top kept s
+        → ((there : ℕ) (last : Core)
+            → HasRest image over there rest
+            → InFrame homes start low top Known last
+            → Goes there last)
+        → Goes here s
+    takes_all [] [] index rest kept {here} {s} _ are_next _ stored _ has frame next =
+        next here s has (
+          holds_too frame
+            λ local it is. frame.has_homes local it (stored local (before local it is) ∙ is))
+      where
+        before : (local : ℕ) (it : Kept) → Known local ≡ some it → local < index
+        before local it is = by_order (ltb local index) refl
+          where
+            by_order : (test : Bool) → ltb local index ≡ test → local < index
+            by_order true less = grind_qf only less
+            by_order false more =
+                let (value, is_value, _) =
+                  bind_found (get_elem? arguments local) (kept_of context.declarations) is in
+                absurd (
+                  none-ne-some value (
+                    are_next (local - index)
+                    ∙ ap (get_elem? arguments) {x = index + (local - index)} {y = local}
+                        (grind_qf only more)
+                    ∙ is_value))
+    takes_all (first ∷ left) (ty ∷ types) index rest kept {here} {s} are are_next rooms stored same
+          has frame next =
+        let (home, is_home, fits) = rooms 0 ty refl in
+        let at_index : get_elem? homes index ≡ some home =
+          ap (get_elem? homes) {x = index} {y = index + 0} omega ∙ is_home in
+        let one = take_parameter shapes ty (word_register index) home in
+        let others = take_parameters shapes types homes (index + 1) in
+        takes_one ty first index home (others ++ rest) kept
+          (subst (IsPassed context shapes Public start lent top ty first) (sym (same index)) are.0)
+          at_index
+          (subst (λ n. home + bytes_of shapes ty ≤ next_of homes size n) {x = index + 0} {y = index}
+            omega fits)
+          (subst (HasRest image over here)
+            (ap (λ home. (take_parameter shapes ty (word_register index) home ++ others) ++ rest)
+                (found_or homes index home at_index)
+              ∙ append_assoc one others rest)
+            has)
+          frame
+          λ there after it is_it more now moved.
+            takes_all left types (index + 1) rest (with_kept kept index it) are.1
+              (λ i.
+                are_next (suc i)
+                ∙ ap (get_elem? arguments) {x = index + suc i} {y = index + 1 + i} omega)
+              (λ i ty is.
+                subst (λ n. HasOwn n ty) {x = index + suc i} {y = index + 1 + i} omega
+                  (rooms (suc i) ty is))
+              (λ local. by_local it is_it local (eqb local index) refl)
+              (λ index. moved index ∙ same index) more now next
+      where
+        by_local : (it : Kept)
+            → kept_of context.declarations first ≡ some it
+            → (local : ℕ) (test : Bool) → eqb local index ≡ test
+            → local < index + 1
+            → cond test (some it) (kept local) ≡ Known local
+        by_local it is_it local true equal _ =
+            let is_index : index + 0 ≡ local = grind_qf only equal in
+            sym is_it
+            ∙ ap (λ (found : Option Value). bind found (kept_of context.declarations))
+                (are_next 0 ∙ ap (get_elem? arguments) is_index)
+        by_local _ _ local false differs less = stored local (grind_qf only (differs, less))
+    takes_all [] (_ ∷ _) _ _ _ never _ _ _ _ _ _ _ = absurd never
+    takes_all (_ ∷ _) [] _ _ _ never _ _ _ _ _ _ _ = absurd never

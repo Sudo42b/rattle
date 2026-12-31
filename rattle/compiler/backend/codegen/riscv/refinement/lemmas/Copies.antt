@@ -6,20 +6,22 @@
 
 from Prim use grind, grind_qf, omega, rw
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.riscv_assembler.specs.Encoding use to_width
+from Rattle.riscv_assembler.specs.Encoding use number, to_width
 from Rattle.riscv_assembler.specs.Instructions use
-    Bits16, Bits32, Bits64, Bits8, Instruction, Load, Sp, Store, T0, Width
-from Rattle.riscv_assembler.specs.Machine use Core, load, size as size_of, stored
+    Bits16, Bits32, Bits64, Bits8, Instruction, Load, Register, Sp, Store, T0, Width
+from Rattle.riscv_assembler.specs.Machine use
+    Core, effective, load, read, set, size as size_of, stored
 from Rattle.riscv_refinement.specs.Code use copy_steps
 from Rattle.riscv_refinement.specs.Convention use word_bytes
 from Rattle.riscv_refinement.specs.Lemmas.Contents use load_is_small, stored_byte
 from Rattle.riscv_refinement.specs.Lemmas.Runs use
-    HasRest, HasRoom, InFrame, IsByte, Kept, Runs, loads_part, next_of, some_bytes, stores_part,
-    with_kept
-from RattleFunction.Processor use Image
+    HasRest, HasRoom, InFrame, IsByte, Kept, MayTake, Runs, RunsBy, StaysIn, ends, from_caller,
+    goes_by, in_frame, joins, loads_part, next_of, sets, some_bytes, stores_part, with_kept
+from Rattle.riscv_refinement.specs.Processor use AllPass
+from RattleFunction.Processor use Access, Image, reads
 from RattleLanguage.Bytes use Bytes, in_range, overwrite, range
 from RattleLanguage.Value use Byte
-from SailRV64.Bits use sign_extend, truncate
+from SailRV64.Bits use add_bits, sign_extend, truncate
 from SailRV64.Execute use extend_value
 from native.Bool use eqb
 from native.List use get_elem?
@@ -133,15 +135,145 @@ one_more start done step part old = λ j i.
           grind_qf only (not_now, before) in
         rw (not_now, before, whole) refl
 
+nothing_over : (w : Width) → 0 % size_of w ≡ 0
+nothing_over Bits8 = refl
+nothing_over Bits16 = refl
+nothing_over Bits32 = refl
+nothing_over Bits64 = refl
+
+effective_at : (r : Register) (offset address : ℕ) (s : Core)
+    → read r s ≡ address
+    → offset < 2 ^ 11
+    → address + offset < 2 ^ 47
+    → effective r offset s ≡ address + offset
+unfolding add_bits sign_extend
+effective_at r offset address s has small near = rw has (grind only (small, near))
+
 mod _ {image : Image} {over : ℕ}
     {is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47}
     {Goal : ℕ → Core → Type 0} {start : Core} {homes : List ℕ} {size low top : ℕ}
     (room : HasRoom homes size low top) (base : ℕ → Option Kept) (target to count : ℕ)
     (is_to : get_elem? homes target ≡ some to) where
   -- The target holds these bytes, and the other homes what they had.
-  abbrev Holding : Bytes → Core → Type 0
+  abbrev pub Holding : Bytes → Core → Type 0
   Holding bytes = InFrame homes start low top (with_kept base target (some_bytes count bytes))
 
+  multiple : (at steps step : ℕ) → at % step ≡ 0 → (at + steps * step) % step ≡ 0
+  multiple at steps step is = native.Nat.add-mul-mod_self_right at steps step ∙ is
+
+  mod _ {May : Option Access → Type 0}
+      (allows : (access : Option Access) → StaysIn (range low (top - low)) access → May access)
+      (from_register : Register) (w : Width) (from from_at to_at : ℕ) (part : Bytes)
+      (began : Core) where
+    -- Only `t0` changes.
+    abbrev pub Same : Core → Type 0
+    Same s =
+        (other : Register)
+        → eqb (number other) (number T0) ≡ false
+        → read other s ≡ read other began
+
+    -- A load of the bytes that this step moves, from wherever they are
+    abbrev pub Loads : (done : ℕ) → Type 0
+    Loads done =
+        (here : ℕ) (now : Core) (filled : Bytes) (rest : List Instruction)
+        → HasRest image over here
+            (Load T0 false w from_register (from + (from_at + done * size_of w)) ∷ rest)
+        → Holding filled now
+        → Same now
+        → ((after : Core) (address : ℕ)
+            → HasRest image over (here + 4) rest
+            → Holding filled after
+            → Same after
+            → read T0 after ≡ extend_value false (to_width w) (load (size_of w) address now.bytes)
+            → ((i : ℕ)
+                → i < size_of w
+                → IsByte (part (done * size_of w + i)) (now.bytes (address + i)))
+            → RunsBy image May Goal (here + 4) after)
+        → RunsBy image May Goal here now
+
+    pub copies_by : (old : Bytes) (steps : ℕ) (rest : List Instruction) {here : ℕ} {s : Core}
+        → ((done : ℕ) → done < steps → Loads done)
+        → to_at % size_of w ≡ 0
+        → (0 < steps → to_at + steps * size_of w ≤ count)
+        → HasRest image over here (copy_steps from_register w from from_at to to_at steps ++ rest)
+        → Holding old s
+        → Same s
+        → ((there : ℕ) (after : Core)
+            → HasRest image over there rest
+            → Holding (overwrite (range to_at (steps * size_of w)) part old) after
+            → Same after
+            → RunsBy image May Goal there after)
+        → RunsBy image May Goal here s
+    copies_by old zero rest {here} {s} _ _ _ has frame same next =
+        next here s has
+          (subst (λ them. Holding them s)
+            (λ j i.
+              sym
+                (ap (λ test. elim test as (λ _. Byte) [ true ↦ part (i - to_at) | false ↦ old i ])
+                  (nothing_in i))
+                j)
+            frame)
+          same
+      where
+        nothing_in : (i : ℕ) → in_range (range to_at (0 * size_of w)) i ≡ false
+        nothing_in i = grind_qf
+    copies_by old (suc steps) rest {here} {s} loads to_aligned to_inside has frame same next =
+        let done = steps * size_of w in
+        let whole : suc steps * size_of w ≡ done + size_of w = grind_qf in
+        let to_end = to_inside omega in
+        let load_it = Load T0 false w from_register (from + (from_at + done)) in
+        let store_it = Store w T0 Sp (to + (to_at + done)) in
+        let positive = width_positive w in
+        copies_by old steps (load_it ∷ store_it ∷ rest) (λ done less. loads done (omega only less))
+          to_aligned (λ _. omega only (to_end, whole))
+          (subst (λ them. HasRest image over here them)
+            (append_assoc (copy_steps from_register w from from_at to to_at steps)
+              [ load_it, store_it ] rest)
+            has)
+          frame same
+          λ there now more filled same_now.
+            loads steps omega _ now (overwrite (range to_at done) part old) (store_it ∷ rest) more
+              filled same_now
+              λ after address at_store still same_after is_word are. joins allows (
+                stores_part {over = over} {is_low = is_low} {Goal = RunsBy image May Goal} room
+                  {rest = rest} T0 w target to (to_at + done) count
+                  (overwrite (range to_at done) part old) (λ i. part (done + i)) is_to
+                  (itself (overwrite (range to_at done) part old)) (omega only (to_end, whole))
+                  (multiple to_at steps (size_of w) to_aligned) positive
+                  (λ i less.
+                    subst (IsByte (part (done + i)))
+                      (sym (
+                        ap
+                          (λ word.
+                            stored (size_of w) (low + (to + (to_at + done)))
+                              (truncate (size_of w * 8) word) after.bytes
+                              (low + (to + (to_at + done)) + i))
+                          is_word
+                        ∙ moves_byte w address (low + (to + (to_at + done))) now.bytes after.bytes i
+                            filled.are_bytes less))
+                      (are i less))
+                  at_store still
+                  λ last more kept same_last. ends (
+                    next _ last more
+                      (subst (λ them. InFrame homes start low top them last)
+                        (kept_twice base target
+                            (some_bytes count (overwrite (range to_at done) part old))
+                            (some_bytes count (
+                              overwrite (range (to_at + done) (size_of w)) (λ i. part (done + i))
+                                (overwrite (range to_at done) part old)))
+                          ∙ ap (λ bytes. with_kept base target (some_bytes count bytes))
+                              (one_more to_at done (size_of w) part old
+                                ∙ ap (λ n. overwrite (range to_at n) part old) (sym whole)))
+                        kept)
+                      λ other differs. same_last other ∙ same_after other differs))
+      where
+        itself : (bytes : Bytes)
+            → with_kept base target (some_bytes count bytes) target ≡ some (some_bytes count bytes)
+        itself bytes =
+            let same : eqb target target ≡ true = grind_qf in
+            ap (λ test. cond test (some (some_bytes count bytes)) (base target)) same
+
+  -- From another home
   pub copies :
       (w : Width) (source from size_from from_at to_at : ℕ) (its part old : Bytes) (steps : ℕ)
       (rest : List Instruction) {here : ℕ} {s : Core}
@@ -153,48 +285,32 @@ mod _ {image : Image} {over : ℕ}
       → (0 < steps → from_at + steps * size_of w ≤ size_from)
       → (0 < steps → to_at + steps * size_of w ≤ count)
       → ((i : ℕ) → i < steps * size_of w → its (from_at + i) ≡ part i)
-      → HasRest image over here (copy_steps w from from_at to to_at steps ++ rest)
+      → HasRest image over here (copy_steps Sp w from from_at to to_at steps ++ rest)
       → Holding old s
       → ((there : ℕ) (after : Core)
           → HasRest image over there rest
           → Holding (overwrite (range to_at (steps * size_of w)) part old) after
           → Runs image (range low (top - low)) Goal there after)
       → Runs image (range low (top - low)) Goal here s
-  copies w source from size_from from_at to_at its part old zero rest {here} {s} _ _ _ _ _ _ _ _ has
-        frame next =
-      next here s has (
-        subst (λ them. Holding them s)
-          (λ j i.
-            sym
-              (ap (λ test. elim test as (λ _. Byte) [ true ↦ part (i - to_at) | false ↦ old i ])
-                (nothing_in i))
-              j)
-          frame)
+  copies w source from size_from from_at to_at its part old steps rest {s = s} is_from is_kept apart
+        from_aligned to_aligned from_inside to_inside same has frame next =
+      copies_by (λ _ stays. stays) Sp w from from_at to_at part s old steps rest loads to_aligned
+        to_inside has frame (λ _ _. refl) λ there after more filled _. next there after more filled
     where
-      nothing_in : (i : ℕ) → in_range (range to_at (0 * size_of w)) i ≡ false
-      nothing_in i = grind_qf
-  copies w source from size_from from_at to_at its part old (suc steps) rest {here} {s} is_from
-        is_kept apart from_aligned to_aligned from_inside to_inside same has frame next =
-      let done = steps * size_of w in
-      let whole : suc steps * size_of w ≡ done + size_of w = grind_qf in
-      let from_end = from_inside omega in
-      let to_end = to_inside omega in
-      let load_it = Load T0 false w Sp (from + (from_at + done)) in
-      let store_it = Store w T0 Sp (to + (to_at + done)) in
-      let positive = width_positive w in
-      copies w source from size_from from_at to_at its part old steps (load_it ∷ store_it ∷ rest)
-        is_from is_kept apart from_aligned to_aligned (λ _. omega only (from_end, whole))
-        (λ _. omega only (to_end, whole)) (λ i less. same i (omega only (less, whole)))
-        (subst (λ them. HasRest image over here them)
-          (append_assoc (copy_steps w from from_at to to_at steps) [ load_it, store_it ] rest) has)
-        frame
-        λ there now more filled.
-          let held = filled.has_homes source (some_bytes size_from its) (
-            ap
-              (λ test.
-                cond test (some (some_bytes count (overwrite (range to_at done) part old)))
-                  (base source))
-              apart
+      loads : (done : ℕ)
+          → done < steps
+          → Loads {May = StaysIn (range low (top - low))}
+              (λ _ stays. stays)
+              Sp w from from_at to_at part s done
+      loads count_done less here now filled rest has frame same_now go =
+          let done = count_done * size_of w in
+          let positive = width_positive w in
+          let one_more : (count_done + 1) * size_of w ≡ done + size_of w = grind_qf in
+          let within : (count_done + 1) * size_of w ≤ steps * size_of w =
+            native.Nat.mul-le-mul_right (size_of w) (omega only less) in
+          let from_end = from_inside (omega only less) in
+          let held = frame.has_homes source (some_bytes size_from its) (
+            ap (λ test. cond test (some (some_bytes count filled)) (base source)) apart
             ∙ is_kept) in
           let same_home : held.home ≡ from =
             some-injective held.home from (sym held.is_home ∙ is_from) in
@@ -203,51 +319,95 @@ mod _ {image : Image} {over : ℕ}
             subst (λ size. held.home + size_from ≤ next_of homes size source) long held.fits in
           let address = low + (from + (from_at + done)) in
           let word = extend_value false (to_width w) (load (size_of w) address now.bytes) in
-          loads_part {over = over} {is_low = is_low} {Goal = Goal} room {rest = store_it ∷ rest} T0
-            false w source from (from_at + done) word refl is_from
-            (omega only (fits, same_home, from_end, whole))
-            (multiple from_at steps (size_of w) from_aligned) positive refl more filled
-            λ after at_store still is_word _.
-              stores_part {over = over} {is_low = is_low} {Goal = Goal} room {rest = rest} T0 w
-                target to (to_at + done) count (overwrite (range to_at done) part old)
-                (λ i. part (done + i)) is_to (itself (overwrite (range to_at done) part old))
-                (omega only (to_end, whole)) (multiple to_at steps (size_of w) to_aligned) positive
-                (λ i less.
-                  subst (IsByte (part (done + i)))
-                    (sym (
-                      ap
-                        (λ word.
-                          stored (size_of w) (low + (to + (to_at + done)))
-                            (truncate (size_of w * 8) word) after.bytes
-                            (low + (to + (to_at + done)) + i))
-                        is_word
-                      ∙ moves_byte w address (low + (to + (to_at + done))) now.bytes after.bytes i
-                          filled.are_bytes less))
-                    (subst (λ it. IsByte it (now.bytes (address + i)))
-                      (ap its {x = from_at + done + i} {y = from_at + (done + i)} omega
-                        ∙ same (done + i) (omega only (less, whole)))
-                      (subst (λ a. IsByte (its (from_at + done + i)) (now.bytes a))
-                        {x = low + held.home + (from_at + done + i)} {y = address + i}
-                        (omega only same_home)
-                        (held.is_there (from_at + done + i) (omega only (less, from_end, whole))))))
-                at_store still
-                λ last more kept. next _ last more (
-                  subst (λ them. InFrame homes start low top them last)
-                    (kept_twice base target
-                        (some_bytes count (overwrite (range to_at done) part old))
-                        (some_bytes count (
-                          overwrite (range (to_at + done) (size_of w)) (λ i. part (done + i))
-                            (overwrite (range to_at done) part old)))
-                      ∙ ap (λ bytes. with_kept base target (some_bytes count bytes))
-                          (one_more to_at done (size_of w) part old
-                            ∙ ap (λ n. overwrite (range to_at n) part old) (sym whole)))
-                    kept)
-    where
-      multiple : (at steps step : ℕ) → at % step ≡ 0 → (at + steps * step) % step ≡ 0
-      multiple at steps step is = native.Nat.add-mul-mod_self_right at steps step ∙ is
+          loads_part {over = over} {is_low = is_low} {Goal = Goal} room {rest = rest} T0 false w
+            source from (from_at + done) word refl is_from
+            (omega only (fits, same_home, from_end, one_more, within))
+            (multiple from_at count_done (size_of w) from_aligned) positive refl has frame
+            λ after more still is_word others _.
+              go after address more still
+                (λ other differs. others other differs ∙ same_now other differs) is_word
+                λ i less_i.
+                  subst (λ it. IsByte it (now.bytes (address + i)))
+                    (ap its {x = from_at + done + i} {y = from_at + (done + i)} omega
+                      ∙ same (done + i) (omega only (less_i, one_more, within)))
+                    (subst (λ a. IsByte (its (from_at + done + i)) (now.bytes a))
+                      {x = low + held.home + (from_at + done + i)} {y = address + i}
+                      (omega only same_home)
+                      (held.is_there (from_at + done + i)
+                        (omega only (less_i, from_end, one_more, within))))
 
-      itself : (bytes : Bytes)
-          → with_kept base target (some_bytes count bytes) target ≡ some (some_bytes count bytes)
-      itself bytes =
-          let same : eqb target target ≡ true = grind_qf in
-          ap (λ test. cond test (some (some_bytes count bytes)) (base target)) same
+  -- From outside the frame, behind the address in a register
+  pub copies_in :
+      (lent : ℕ → Bool) (r : Register) (w : Width) (address : ℕ) (part old : Bytes) (steps : ℕ)
+      (rest : List Instruction) {here : ℕ} {s : Core}
+      → eqb (number r) (number T0) ≡ false
+      → read r s ≡ address
+      → address % size_of w ≡ 0
+      → top ≤ address
+      → address + steps * size_of w < 2 ^ 47
+      → steps * size_of w ≤ count
+      → count ≤ 2 ^ 11
+      → ((i : ℕ) → i < steps * size_of w → lent (address + i) ≡ true)
+      → ((i : ℕ) → i < steps * size_of w → IsByte (part i) (start.bytes (address + i)))
+      → HasRest image over here (copy_steps r w 0 0 to 0 steps ++ rest)
+      → Holding old s
+      → ((there : ℕ) (after : Core)
+          → HasRest image over there rest
+          → Holding (overwrite (range 0 (steps * size_of w)) part old) after
+          → ((other : Register)
+              → eqb (number other) (number T0) ≡ false
+              → read other after ≡ read other s)
+          → RunsBy image (MayTake (range low (top - low)) lent) Goal there after)
+      → RunsBy image (MayTake (range low (top - low)) lent) Goal here s
+  copies_in lent r w address part old steps rest {s = s} differs has_address aligned above is_near
+        inside small are_lent are_there has frame next =
+      copies_by (λ _. in_frame) r w 0 0 0 part s old steps rest loads (nothing_over w)
+        (λ _. omega only inside) has frame (λ _ _. refl) next
+    where
+      May : Option Access → Type 0
+      May = MayTake (range low (top - low)) lent
+
+      loads : (done : ℕ) → done < steps → Loads {May = May} (λ _. in_frame) r w 0 0 0 part s done
+      loads count_done less here now filled rest has frame same_now go =
+          let done = count_done * size_of w in
+          let positive = width_positive w in
+          let one_more : (count_done + 1) * size_of w ≡ done + size_of w = grind_qf in
+          let within : (count_done + 1) * size_of w ≤ steps * size_of w =
+            native.Nat.mul-le-mul_right (size_of w) (omega only less) in
+          let from = address + done in
+          let word = extend_value false (to_width w) (load (size_of w) from now.bytes) in
+          let i = Load T0 false w r (0 + (0 + done)) in
+          let at : effective r (0 + (0 + done)) now ≡ from =
+            effective_at r (0 + (0 + done)) address now (same_now r differs ∙ has_address)
+              (omega only (within, one_more, inside, small, positive))
+              (omega only (within, one_more, is_near))
+            ∙ ap (address +◌) omega in
+          let passes : AllPass lent (range from (size_of w)) = record {
+            each = λ a from_start before.
+                subst (λ a. lent a ≡ true) {x = address + (a - address)} {y = a}
+                  (omega only from_start)
+                  (are_lent (a - address) (omega only (from_start, before, one_more, within)));
+            is_low = omega only (one_more, within, is_near);
+            is_aligned = multiple address count_done (size_of w) aligned;
+          } in
+          let it = sets T0 word refl frame in
+          goes_by image May is_low i rest has tt refl
+            (subst (λ a. MayTake (range low (top - low)) lent (some (reads (range a (size_of w)))))
+              (sym at) (from_caller passes))
+            λ more.
+              subst (RunsBy image May Goal (here + 4))
+                (sym (
+                  ap
+                    (λ a.
+                      set T0 (extend_value false (to_width w) (load (size_of w) a now.bytes)) now)
+                    at))
+                (go (set T0 word now) from more it.0
+                  (λ other apart. it.2 other apart ∙ same_now other apart) it.1
+                  λ i less_i.
+                    let inside_i : done + i < steps * size_of w =
+                      omega only (less_i, one_more, within) in
+                    subst (IsByte (part (done + i)))
+                      (sym (
+                        frame.keeps_bytes (from + i) (grind_qf only above)
+                        ∙ ap start.bytes {x = from + i} {y = address + (done + i)} omega))
+                      (are_there (done + i) inside_i))

@@ -27,7 +27,7 @@ from Rattle.riscv_backend.specs.Frames use AreNear, IsFrame
 from Rattle.riscv_backend.specs.Lemmas.Emits use
     binary_code, both, cast_code, function_code, is_argument, is_number, is_scalar, kind_has_code,
     known_code, load_code, no_projections, nothing, on_bool, on_some, one, saturating_code,
-    some-same, store_code, store_more, unary_code
+    some-same, store_code, unary_code
 from Rattle.riscv_backend.specs.Lemmas.Frames use are_near, as_many
 from Rattle.riscv_backend.specs.Lemmas.Puts use
     all_arms, arms_before, arms_before_last, before_last, element_of_map, fits_if_wide, from_end,
@@ -44,9 +44,10 @@ from Rattle.riscv_backend.types use
 from Rattle.riscv_refinement.specs.Code use
     Shapes, bytes_of as bytes_in, code_body, code_fields, code_load, code_return, code_store,
     copy_from, cross, end_from, fits_in_words, frame_size, has_code, has_place, home_bytes,
-    homes_from, homes_of, jump, load_operand, mask_byte, natural, scalar_of, store_home,
-    store_parameters, struct_of, unextend, widest
-from Rattle.riscv_refinement.specs.Lemmas.Arguments use found_or
+    homes_from, homes_of, jump, load_operand, mask_byte, natural, scalar_of, struct_of,
+    take_parameter, takes_slot, unextend, widest
+from Rattle.riscv_refinement.specs.Convention use word_register
+from Rattle.riscv_refinement.specs.Lemmas.Parameters use found_or
 from RattleLanguage.Options use all, bind, is_some
 from RattleLanguage.Syntax use Ty, arm, local_types, otherwise, ◌⨾◌
 from RattleLanguage.Value use width
@@ -808,37 +809,54 @@ statement-compute-returns known = elim known.after-match-value.branch [
   | inr (inr (inr (inr (inr (inr way))))) ↦ rw way.value-2-is tt
 ]
 
-pub function-store_parameters-loop-index-preserved :
-    goal.function-store_parameters-loop-index-preserved-goal
-function-store_parameters-loop-index-preserved known = λ last others.
-    let index = known.loop-index.index in
-    let next : (index + 1) % 2 ^ 32 ≡ index + 1 =
-      grind_qf only (known.requires, known.loop-index-test.is) in
-    let left : known.args.count - (index + 1) ≡ known.args.count - index - 1 = omega in
-    known.loop-index.invariant last (
-      store_more known.args.homes.now index (known.args.count - index)
-        (omega only known.loop-index-test.is)
+pub function-take_slots-loop-ty-preserved : goal.function-take_slots-loop-ty-preserved-goal
+function-take_slots-loop-ty-preserved known =
+    let next = rw known.in-Some.is at known.next.ensures.value.lower in
+    let here = known.takes_slot.ensures.value known.if-not-takes_slot.is in
+    λ rest. known.loop-ty.invariant (rw next (rw (here, rest) refl))
+
+pub function-take_slots-returns : goal.function-take_slots-returns-goal
+function-take_slots-returns known =
+    λ _. known.loop-ty.invariant (rw (rw known.in-None.is at known.next.ensures.value.lower).0 refl)
+
+pub function-take_parameters-loop-ty-preserved :
+    goal.function-take_parameters-loop-ty-preserved-goal
+function-take_parameters-loop-ty-preserved known =
+    let next = rw known.in-Some.is at known.next.ensures.value.lower in
+    let (count, onward) = known.loop-ty.invariant in
+    let frame = known.args.frame.now in
+    let ty = ty_of known.in-Some.field-0 in
+    let here : Emits known.loop-ty.out
+        (some (
+          take_parameter (shapes_in frame) ty (word_register known.loop-ty.index)
+            (get_or frame.homes known.loop-ty.index 0)))
+        known.borrow-take_parameter.new =
+      subst
+        (λ r.
+          Emits known.loop-ty.out
+            (some
+              (take_parameter (shapes_in frame) ty r (get_or frame.homes known.loop-ty.index 0)))
+            known.borrow-take_parameter.new)
+        (is_argument known.loop-ty.index _ known.element-value.is)
         (subst
-          (λ r.
-            Emits known.loop-index.out (some [ store_home r (get_or known.args.homes.now index 0) ])
-              known.borrow-store_home.new)
-          (is_argument index _ known.element-value.is)
-          (subst
-            (λ home.
-              Emits known.loop-index.out (some [ store_home known.element-value.value home ])
-                known.borrow-store_home.new)
-            (sym (found_or known.args.homes.now index _ known.element-homes.is))
-            known.store_home.ensures.value))
-        (rw (next, left) at others))
+          (λ home.
+            Emits known.loop-ty.out
+              (some (take_parameter (shapes_in frame) ty known.element-value.value home))
+              known.borrow-take_parameter.new)
+          (sym (
+            found_or frame.homes known.loop-ty.index _ (
+              subst
+                (λ homes. get_elem? homes known.loop-ty.index ≡ some known.element-value-2.value)
+                known.deref.ensures.value known.element-value-2.is)))
+          (rw known.in_ok-take_parameter.is at known.take_parameter.ensures.value)) in
+    let one_more : known.index.result ≡ known.loop-ty.index + 1 = known.index.is in
+    (omega only (count, one_more, ap length next),
+      λ last others. onward last (rw next (both here (rw one_more at others))))
 
-pub function-store_parameters-returns : goal.function-store_parameters-returns-goal
-function-store_parameters-returns known =
-    let none_left : known.args.count - known.loop-index.index ≡ 0 =
-      omega only known.loop-index-test.is in
-    known.loop-index.invariant _ (rw none_left (nothing _ _ known.end-out))
-
-abbrev all_have : List Mir-Ty → Bool
-all_have types = all (λ ty. has_code (scalar_of ty)) (map ty_of types)
+pub function-take_parameters-returns : goal.function-take_parameters-returns-goal
+function-take_parameters-returns known =
+    known.loop-ty.invariant.1 _
+      (rw (rw known.in-None.is at known.next.ensures.value.lower).0 (nothing _ _ known.end-out))
 
 has_near : {homes : List ℕ} {types : List Mir-Ty} {frame : Frame}
     → homes ≡ frame.homes
@@ -847,9 +865,8 @@ has_near : {homes : List ℕ} {types : List Mir-Ty} {frame : Frame}
 has_near {types = types} {frame = frame} same is =
     subst AreNear (sym same) (are_near (map ty_of types) frame is)
 
-pub function-compile-store_parameters-requires :
-    goal.function-compile-store_parameters-requires-goal
-function-compile-store_parameters-requires known =
+pub function-compile-take_parameters-requires : goal.function-compile-take_parameters-requires-goal
+function-compile-take_parameters-requires known =
     let function = known.args.function.now in
     let types : known.borrow-append-2.new ≡ function.parameters ++ function.variables =
       known.append.ensures.elements
@@ -857,26 +874,23 @@ function-compile-store_parameters-requires known =
           (known.collect.ensures.value ∙ known.clone-3.ensures.value) in
     let (frame, _, _) =
       known.lay_out-frame.ensures.value known.in_ok-frame.field-0 known.in_ok-frame.is in
-    let count : length known.deref-2.result.now ≡ length known.deref.result.now =
-      ap length (known.deref-2.ensures.value ∙ frame.are_homes)
+    let count : length known.in_ok-frame.field-0.homes ≡ length known.deref.result.now =
+      ap length frame.are_homes
       ∙ as_many (shapes_in known.in_ok-frame.field-0) (map ty_of known.deref.result.now)
       ∙ length-map known.deref.result.now ty_of in
     let all : length known.deref.result.now
         ≡ length function.parameters + length function.variables =
       ap length (known.deref.ensures.value ∙ types)
       ∙ length-append function.parameters function.variables in
-    let parameters = known.parameters.is ∙ known.len-3.ensures.value in
+    let parameters : length known.clone-4.result ≡ length function.parameters =
+      ap length known.clone-4.ensures.value in
     (omega only (parameters, known.len.ensures.value, known.if-len-gt8.is),
       omega only (count, all, parameters),
-      has_near {types = known.deref.result.now} known.deref-2.ensures.value frame)
+      are_near (map ty_of known.deref.result.now) known.in_ok-frame.field-0 frame)
 
 pub function-compile-returns : goal.function-compile-returns-goal
 function-compile-returns known = λ bytes same needs is_plain nest.
     let function = known.args.function.now in
-    let parameters : known.parameters.result ≡ length (map ty_of function.parameters) =
-      known.parameters.is
-      ∙ known.len-3.ensures.value
-      ∙ sym (length-map function.parameters ty_of) in
     let types : known.borrow-append-2.new ≡ function.parameters ++ function.variables =
       known.append.ensures.elements
       ∙ ap₂ (λ xs ys. xs ++ ys) (known.collect-types.ensures.value ∙ known.clone-2.ensures.value)
@@ -899,21 +913,21 @@ function-compile-returns known = λ bytes same needs is_plain nest.
       frame.are_homes ∙ ap (λ shapes. homes_of shapes types_of) same_shapes in
     let is_size : known.in_ok-frame.field-0.size ≡ frame_size shapes types_of =
       frame.is_size ∙ ap (λ shapes. frame_size shapes types_of) same_shapes in
-    let body : Emits known.borrow-store_parameters.new
+    let body : Emits known.borrow-take_parameters.new
         (code_body shapes (local_types (written_function_of function))
           (frame_size shapes (local_types (written_function_of function))) 0 []
           (written_function_of function).body)
         known.borrow-compile_body.new =
       rw (ap (map ty_of) types ∙ map-append ty_of function.parameters function.variables,
-          known.clone-4.ensures.value, is_size)
+          known.clone-5.ensures.value, is_size)
         at
         (subst
           (λ them.
-            Emits known.borrow-store_parameters.new
+            Emits known.borrow-take_parameters.new
               (code_body shapes (map ty_of them) known.in_ok-frame.field-0.size 0 []
-                (body_of known.clone-4.result))
+                (body_of known.clone-5.result))
               known.borrow-compile_body.new)
-          known.deref-3.ensures.value
+          known.deref-2.ensures.value
           (rw (known.in_ok-compile_body.is, same_shapes) at known.compile_body.ensures.value)) in
     let ends : known.borrow-compile_body.new ≡ bytes = cc only same in
     rw (known.in-Start.is, sym ends)
@@ -942,27 +956,25 @@ function-compile-returns known = λ bytes same needs is_plain nest.
               (ty_of function.result)
             ≡ true)
           has_terms (known.fits_in_words.ensures.value known.if-not-fits_in_words.is))
-        (subst (λ types. all_have types ≡ true) known.clone.ensures.value
-          (known.have_code.ensures.value known.if-not-have_code.is))
+        (subst (λ types. all (takes_slot shapes) (map ty_of types) ≡ true) known.clone.ensures.value
+          (subst
+            (λ has.
+              all (takes_slot (shapes_from has (answers_of known.args.layouts.now)))
+                (map ty_of known.clone.result)
+              ≡ true)
+            has_terms (known.take_slots.ensures.value known.if-not-take_slots.is)))
         (subst (λ types. all (has_place shapes) (map ty_of types) ≡ true)
-          known.clone-else-not-have_code.ensures.value
+          known.clone-else-not-take_slots.ensures.value
           (subst
             (λ has.
               all (has_place (shapes_from has (answers_of known.args.layouts.now)))
-                (map ty_of known.clone-else-not-have_code.result)
+                (map ty_of known.clone-else-not-take_slots.result)
               ≡ true)
             has_terms (known.have_places.ensures.value known.if-not-have_places.is)))
         (subst (λ n. Emits [] (some [ OpImm Addi Sp Sp (2 ^ 12 - n) ]) known.borrow-emit.new)
           is_size (rw known.new-out.ensures.value at known.emit.ensures.value))
-        (subst
-          (λ n.
-            Emits known.borrow-emit.new
-              (some (
-                store_parameters (homes_of shapes (local_types (written_function_of function))) 0
-                  n))
-              known.borrow-store_parameters.new)
-          parameters
-          (rw (known.deref-2.ensures.value, are_homes) at known.store_parameters.ensures.value))
+        (rw (are_homes, same_shapes, known.clone-4.ensures.value) at
+          (rw known.in_ok-take_parameters.is at known.take_parameters.ensures.value))
         body)
 
 -- ## The end of the code
@@ -1798,7 +1810,7 @@ structs-copy-loop-index-preserved known =
       grind_qf only (is_few, known.loop-index-test.is) in
     let is_step = known.step.is ∙ known.moved_by.ensures.value in
     rw next (
-      step_more known.args.width known.args.from known.args.to index
+      step_more known.args.base known.args.width known.args.from known.args.to index
         (known.args.from + index * known.step.result) (known.args.to + index * known.step.result)
         (rw is_step refl) (rw is_step refl) known.loop-index.invariant known.emit.ensures.value
         known.emit-2.ensures.value)
