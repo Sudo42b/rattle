@@ -9,7 +9,7 @@ from Rattle.riscv_refinement.specs.Lemmas.Contents use stored_alike
 from Rattle.riscv_refinement.specs.Lemmas.Places use AreTyped
 from Rattle.riscv_refinement.specs.Lemmas.Runs use
     HasRoom, InFrame, Kept, kept_size, next_of, shows_same, stored_are_bytes, stored_elsewhere
-from Rattle.riscv_refinement.specs.Lemmas.Values use HasPublic, HavePublic
+from Rattle.riscv_refinement.specs.Lemmas.Values use HasPublic, HavePublic, IsOpen
 from Rattle.riscv_refinement.specs.Processor use AllPass
 from RattleDenotation.Context use Context
 from RattleDenotation.Expressions use Locals
@@ -21,9 +21,11 @@ from RattleFunction.Proofs.Frame use Grows, stays_public
 from RattleFunction.Proofs.Moves use has_reached_bytes, loaded_from
 from RattleLanguage.Bytes use Bytes, Range, in_range, overwrite, range
 from RattleLanguage.Options use any
+from RattleLanguage.Proofs.Options use All
 from RattleLanguage.Syntax use Ty
 from RattleLanguage.Value use
-    Pointer, Provenance, Value, Values, aggregate, next_value, no_values, ptr
+    Byte, Pointer, Provenance, Value, Values, aggregate, any_bytes, byte, next_value, no_values,
+    ptr, uninit
 use RattleMachine.History
 from RattleMachine.World use access_at
 from RattleMemory.Memory use Memory, load_bytes, store_bytes
@@ -31,7 +33,7 @@ from RattleMemory.Result use done
 from native.Bool use eqb
 from native.List use get_elem?
 from std.Bool use Bool, false, true, ◌&&◌
-from std.List use List
+from std.List use List, [], ◌∷◌
 from std.Option use Option
 from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
 
@@ -201,12 +203,21 @@ frame_after_access {start} {s} {homes = homes} {room_size = room_size} {low = lo
 
 mod _ {setting : Setting} (Describes : Provenance → Type 0) {memory after : Memory}
     (grows : Grows setting memory after) where
+  all_open_stay : (list : List Byte)
+      → All (IsOpen (IsPublic Describes memory)) list
+      → All (IsOpen (IsPublic Describes after)) list
+  all_open_stay [] _ = tt
+  all_open_stay (byte _ it ∷ rest) are =
+      (stays_public Describes grows it are.0, all_open_stay rest are.1)
+  all_open_stay (uninit ∷ rest) are = (tt, all_open_stay rest are.1)
+
   mutual
     stays : (value : Value)
         → HasPublic (IsPublic Describes memory) value
         → HasPublic (IsPublic Describes after) value
     stays (ptr pointer) is_public = stays_public Describes grows pointer.provenance is_public
     stays (aggregate _ _ values) are_public = all_stay values are_public
+    stays (any_bytes _ list) are_public = all_open_stay list are_public
     stays _ _ = tt
 
     all_stay : (values : Values)

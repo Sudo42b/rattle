@@ -4,10 +4,10 @@
 -- The tree of a covered function, after it has reserved its frame: it faults, or it runs its body
 -- with well-typed arguments in its first locals.
 
-from Prim.Native.Nat use suc, zero, ℕ
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
 from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
 from Rattle.riscv_refinement.specs.Code use
-    AreSound, Scalar, Shapes, has_code, has_place, scalar_of, struct_of
+    AreSound, IsStruct, Scalar, Shapes, fits_in_words, has_code, has_place, scalar_of, struct_of
 from Rattle.riscv_refinement.specs.Lemmas.Bodies use AreKnown
 from Rattle.riscv_refinement.specs.Lemmas.Values use
     CanCarry, HasPublic, IsA, carried, type_of_scalar, typed
@@ -27,7 +27,7 @@ from RattleLanguage.Value use Provenance, Value
 from RattleTrees.Node use fault, ◌⊕◌
 from RattleTrees.Proofs.Tree use fault-bind, pure-bind
 from RattleTrees.Tree use Tree, node, ◌>>=◌
-from native.Bool use eqb
+from native.Bool use eqb, leb
 from native.List use get_elem?, length
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
@@ -68,6 +68,18 @@ scalar_for ty has = by_kind (scalar_of ty) refl has
         → (kind : Scalar) × (scalar_of ty ≡ some kind) × (has_code (some kind) ≡ true)
     by_kind (some kind) is has = (kind, is, has)
     by_kind none _ never = absurd (cc only never)
+
+-- What comes back in registers
+pub data IsResult (context : Context) (shapes : Shapes) (ty : Ty) (own : Concrete) : Type 0 where
+  a_scalar : (kind : Scalar)
+      → CanCarry kind
+      → concrete context ty ≡ some (type_of_scalar kind)
+      → own ≡ type_of_scalar kind
+      → IsResult context shapes ty own
+  a_struct : (id : ShapeId) (struct : IsStruct shapes context ty id)
+      → shapes.size id ≤ 16
+      → own ≡ struct.own
+      → IsResult context shapes ty own
 
 mod _ (context : Context) (has_words : context.declarations.target.pointer_size ≡ bits64) where
   pub is_a : {Public : Provenance → Type 0} (ty : Ty) (value : Value)
@@ -121,6 +133,35 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
         let here = place_has_layout ty (grind_qf only have) in
         let others = have_layouts rest (grind_qf only have) in grind_qf only (here, others)
 
+    pub result_of : (ty : Ty)
+        → fits_in_words shapes ty ≡ true
+        → (own : Concrete) × (concrete context ty ≡ some own) × IsResult context shapes ty own
+    result_of ty fits = by_code (has_code (scalar_of ty)) (struct_of shapes ty) refl refl fits
+      where
+        by_code : (test : Bool) (found : Option ShapeId)
+            → has_code (scalar_of ty) ≡ test
+            → struct_of shapes ty ≡ found
+            → test || elim found [ some id ↦ leb (shapes.size id) 16 | none ↦ false ] ≡ true
+            → (own : Concrete) × (concrete context ty ≡ some own) × IsResult context shapes ty own
+        by_code true _ code _ _ =
+            let (kind, is, code) = scalar_for ty code in
+            let (is_type, can) = carried context has_words ty kind is code in
+            (type_of_scalar kind, is_type, a_scalar kind can is_type refl)
+        by_code false (some id) _ is few =
+            let struct = sound.structs ty id is in
+            (struct.own, struct.is_type, a_struct id struct (grind_qf only few) refl)
+        by_code false none _ _ never = absurd (cc only never)
+
+    result_has_place : (ty : Ty) → fits_in_words shapes ty ≡ true → has_place shapes ty ≡ true
+    result_has_place ty fits = by_code (has_code (scalar_of ty)) (struct_of shapes ty) fits
+      where
+        by_code : (test : Bool) (found : Option ShapeId)
+            → test || elim found [ some id ↦ leb (shapes.size id) 16 | none ↦ false ] ≡ true
+            → test || is_some found ≡ true
+        by_code true _ _ = refl
+        by_code false (some _) _ = refl
+        by_code false none never = never
+
   -- Each argument is of its parameter's type.
   pub known_arguments : {Public : Provenance → Type 0} (arguments : List Value) (types : List Ty)
       → HaveCode types
@@ -173,8 +214,8 @@ entered declarations f generic_args arguments result =
 
 mod _ (declarations : Declarations) (has_words : declarations.target.pointer_size ≡ bits64)
     (f : Function) (is_plain : f.generics.parameter_count ≡ 0)
-    (have_values : HaveValues declarations f.generics)
-    (has_result : has_code (scalar_of f.result) ≡ true) (shapes : Shapes)
+    (have_values : HaveValues declarations f.generics) (shapes : Shapes)
+    (has_result : fits_in_words shapes f.result ≡ true)
     (sound : Starts declarations f.generics → AreSound shapes (own_context declarations f.generics))
     (have : HaveCode f.parameters) (places : all (has_place shapes) f.variables ≡ true) where
   abbrev context : Context
@@ -189,9 +230,7 @@ mod _ (declarations : Declarations) (has_words : declarations.target.pointer_siz
     pub has_none : generic_args ≡ []
     pub starts : Starts declarations f.generics
     pub are_typed : have_types context arguments f.parameters ≡ true
-    pub kind : Scalar
-    pub can : CanCarry kind
-    pub is_result : result ≡ type_of_scalar kind
+    pub is_result : IsResult context shapes f.result result
     pub is_tree : entered declarations f generic_args arguments result ≡ body_tree arguments
 
   abbrev HasNone : List Concrete → Type 0
@@ -199,7 +238,9 @@ mod _ (declarations : Declarations) (has_words : declarations.target.pointer_siz
 
   can_go : Starts declarations f.generics → can_start context f ≡ true
   can_go starts =
-      let here = has_layout context has_words f.result has_result in
+      let here =
+        place_has_layout context has_words shapes (sound starts) f.result
+          (result_has_place context has_words shapes (sound starts) f.result has_result) in
       let others =
         have_layouts context has_words shapes (sound starts) (local_types f)
           (all_places shapes f.parameters f.variables have places) in
@@ -249,23 +290,20 @@ mod _ (declarations : Declarations) (has_words : declarations.target.pointer_siz
       with_locals locals = run_body context (local_types f) f.body locals >>= λ flow.
           or_fault (returned_value context f.result flow)
 
-      by_types : (kind : Scalar) (test : Bool)
-          → CanCarry kind
+      by_types : (test : Bool)
           → HasNone generic_args
-          → result ≡ type_of_scalar kind
+          → IsResult context shapes f.result result
           → entered declarations f generic_args arguments result ≡ run_function context f arguments
           → have_types context arguments f.parameters ≡ test
           → Result
-      by_types _ false _ _ _ goes wrong = inl (
+      by_types false _ _ goes wrong = inl (
           goes
           ∙ ap (λ t. or_fault (only_if t (get_elem? arguments)) >>= with_locals) wrong
           ∙ fault-bind with_locals)
-      by_types kind true can has_none is_result goes right = inr (record {
+      by_types true has_none is_result goes right = inr (record {
         has_none = has_none.0;
         starts = has_none.1;
         are_typed = right;
-        kind = kind;
-        can = can;
         is_result = is_result;
         is_tree =
             goes
@@ -276,18 +314,18 @@ mod _ (declarations : Declarations) (has_words : declarations.target.pointer_siz
       onward : Unit {0} → Tree (Op ⊕ Call) Value
       onward _ = run_function context f arguments
 
-      by_result : (kind : Scalar) (test : Bool)
-          → CanCarry kind
+      by_result : (own : Concrete) (test : Bool)
+          → IsResult context shapes f.result own
           → HasNone generic_args
-          → concrete context f.result ≡ some (type_of_scalar kind)
+          → concrete context f.result ≡ some own
           → entered declarations f generic_args arguments result
             ≡ (or_fault (check_result context f result) >>= onward)
-          → same_type (type_of_scalar kind) result ≡ test
+          → same_type own result ≡ test
           → Result
-      by_result kind test can has_none is_type goes same = by_test test same
+      by_result own test is_result has_none is_type goes same = by_test test same
         where
           checked : (test : Bool)
-              → same_type (type_of_scalar kind) result ≡ test
+              → same_type own result ≡ test
               → entered declarations f generic_args arguments result
                 ≡ (or_fault (only_if test tt) >>= onward)
           checked test same =
@@ -298,11 +336,12 @@ mod _ (declarations : Declarations) (has_words : declarations.target.pointer_siz
                   is_type
               ∙ ap (λ t. or_fault (only_if t tt) >>= onward) same
 
-          by_test : (test : Bool) → same_type (type_of_scalar kind) result ≡ test → Result
+          by_test : (test : Bool) → same_type own result ≡ test → Result
           by_test false differs = inl (checked false differs ∙ fault-bind onward)
           by_test true same =
-              by_types kind (have_types context arguments f.parameters) can has_none
-                (sym (eq_of_same_type (type_of_scalar kind) result same))
+              by_types (have_types context arguments f.parameters) has_none
+                (subst (IsResult context shapes f.result) (eq_of_same_type own result same)
+                  is_result)
                 (checked true same ∙ pure-bind tt onward) refl
 
       by_context :
@@ -312,9 +351,9 @@ mod _ (declarations : Declarations) (has_words : declarations.target.pointer_siz
       by_context (inr missing) =
           inl (ap (λ it. or_fault it >>= with_context) missing ∙ fault-bind with_context)
       by_context (inl (has_none, is_context)) =
-          let (kind, is, code) = scalar_for f.result has_result in
-          let (is_type, can) = carried context has_words f.result kind is code in
-          by_result kind (same_type (type_of_scalar kind) result) can has_none is_type
+          let (own, is_type, is_result) =
+            result_of context has_words shapes (sound has_none.1) f.result has_result in
+          by_result own (same_type own result) is_result has_none is_type
             (ap (λ it. or_fault it >>= with_context) is_context
               ∙ pure-bind context with_context
               ∙ ap

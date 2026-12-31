@@ -14,10 +14,10 @@ use crate::emit::{emit, load_constant};
 use crate::ending::{Ending, emit_jump, emit_jump_back};
 use crate::frame::Frame;
 use crate::statement::{Scalar, load_operand, operand_scalar, store_to, widen};
-use crate::structs::assign;
+use crate::structs::{assign, load_result};
 use mir::{Arm, Body, Element, IntTy, List, Operand, Statement, Ty};
 use riscv_assembler::Instruction::{Branch, Jalr, OpImm};
-use riscv_assembler::Register::{A0, Ra, Sp, T0, T1, Zero};
+use riscv_assembler::Register::{Ra, Sp, T0, T1, Zero};
 use riscv_assembler::{BranchOp, ImmOp};
 
 /// Emits the code of a function's body, whose locals have these types, in this frame.
@@ -112,7 +112,7 @@ fn put_statement(
             emit_jump(&mut piece, ending.left_to(depth as usize)?)?;
         }
         Statement::Return(source) => {
-            load_operand(&mut piece, types, homes, A0, source)?;
+            load_result(&mut piece, types, frame, source)?;
             emit(&mut piece, OpImm(ImmOp::Addi, Sp, Sp, frame.size));
             emit(&mut piece, Jalr(Zero, Ra, 0));
         }

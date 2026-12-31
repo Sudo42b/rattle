@@ -13,33 +13,32 @@ from Rattle.riscv_assembler.specs.Instructions use
 from Rattle.riscv_assembler.specs.Machine use
     CanExecute, Core, access_of, destination, effective, execute, read, read_number, set, stored
 from Rattle.riscv_refinement.specs.Code use
-    AreSound, Plan, Scalar, code_body, code_of, frame_size, has_code, has_place, has_zeros,
-    homes_of, is_covered, moved_bytes, scalar_of, store_home, store_parameters, width_of
+    AreSound, Plan, code_body, code_of, fits_in_words, frame_size, has_place, has_zeros, homes_of,
+    is_covered, moved_bytes, store_home, store_parameters, width_of
 from Rattle.riscv_refinement.specs.Convention use
     HasReturned, Holds, IsStart, Passing, Signature, arguments_end, direct_passing, in_word,
-    signature_by, signature_of, type_of, widened, word_bytes, word_passing, word_register
+    result_bytes, signature_by, signature_of, type_of, widened, word_passing, word_register
 from Rattle.riscv_refinement.specs.Lemmas.Accesses use
     frame_after_access, loaded_stands, may_load, may_store, still_typed, store_reaches, with_bytes
 from Rattle.riscv_refinement.specs.Lemmas.Arguments use
-    PassesWords, after, direct_words, in_registers, indirect_words, passings, pointer_is_direct,
-    short_is_direct, takes_no_stack
+    PassesWords, after, direct_words, in_registers, indirect_words, passings, takes_no_stack
 from Rattle.riscv_refinement.specs.Lemmas.Bodies use AreKnown, keeps
 from Rattle.riscv_refinement.specs.Lemmas.Bridge use one_step, runs_on_reach, runs_reach
 from Rattle.riscv_refinement.specs.Lemmas.Contents use
     decodes, encodes, layout_for, loaded_word, moved_positive
-from Rattle.riscv_refinement.specs.Lemmas.Encodings use holds_word
 from Rattle.riscv_refinement.specs.Lemmas.Functions use
     Finishes, IsDone, runs_from, runs_from_head, runs_from_load, runs_function
 from Rattle.riscv_refinement.specs.Lemmas.Homes use are_homes
 from Rattle.riscv_refinement.specs.Lemmas.Places use AreTyped, IsHead, IsLoad, IsStore, Waits
+from Rattle.riscv_refinement.specs.Lemmas.Returns use
+    InRegisters, Returned, comes_back, result_in_registers, same_end, same_registers, starts_as_word
 from Rattle.riscv_refinement.specs.Lemmas.Runs use
     HasRest, HasRoom, InFrame, Runs, RunsOn, is_scratch, next_is, sets, stored_elsewhere, with_end
 from Rattle.riscv_refinement.specs.Lemmas.Trees use
     HaveCode, HaveValues, IsEntered, Starts, body_tree, entered, enters, known_arguments,
     own_context
-from Rattle.riscv_refinement.specs.Lemmas.Values use
-    AnyProvenance, CanCarry, HasPublic, IsA, any_public, is_bool, is_int, is_ptr, type_of_scalar
-from Rattle.riscv_refinement.specs.Lemmas.Words use wide_from_low, word_low, word_of, word_small
+from Rattle.riscv_refinement.specs.Lemmas.Values use AnyProvenance, HasPublic, any_public
+from Rattle.riscv_refinement.specs.Lemmas.Words use word_of
 from Rattle.riscv_refinement.specs.Processor use
     AllPass, Allows, Chip, Follows, HasCode, Interface, Shows, core_of, processor_of
 from RattleDenotation.Context use Context, has_type, have_types
@@ -73,8 +72,8 @@ from RattleLanguage.Options use all, bind, only_if
 from RattleLanguage.Proofs.Options use bind_found
 from RattleLanguage.Syntax use FunctionId, Ty, local_types
 from RattleLanguage.Target use bits64, little_endian
-from RattleLanguage.Types use Concrete, Declarations
-from RattleLanguage.Value use BlockId, Callee, Pointer, Provenance, Value, int
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use BlockId, Callee, Pointer, Provenance, Value
 from RattleMachine.History use Access
 from RattleMachine.Thread use Thread, at_node
 from RattleMachine.World use access_at, plain_access
@@ -98,7 +97,7 @@ pub record IsCovered (plan : Plan) (code : List Instruction) : Type 0 where
   pub are_known : plan.terms_have_values || eqb (length plan.f.generics.terms) 0 ≡ true
   pub are_few : length plan.f.parameters ≤ 8
   pub is_small : frame_size plan.shapes (local_types plan.f) < 2 ^ 11
-  pub has_result : has_code (scalar_of plan.f.result) ≡ true
+  pub has_result : fits_in_words plan.shapes plan.f.result ≡ true
   pub have : HaveCode plan.f.parameters
   pub places : all (has_place plan.shapes) plan.f.variables ≡ true
   pub body : List Instruction
@@ -195,43 +194,24 @@ same_count context (_ ∷ arguments) (_ ∷ types) typed =
 same_count _ [] (_ ∷ _) never = absurd (cc only never)
 same_count _ (_ ∷ _) [] never = absurd (cc only never)
 
-result_in_word : (declarations : Declarations) (kind : Scalar)
-    → declarations.target.pointer_size ≡ bits64
-    → CanCarry kind
-    → direct_passing declarations (type_of_scalar kind) ≡ in_word
-result_in_word _ Scalar.a_bool _ _ = refl
-result_in_word declarations (Scalar.a_pointer is_non_null) has_words _ =
-    pointer_is_direct declarations is_non_null has_words
-result_in_word declarations (Scalar.an_int ty) _ short = short_is_direct declarations ty short
-result_in_word _ (Scalar.a_float _) _ never = absurd never
-
-word_is_wide : {Public : Provenance → Type 0} (kind : Scalar) (value : Value)
-    → IsA Public kind value
-    → word_of value ≡ widened (type_of value) (word_of value)
-word_is_wide _ _ (is_bool true) = refl
-word_is_wide _ _ (is_bool false) = refl
-word_is_wide _ _ (is_ptr _ _ _ _) = refl
-word_is_wide _ _ (is_int {ty} n short _) = sym (
-    wide_from_low ty (word_of (int ty n)) n short (word_small ty short n n n)
-      (word_low ty short n n n))
-
--- Whichever way in, every value goes in one word.
+-- Whichever way in, every argument goes in one word.
 pub record InWords (setting : Setting) (it : Interface) (site : CallSite) : Type 0 where
   pub passing : Concrete → Passing
   pub passes : PassesWords passing
   pub is_signature :
       signature_of setting.program.declarations it.declared (routine_of site) site.arguments
-      ≡ record { parameters = passings passing site.arguments; result = in_word }
+      ≡ record {
+        parameters = passings passing site.arguments;
+        result = direct_passing setting.program.declarations site.result_type;
+      }
 
-in_words : (setting : Setting) (it : Interface) (site : CallSite) (kind : Scalar)
+in_words : (setting : Setting) (it : Interface) (site : CallSite)
     → setting.program.declarations.target.pointer_size ≡ bits64
     → site.callee.generic_args ≡ []
-    → site.result_type ≡ type_of_scalar kind
-    → CanCarry kind
     → InWords setting it site
 in_words setting it
       record { callee = callee; arguments = arguments; result_type = result_type; way = zero; .. }
-      kind has_words none_given is can =
+      has_words none_given =
     record {
       passing = direct_passing setting.program.declarations;
       passes = direct_words setting.program.declarations has_words;
@@ -242,26 +222,12 @@ in_words setting it
                 (signature_by (direct_passing setting.program.declarations)
                   setting.program.declarations arguments result_type)
                 (it.declared callee.id))
-            none_given
-          ∙ ap
-              (λ passing. record {
-                parameters = passings (direct_passing setting.program.declarations) arguments;
-                result = passing;
-              })
-              (ap (direct_passing setting.program.declarations) is
-                ∙ result_in_word setting.program.declarations kind has_words can);
+            none_given;
     }
 in_words setting it
       record { callee = callee; arguments = arguments; result_type = result_type; way = suc _; .. }
-      kind has_words _ is can =
-    record {
-      passing = word_passing;
-      passes = indirect_words;
-      is_signature =
-          ap (λ passing. record { parameters = passings word_passing arguments; result = passing })
-            (ap (direct_passing setting.program.declarations) is
-              ∙ result_in_word setting.program.declarations kind has_words can);
-    }
+      _ _ =
+    record { passing = word_passing; passes = indirect_words; is_signature = refl }
 
 -- ## The theorem
 
@@ -351,8 +317,9 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
 
     abbrev Entered : Type 0
     Entered =
-        IsEntered setting.program.declarations has_words plan.f c.is_plain have_values c.has_result
-          plan.shapes sound c.have c.places site.callee.generic_args site.arguments site.result_type
+        IsEntered setting.program.declarations has_words plan.f c.is_plain have_values plan.shapes
+          c.has_result sound c.have c.places site.callee.generic_args site.arguments
+          site.result_type
 
     -- Where the function's code ends
     abbrev over : ℕ
@@ -516,10 +483,19 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
       few = omega only (counts, c.are_few)
 
       w : InWords setting it site
-      w = in_words setting it site e.kind has_words e.has_none e.is_result e.can
+      w = in_words setting it site has_words e.has_none
 
+      abbrev result : Passing
+      result = direct_passing setting.program.declarations site.result_type
+
+      -- What the caller gives the code is as for a result in one word.
       abbrev signature : Signature
       signature = record { parameters = passings w.passing arguments; result = in_word }
+
+      in_registers_too : InRegisters result
+      in_registers_too =
+          result_in_registers context plan.shapes plan.f.result site.result_type has_words
+            e.is_result
 
       s :
           IsStart setting signature core
@@ -528,12 +504,16 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
             (it.view start.tables site.callee)
             site.callee arguments site.result_type
       s =
-          subst
-            (λ signature.
-              IsStart setting signature core (Encodes Describes start.memory)
-                (is_private setting start.memory) (it.view start.tables site.callee) site.callee
-                arguments site.result_type)
-            w.is_signature entry.is_call.passes
+          starts_as_word setting (passings w.passing arguments) core result
+            (Encodes Describes start.memory) (is_private setting start.memory)
+            (it.view start.tables site.callee) site.callee arguments site.result_type
+            in_registers_too
+            (subst
+              (λ signature.
+                IsStart setting signature core (Encodes Describes start.memory)
+                  (is_private setting start.memory) (it.view start.tables site.callee) site.callee
+                  arguments site.result_type)
+              w.is_signature entry.is_call.passes)
 
       -- ## The stack
 
@@ -543,7 +523,10 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
           omega only none_there
 
       frame_ends_at : processor.frame_top setting (routine_of site) arguments start.cpu ≡ top
-      frame_ends_at = ap (λ it. arguments_end setting it core) w.is_signature ∙ ends_at
+      frame_ends_at =
+          ap (λ it. arguments_end setting it core) w.is_signature
+          ∙ same_end setting (passings w.passing arguments) core result in_registers_too
+          ∙ ends_at
 
       is_inside_stack : (setting.stack.start + 4112 ≤ top) × (top ≤ end_of setting.stack)
       is_inside_stack =
@@ -603,7 +586,7 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
 
       body_is :
           tree ≡ body_tree setting.program.declarations has_words plan.f c.is_plain have_values
-            c.has_result plan.shapes sound c.have c.places arguments
+            plan.shapes c.has_result sound c.have c.places arguments
       body_is = e.is_tree
 
       mod _ {memory : Memory} {seen : ℕ → ℕ} (touched : List Access) (holding : Holding memory seen)
@@ -643,8 +626,9 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
               low top ending left there last)
             → Shows chip registers there last
             → left ≡ pure done.value
+            → has_type context done.value plan.f.result ≡ true
             → Exit (standing memory touched left steps registers last.bytes amount)
-        exits steps registers there amount last done shows is_tree = record {
+        exits steps registers there amount last done shows is_tree right = record {
           result = done.value;
           is_returning =
               ap (λ t. resumed t site.callers) is_tree
@@ -661,18 +645,8 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
                       (chip.program_counter registers) now)
                   (sym w.is_signature)
                   (record {
-                    has_result =
-                        subst
-                          (λ word.
-                            Holds setting.program.declarations (Encodes Describes memory) done.value
-                              (word_bytes word))
-                          (sym in_a0)
-                          (holds_word setting.program.declarations is_little has_words Describes
-                            memory done.kind done.value done.is);
-                    is_widened = λ _.
-                        in_a0
-                        ∙ word_is_wide done.kind done.value done.is
-                        ∙ ap (widened (type_of done.value)) (sym in_a0);
+                    has_result = given.0;
+                    is_widened = given.1;
                     is_back = (shows.is_at ∙ done.is_back, shows.register 1 ∙ done.has_sp);
                     keeps_registers = λ i. [ kept 7 refl i, kept 8 refl i, kept 17 refl i,
                         kept 18 refl i, kept 19 refl i, kept 20 refl i, kept 21 refl i,
@@ -700,8 +674,21 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
             now : Core
             now = record { register = chip.register registers; bytes = last.bytes }
 
-            in_a0 : read A0 now ≡ word_of done.value
-            in_a0 = shows.register 9 ∙ done.has_result
+            has_registers : Returned context Public done.value now
+            has_registers =
+                same_registers context Public done.value last now (shows.register 9)
+                  (shows.register 10) done.has_result
+
+            given :
+                Holds setting.program.declarations (Encodes Describes memory) done.value (
+                  result_bytes setting
+                    (record { parameters = passings w.passing arguments; result = result })
+                    core now)
+                × (result ≡ in_word → read A0 now ≡ widened (type_of done.value) (read A0 now))
+            given =
+                comes_back setting (passings w.passing arguments) core is_little has_words Describes
+                  memory context.environment plan.shapes plan.f.result site.result_type done.value
+                  now (follows.are_words registers 10) e.is_result right has_registers
 
             kept : (n : ℕ)
                 → is_scratch (suc n) ≡ false
@@ -746,7 +733,7 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
                     (standing memory touched left steps registers last.bytes amount)
             by_type false wrong = faults (has_faulted (ends_with false wrong))
             by_type true right = arrives (inl
-                  (exits steps registers there amount last done shows (ends_with true right)))
+                  (exits steps registers there amount last done shows (ends_with true right) right))
         finishes from left steps registers amount there last more_steps more (inr (inr at)) shows =
             arrives (
               inr ((more_steps, more),
@@ -1211,7 +1198,7 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
     reaches =
         first_step
           (elim (enters setting.program.declarations has_words plan.f c.is_plain have_values
-            c.has_result plan.shapes sound c.have c.places site.callee.generic_args site.arguments
+            plan.shapes c.has_result sound c.have c.places site.callee.generic_args site.arguments
             site.result_type) [
               | inl same ↦ faults (has_faulted same)
               | inr e ↦ assumes λ valid. goes e valid

@@ -140,7 +140,7 @@ mod _ (declarations : Declarations) where
   scalar_fits _ layout never = absurd (none-ne-some layout never)
 
   -- What `composite_layout` found
-  composite_is : (inner : Concrete → Option Layout) (ty : Concrete) (layout : Layout)
+  pub composite_is : (inner : Concrete → Option Layout) (ty : Concrete) (layout : Layout)
       → composite_layout declarations inner ty ≡ some layout
       → (shape : Shape) × (shape_by declarations inner ty ≡ some shape)
         × (aggregate_layout declarations.target ty shape ≡ layout)
@@ -168,7 +168,7 @@ mod _ (declarations : Declarations) where
       λ nans kind value is. rw (never nans kind value is) refl
 
   -- An `instance_of`'s layout, before its `repr` hides some niches
-  instance_is : (depth id : ℕ) (arguments : GenericArgs) (layout : Layout)
+  pub instance_is : (depth id : ℕ) (arguments : GenericArgs) (layout : Layout)
       → layout_within declarations (suc depth) (instance_of id arguments) ≡ some layout
       → (valid : Option (ℕ × ℕ)) × (gap : Niche) × (plain : Layout) × (composite_layout declarations
             (layout_within declarations depth)
@@ -218,7 +218,7 @@ mod _ (declarations : Declarations) where
   fits_within (suc _) _ layout never = absurd (none-ne-some layout never)
 
   -- `restricted` changes no bytes.
-  not_restricted :
+  pub not_restricted :
       (valid : Option (ℕ × ℕ)) (plain : Layout) (nans : ℕ) (value : Value) (bytes : Bytes)
       → (restricted declarations.target valid plain).encode nans value ≡ some bytes
       → ((restricted declarations.target valid plain).size ≡ plain.size)

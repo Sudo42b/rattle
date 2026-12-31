@@ -222,6 +222,7 @@ next_of homes size local = get_or homes (suc local) size
 
 -- Every home has a word's room at least, in a frame of this size, and no two share any.
 pub record AreHomes (homes : List ℕ) (size : ℕ) : Type 0 where
+  pub is_whole : size % 8 ≡ 0
   pub each : (local home : ℕ)
       → get_elem? homes local ≡ some home
       → (home % 8 ≡ 0) × (home + 8 ≤ next_of homes size local) × (next_of homes size local ≤ size)
@@ -577,6 +578,9 @@ mod _ {image : Image} {over : ℕ}
           → HasRest image over (here + 4) rest
           → InFrame homes start low top kept after
           → read d after ≡ n
+          → ((other : Register)
+              → eqb (number other) (number d) ≡ false
+              → read other after ≡ read other s)
           → Runs image mine Goal (here + 4) after)
       → Runs image mine Goal here s
   loads_part {s = s} {rest} d has_zeros w local home offset n scratch is_home inside aligned
@@ -588,7 +592,7 @@ mod _ {image : Image} {over : ℕ}
           (part_is_mine local home offset w is_home inside aligned))
         (ap (λ a. set d (extend_value has_zeros (to_width w) (load (width_bytes w) a s.bytes)) s) at
           ∙ ap (λ word. set d word s) is)
-        frame λ after more kept is_n _. next after more kept is_n
+        frame next
 
   -- A store of some of the bytes in a home
   pub stores_part :

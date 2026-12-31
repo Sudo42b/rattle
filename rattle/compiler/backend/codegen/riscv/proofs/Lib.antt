@@ -15,7 +15,7 @@ from Rattle.mir.specs.Bodies use arms_with, body_of, statement_of
 from Rattle.mir.specs.Items use written_function_of
 from Rattle.mir.specs.Meaning use int_ty_of, operand_of, term_of, ty_of
 from Rattle.mir.types use ty-Ty as Mir-Ty
-from Rattle.riscv_assembler.specs.Instructions use Addi, OpImm, Sp, T0
+from Rattle.riscv_assembler.specs.Instructions use A0, Addi, OpImm, Sp, T0
 from Rattle.riscv_assembler.specs.Machine use size as size_of
 use Rattle.riscv_backend.crate.needs {𝓁} as goal
 from Rattle.layout.specs.Soundness use Answers
@@ -42,16 +42,17 @@ from Rattle.riscv_backend.specs.Shapes use IsStructOf, shapes_from, shapes_in
 from Rattle.riscv_backend.types use
     ending-Ending as Ending, frame-Frame as Frame, statement-Scalar as Scalar
 from Rattle.riscv_refinement.specs.Code use
-    Shapes, bytes_of as bytes_in, code_body, code_fields, code_load, code_store, copy_from, cross,
-    end_from, frame_size, has_code, has_place, home_bytes, homes_from, homes_of, jump, load_operand,
-    mask_byte, natural, scalar_of, store_home, store_parameters, struct_of, unextend, widest
+    Shapes, bytes_of as bytes_in, code_body, code_fields, code_load, code_return, code_store,
+    copy_from, cross, end_from, fits_in_words, frame_size, has_code, has_place, home_bytes,
+    homes_from, homes_of, jump, load_operand, mask_byte, natural, scalar_of, store_home,
+    store_parameters, struct_of, unextend, widest
 from Rattle.riscv_refinement.specs.Lemmas.Arguments use found_or
 from RattleLanguage.Options use all, bind, is_some
 from RattleLanguage.Syntax use Ty, arm, local_types, otherwise, ◌⨾◌
 from RattleLanguage.Value use width
 from RattleOwnership.References use RefValue
 from SailRV64.Bits use sign_extend
-from native.Bool use eqb, ltb
+from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, get_or, length, length-append, length-map, take
 from std.Bool use Bool, cond, false, true, ◌||◌
 from std.List use List, [], append-nil, append_assoc, map, map-append, reverse, ◌++◌, ◌∷◌
@@ -935,8 +936,12 @@ function-compile-returns known = λ bytes same needs is_plain nest.
         (omega only
           (known.if-len-gt8.is, known.len.ensures.value, length-map function.parameters ty_of))
         (omega only (is_size, frame.is_small))
-        (is_scalar _ known.scalar_of.result known.scalar_of.ensures.value
-          (sym known.is_none.ensures.value ∙ known.if-is_none.is))
+        (subst
+          (λ has.
+            fits_in_words (shapes_from has (answers_of known.args.layouts.now))
+              (ty_of function.result)
+            ≡ true)
+          has_terms (known.fits_in_words.ensures.value known.if-not-fits_in_words.is))
         (subst (λ types. all_have types ≡ true) known.clone.ensures.value
           (known.have_code.ensures.value known.if-not-have_code.is))
         (subst (λ types. all (has_place shapes) (map ty_of types) ≡ true)
@@ -1159,11 +1164,6 @@ pub body-put_statement-load_operand-in-Switch-requires :
 body-put_statement-load_operand-in-Switch-requires known =
     has_near {types = known.args.types.now} known.deref-homes.ensures.value known.requires
 
-pub body-put_statement-load_operand-in-Return-requires :
-    goal.body-put_statement-load_operand-in-Return-requires-goal
-body-put_statement-load_operand-in-Return-requires known =
-    has_near {types = known.args.types.now} known.deref-homes.ensures.value known.requires
-
 pub body-put_statement-store_to-requires : goal.body-put_statement-store_to-requires-goal
 body-put_statement-store_to-requires known =
     has_near {types = known.args.types.now} known.deref-homes.ensures.value known.requires
@@ -1264,9 +1264,9 @@ body-put_statement-returns known =
                 known.put.ensures.value _
                   (rw (known.new-piece.ensures.value, sym way.piece-is) at (known_code past)))))
       | inr (inr (inr (inr (inr (inl way))))) ↦
-          let value = rw way.in_ok-load_operand-3.is at way.load_operand-in-Return.ensures.value in
+          let value = rw way.in_ok-load_result.is at way.load_result.ensures.value in
           rw (way.in-Return.is, sym way.ending-is)
-            (on_some known.put.result (λ it. wants _ it (rw (sym homes, value.is_code) refl))
+            (on_some known.put.result (λ it. wants _ it (rw (sym homes_are, value.is_code) refl))
               (known.put.ensures.value _ (
                 rw (known.new-piece.ensures.value, sym way.piece-is) at
                   (both (known_code value)
@@ -1694,6 +1694,55 @@ structs-assign_copy-returns known =
                 known.args.out.new)
             (sym apart) it))
       (known.copy_struct.ensures.value types)
+
+pub structs-load_result-returns-in-Some : goal.structs-load_result-returns-in-Some-goal
+structs-load_result-returns-in-Some known =
+    rw (known.in-Copy.is, sym known.struct_at.ensures.value, known.in-Some.is)
+      (known.load_struct.ensures.value (map ty_of known.args.types.now))
+
+pub structs-load_result-load_operand-requires : goal.structs-load_result-load_operand-requires-goal
+structs-load_result-load_operand-requires known =
+    has_near {types = known.args.types.now} known.deref.ensures.value known.requires
+
+pub structs-load_result-returns : goal.structs-load_result-returns-goal
+structs-load_result-returns known =
+    let loaded = rw known.deref.ensures.value at known.load_operand.ensures.value in
+    elim known.after-match-source.branch [
+      | inl way ↦
+          rw (way.in-Copy.is, sym way.struct_at.ensures.value, way.in-None.is)
+            (rw way.in-Copy.is at loaded)
+      | inr way ↦
+          let same : code_return (shapes_in known.args.frame.now) (map ty_of known.args.types.now)
+                known.args.frame.now.homes (operand_of known.args.source)
+              ≡ load_operand (map ty_of known.args.types.now) known.args.frame.now.homes A0
+                  (operand_of known.args.source) =
+            elim way.in_default.is [ inl it ↦ rw it.is refl | inr it ↦ rw it.is refl ] in
+          subst
+            (λ code.
+              OnSome known.load_operand.result (Emits known.args.out.old code known.args.out.new))
+            (sym same) loaded
+    ]
+
+pub structs-load_struct-returns : goal.structs-load_struct-returns-goal
+structs-load_struct-returns known = λ _.
+    let shapes = shapes_in known.args.frame.now in
+    let from = known.in_ok-from.field-0.now in
+    let size = known.size-size.result in
+    let is_from : get_elem? known.args.frame.now.homes known.args.local ≡ some from =
+      ap (λ homes. get_elem? homes known.args.local) (sym known.deref.ensures.value)
+      ∙ grind (default_tactic, known.get-from.ensures.value, known.in_ok-from.is) in
+    let is_size : size ≡ shapes.size known.args.id =
+      known.size-size.ensures.value ∙ ap (λ (it : Extent). it.size) known.layout.ensures.value in
+    let few : leb size 16 ≡ true = grind_qf only known.if-size-gt16.is in
+    rw (is_from, sym is_size, few)
+      (elim known.if-size-gt8.branch [
+        | inl way ↦
+            let long : leb size 8 ≡ false = grind_qf only way.if-size-gt8.is in
+            rw long (both known.load_home.ensures.value way.load_home-then-size-gt8.ensures.value)
+        | inr way ↦
+            let short : leb size 8 ≡ true = grind_qf only way.if-size-gt8.is in
+            rw (short, way.end-out) known.load_home.ensures.value
+      ])
 
 pub structs-struct_at-returns-in_err-id : goal.structs-struct_at-returns-in_err-id-goal
 structs-struct_at-returns-in_err-id known =

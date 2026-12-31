@@ -1,0 +1,272 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The bytes of a value show no more than the value: what its pointers point into.
+
+from Prim use rw
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌/◌, ◌^◌
+from Rattle.riscv_refinement.specs.Lemmas.Encodings use digits_are
+from Rattle.riscv_refinement.specs.Lemmas.Fields use composite_is, instance_is, not_restricted
+from Rattle.riscv_refinement.specs.Lemmas.Values use HasPublic, HavePublic, IsOpen
+from RattleIeee.Bits use nan_bits
+from RattleIeee.Float use Format
+from RattleLanguage.Bytes use Bytes, Range, from_list, in_range, number_bytes, overwrite
+from RattleLanguage.Floats use float_size, is_pattern, some_nan
+from RattleLanguage.Layout use composite_layout, layout_of, layout_within, scalar_layout
+from RattleLanguage.Layout.Scalars use
+    Layout, bool_layout, float_layout, int_layout, is_byte, maybe_nan_layout, maybe_uninit_layout,
+    pattern_bytes, pointer_layout, unit_layout
+from RattleLanguage.Layout.Shapes use
+    Field, Shape, aggregate_layout, encode_fields, encode_variant, field_range, is_number,
+    tag_of_variant, with_tag
+from RattleLanguage.Options use all
+from RattleLanguage.Proofs.Layout use OfFields, same_type_found, shape_is_good
+from RattleLanguage.Proofs.Options use All, bind_found, only_if_found
+from RattleLanguage.Proofs.Usable.Layouts use is_proper_within
+from RattleLanguage.Syntax use IntTy, Ty
+from RattleLanguage.Target use Endianness, big_endian, little_endian, word_bytes
+from RattleLanguage.Types use
+    Concrete, Declarations, array_of, instance_of, maybe_uninit_of, same_type, scalar, simd_of
+from RattleLanguage.Value use
+    Byte, Provenance, Value, Values, aggregate, any_bytes, bool, eqb_Format, eqb_IntTy, fits, float,
+    int, maybe_nan, next_value, no_provenance, no_values, ptr, to_bits, width
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use subst, ◌≡◌
+
+mod _ (Public : Provenance → Type 0) (none_is : Public no_provenance) where
+  abbrev AreOpen : Bytes → Type 0
+  AreOpen its = (i : ℕ) → IsOpen Public (its i)
+
+  number_open : (order : Endianness) (size n : ℕ) (it : Provenance)
+      → Public it
+      → AreOpen (number_bytes order size n it)
+  number_open little_endian _ n it is i = rw (digits_are n it i) is
+  number_open big_endian size n it is i = rw (digits_are n it (size - 1 - i)) is
+
+  list_open : (list : List Byte) → All (IsOpen Public) list → AreOpen (from_list list)
+  list_open [] _ _ = tt
+  list_open (_ ∷ _) each zero = each.0
+  list_open (_ ∷ rest) each (suc i) = list_open rest each.1 i
+
+  joined_open :
+      (r : Range) (new old : Bytes) → AreOpen new → AreOpen old → AreOpen (overwrite r new old)
+  joined_open r new old news olds i =
+      elim (in_range r i)
+        as (λ test.
+          IsOpen Public (elim test as (λ _. Byte) [ true ↦ new (i - r.start) | false ↦ old i ])) [
+            | true ↦ news (i - r.start)
+            | false ↦ olds i
+          ]
+
+  mod _ (declarations : Declarations) where
+    abbrev Opens : Layout → Type 0
+    Opens layout =
+        (nans : ℕ) (value : Value) (its : Bytes)
+        → HasPublic Public value
+        → layout.encode nans value ≡ some its
+        → AreOpen its
+
+    -- For a number of no pointer, behind some checks
+    plain_open : (test : Bool) (size n : ℕ) (its : Bytes)
+        → cond test (some (number_bytes declarations.target.endianness size n no_provenance)) none
+          ≡ some its
+        → AreOpen its
+    plain_open true size n its same =
+        subst AreOpen (some-injective _ its same)
+          (number_open declarations.target.endianness size n no_provenance none_is)
+    plain_open false _ _ its never = absurd (none-ne-some its never)
+
+    pattern_open : (format : Format) (bits : ℕ) (its : Bytes)
+        → pattern_bytes declarations.target format bits ≡ some its
+        → AreOpen its
+    pattern_open format bits its = plain_open (is_pattern format bits) (float_size format) bits its
+
+    unit_opens : Opens unit_layout
+    unit_opens _ Value.unit its _ same = subst AreOpen (some-injective _ its same) λ _. tt
+    unit_opens _ _ its _ never = absurd (none-ne-some its never)
+
+    bool_opens : Opens (bool_layout declarations.target)
+    bool_opens _ (bool b) its _ found = plain_open true 1 (cond b 1 0) its found
+    bool_opens _ _ its _ never = absurd (none-ne-some its never)
+
+    int_opens : (own : IntTy) → Opens (int_layout declarations.target own)
+    int_opens own _ (int ty n) its _ found =
+        plain_open (eqb_IntTy ty own && fits own n) (width own / 8) (to_bits own n) its found
+    int_opens _ _ _ its _ never = absurd (none-ne-some its never)
+
+    float_opens : (format : Format) → Opens (float_layout declarations.target format)
+    float_opens format _ (float own bits) its _ found = by_test (eqb_Format own format) found
+      where
+        by_test : (test : Bool)
+            → cond test (pattern_bytes declarations.target format bits) none ≡ some its
+            → AreOpen its
+        by_test true same = pattern_open format bits its same
+        by_test false never = absurd (none-ne-some its never)
+    float_opens _ _ _ its _ never = absurd (none-ne-some its never)
+
+    maybe_nan_opens : (format : Format) → Opens (maybe_nan_layout declarations.target format)
+    maybe_nan_opens format nans (maybe_nan own (some bits)) its _ found =
+        by_test (eqb_Format own format) (nan_bits format bits) found
+      where
+        by_test : (test is_nan : Bool)
+            → cond test (cond is_nan none (pattern_bytes declarations.target format bits)) none
+              ≡ some its
+            → AreOpen its
+        by_test true false same = pattern_open format bits its same
+        by_test true true never = absurd (none-ne-some its never)
+        by_test false _ never = absurd (none-ne-some its never)
+    maybe_nan_opens format nans (maybe_nan own none) its _ found =
+        by_test (eqb_Format own format) found
+      where
+        by_test : (test : Bool)
+            → cond test (pattern_bytes declarations.target format (some_nan format nans)) none
+              ≡ some its
+            → AreOpen its
+        by_test true same = pattern_open format (some_nan format nans) its same
+        by_test false never = absurd (none-ne-some its never)
+    maybe_nan_opens _ _ _ its _ never = absurd (none-ne-some its never)
+
+    pointer_opens : (lowest : ℕ) → Opens (pointer_layout declarations.target lowest)
+    pointer_opens lowest _ (ptr p) its is found =
+        let size = word_bytes declarations.target in
+        let it =
+          only_if_found (leb lowest p.address && ltb p.address (256 ^ size))
+            (number_bytes declarations.target.endianness size p.address p.provenance) found in
+        subst AreOpen it.1
+          (number_open declarations.target.endianness size p.address p.provenance is)
+    pointer_opens _ _ _ its _ never = absurd (none-ne-some its never)
+
+    uninit_opens : (ty : Concrete) (inner : Layout) → Opens (maybe_uninit_layout ty inner)
+    uninit_opens ty inner _ (any_bytes own list) its are found = by_test (same_type own ty) found
+      where
+        by_test : (test : Bool)
+            → cond test
+                (cond
+                  (eqb (length list) inner.size && all is_byte list)
+                  (some (from_list list))
+                  none)
+                none
+              ≡ some its
+            → AreOpen its
+        by_test true found =
+            let it =
+              only_if_found (eqb (length list) inner.size && all is_byte list) (from_list list)
+                found in
+            subst AreOpen it.1 (list_open list are)
+        by_test false never = absurd (none-ne-some its never)
+    uninit_opens _ _ _ _ its _ never = absurd (none-ne-some its never)
+
+    scalar_opens : (ty : Ty) (layout : Layout)
+        → scalar_layout declarations.target ty ≡ some layout
+        → Opens layout
+    scalar_opens Ty.unit layout found = subst Opens (some-injective _ layout found) unit_opens
+    scalar_opens Ty.bool layout found = subst Opens (some-injective _ layout found) bool_opens
+    scalar_opens (Ty.int own) layout found =
+        subst Opens (some-injective _ layout found) (int_opens own)
+    scalar_opens (Ty.float format) layout found =
+        subst Opens (some-injective _ layout found) (float_opens format)
+    scalar_opens (Ty.maybe_nan format) layout found =
+        subst Opens (some-injective _ layout found) (maybe_nan_opens format)
+    scalar_opens Ty.raw_pointer layout found =
+        subst Opens (some-injective _ layout found) (pointer_opens 0)
+    scalar_opens Ty.non_null layout found =
+        subst Opens (some-injective _ layout found) (pointer_opens 1)
+    scalar_opens _ layout never = absurd (none-ne-some layout never)
+
+    fields_open : (nans : ℕ) (fields : List Field) (values : Values) (its : Bytes)
+        → OfFields Opens fields
+        → HavePublic Public values
+        → encode_fields nans fields values ≡ some its
+        → AreOpen its
+    fields_open _ [] no_values its _ _ same = subst AreOpen (some-injective _ its same) λ _. tt
+    fields_open nans (field ∷ fields) (next_value value values) its each are found =
+        let (first, is_first, more) =
+          bind_found (field.layout.encode (nans / 256 ^ field.offset) value) _ found in
+        let (rest, is_rest, same) = bind_found (encode_fields nans fields values) _ more in
+        subst AreOpen (some-injective _ its same) (
+          joined_open (field_range field) first rest
+            (each.0 (nans / 256 ^ field.offset) value first are.0 is_first)
+            (fields_open nans fields values rest each.1 are.1 is_rest))
+    fields_open _ [] (next_value _ _) its _ _ never = absurd (none-ne-some its never)
+    fields_open _ (_ ∷ _) no_values its _ _ never = absurd (none-ne-some its never)
+
+    shape_opens : (ty : Concrete) (shape : Shape)
+        → All (OfFields Opens) shape.variants
+        → Opens (aggregate_layout declarations.target ty shape)
+    shape_opens ty shape each nans (aggregate own variant values) its are found =
+        let target = declarations.target in
+        let (_, encoded) =
+          same_type_found target own ty (encode_variant target ty shape nans variant values) its
+            found in
+        let (fields, has_fields, more) = bind_found (get_elem? shape.variants variant) _ encoded in
+        let (plain, is_plain, last) = bind_found (encode_fields nans fields values) _ more in
+        by_tag plain
+          (fields_open nans fields values plain (at shape.variants variant fields each has_fields)
+            are is_plain)
+          (tag_of_variant shape variant) last
+      where
+        at : (variants : List (List Field)) (variant : ℕ) (fields : List Field)
+            → All (OfFields Opens) variants
+            → get_elem? variants variant ≡ some fields
+            → OfFields Opens fields
+        at [] _ fields _ never = absurd (none-ne-some fields never)
+        at (first ∷ _) zero fields each is =
+            subst (OfFields Opens) (some-injective first fields is) each.0
+        at (_ ∷ rest) (suc variant) fields each is = at rest variant fields each.1 is
+
+        by_tag : (plain : Bytes)
+            → AreOpen plain
+            → (tag : Option ℕ) → with_tag declarations.target ty shape variant plain tag ≡ some its
+            → AreOpen its
+        by_tag plain opens (some n) same = subst AreOpen (some-injective _ its same) (
+            joined_open shape.tag
+              (number_bytes declarations.target.endianness shape.tag.size n no_provenance) plain
+              (number_open declarations.target.endianness shape.tag.size n no_provenance none_is)
+              opens)
+        by_tag plain opens none same =
+            subst AreOpen (only_if_found (is_number variant shape.untagged) plain same).1 opens
+    shape_opens _ _ _ _ _ its _ never = absurd (none-ne-some its never)
+
+    composite_opens : (depth : ℕ)
+        → ((ty : Concrete) (layout : Layout)
+            → layout_within declarations depth ty ≡ some layout
+            → Opens layout)
+        → (ty : Concrete) (layout : Layout)
+        → composite_layout declarations (layout_within declarations depth) ty ≡ some layout
+        → Opens layout
+    composite_opens depth each ty layout found =
+        let inner = layout_within declarations depth in
+        let (shape, has_shape, same) = composite_is declarations inner ty layout found in
+        let good =
+          shape_is_good Opens declarations inner each (is_proper_within declarations depth) ty shape
+            has_shape in
+        subst Opens same (shape_opens ty shape good.1)
+
+    opens_within : (depth : ℕ) (ty : Concrete) (layout : Layout)
+        → layout_within declarations depth ty ≡ some layout
+        → Opens layout
+    opens_within zero _ layout never = absurd (none-ne-some layout never)
+    opens_within (suc _) (scalar ty) layout found = scalar_opens ty layout found
+    opens_within (suc depth) (maybe_uninit_of ty) layout found =
+        let (inner, _, same) = bind_found (layout_within declarations depth ty) _ found in
+        subst Opens (some-injective _ layout same) (uninit_opens ty inner)
+    opens_within (suc depth) (array_of element count) layout found =
+        composite_opens depth (opens_within depth) (array_of element count) layout found
+    opens_within (suc depth) (simd_of lane count) layout found =
+        composite_opens depth (opens_within depth) (simd_of lane count) layout found
+    opens_within (suc depth) (instance_of id arguments) layout found =
+        let (valid, gap, plain, is_plain, same) =
+          instance_is declarations depth id arguments layout found in
+        subst Opens same λ nans value its are encodes.
+          composite_opens depth (opens_within depth) (instance_of id arguments) plain is_plain nans
+            value its are (not_restricted declarations valid plain nans value its encodes).1
+    opens_within (suc _) _ layout never = absurd (none-ne-some layout never)
+
+    -- What encodes a value is as public as the value is.
+    pub are_published :
+        (ty : Concrete) (layout : Layout) → layout_of declarations ty ≡ some layout → Opens layout
+    are_published = opens_within (suc declarations.limits.max_type_depth)

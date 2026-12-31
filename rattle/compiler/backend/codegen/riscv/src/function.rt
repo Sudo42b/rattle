@@ -55,7 +55,7 @@ pub fn compile<'a>(function: &Function<'_>, layouts: &'a Layouts<'a>) -> Option<
         return None;
     }
     let parameters = function.parameters.len() as u32;
-    if scalar_of(function.result).is_none()
+    if !fits_in_words(layouts, has_terms, function.result)
         || !have_code(function.parameters.clone())
         || !have_places(layouts, has_terms, function.variables.clone())
     {
@@ -84,6 +84,22 @@ fn have_code(types: List<'_, Ty>) -> bool
         }
     }
     true
+}
+
+/// Whether a value comes back in registers: a scalar with code or a struct of up to two words.
+fn fits_in_words(layouts: &Layouts<'_>, has_terms: bool, ty: Ty) -> bool
+    ensures {
+        result ≡ true
+        → Code.fits_in_words (shapes_from has_terms (answers_of layouts.now)) (ty_of ty) ≡ true
+    }
+{
+    if scalar_of(ty).is_some() {
+        return true;
+    }
+    let Some((id, _)) = struct_of(layouts, has_terms, ty) else {
+        return false;
+    };
+    layouts.layout(id).size() <= 16
 }
 
 /// Whether each is a scalar with code or a struct.

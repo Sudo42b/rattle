@@ -29,7 +29,7 @@ from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
 from std.Option use Option, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
-load_byte : (count address : ℕ) (bytes : ℕ → ℕ) (i : ℕ)
+pub load_byte : (count address : ℕ) (bytes : ℕ → ℕ) (i : ℕ)
     → ((a : ℕ) → bytes a < 256)
     → i < count
     → word_bytes (load count address bytes) i ≡ bytes (address + i)
@@ -207,7 +207,7 @@ mod _ {image : Image} {over : ℕ}
             false w source from (from_at + done) word refl is_from
             (omega only (fits, same_home, from_end, whole))
             (multiple from_at steps (size_of w) from_aligned) positive refl more filled
-            λ after at_store still is_word.
+            λ after at_store still is_word _.
               stores_part {over = over} {is_low = is_low} {Goal = Goal} room {rest = rest} T0 w
                 target to (to_at + done) count (overwrite (range to_at done) part old)
                 (λ i. part (done + i)) is_to (itself (overwrite (range to_at done) part old))

@@ -4,16 +4,16 @@
 -- A covered function's code, from its first instruction to its return.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
-from Rattle.riscv_assembler.specs.Instructions use
-    A0, Addi, Instruction, Jalr, OpImm, Ra, Sp, T0, Zero
+from Rattle.riscv_assembler.specs.Instructions use Addi, Instruction, Jalr, OpImm, Ra, Sp, T0, Zero
 from Rattle.riscv_assembler.specs.Machine use Core, destination, execute, read, set
 from Rattle.riscv_refinement.specs.Code use
-    AreSound, Scalar, Shapes, bytes_of, code_body, frame_size, homes_of, leave, store_parameters
+    AreSound, Shapes, bytes_of, code_body, frame_size, homes_of, leave, store_parameters
 from Rattle.riscv_refinement.specs.Convention use word_register
 from Rattle.riscv_refinement.specs.Lemmas.Arguments use stores_arguments
 from Rattle.riscv_refinement.specs.Lemmas.Bodies use AreKnown, keeps
 from Rattle.riscv_refinement.specs.Lemmas.Homes use has_home, has_room
 from Rattle.riscv_refinement.specs.Lemmas.Places use AreTyped, At, IsHead, IsLoad, Waits, at_end
+from Rattle.riscv_refinement.specs.Lemmas.Returns use Returned, as_bytes, as_word
 from Rattle.riscv_refinement.specs.Lemmas.Runs use
     HasRest, HasRoom, InFrame, Runs, RunsOn, does, ends, goes_on, is_scratch, next_of, starts_on
 from Rattle.riscv_refinement.specs.Lemmas.Statements use
@@ -76,12 +76,10 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
   -- The function has returned.
   pub record IsDone (tree : Tree (Op ⊕ Call) Value) (there : ℕ) (s : Core) : Type 0 where
     pub value : Value
-    pub kind : Scalar
     pub is_tree : tree ≡ next (returning value)
-    pub is : IsA Public kind value
     pub is_back : there ≡ read Ra start
     pub has_sp : read Sp s ≡ top
-    pub has_result : read A0 s ≡ word_of value
+    pub has_result : Returned context Public value s
     pub keeps_registers :
         (n : ℕ) → is_scratch (suc n) ≡ false → s.register (suc n) ≡ start.register (suc n)
     pub keeps_bytes :
@@ -104,28 +102,27 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
     abbrev GoesOn : Tree (Op ⊕ Call) Value → ℕ → Core → Type 0
     GoesOn tree = RunsOn image (range low (top - low)) (Finishes image over tree)
 
-    leaves :
-        (value : Value) (kind : Scalar) (others : List Instruction) {there : ℕ} {s : Core}
-        {word : ℕ → _}
-        → IsA Public kind value
+    leaves : (value : Value) (others : List Instruction) {there : ℕ} {s : Core} {word : ℕ → _}
         → HasRest image over there (leave size ++ others)
         → InFrame homes start low top word s
-        → read A0 s ≡ word_of value
+        → Returned context Public value s
         → Goes (next (returning value)) there s
     unfolding iop_value add_bits sign_extend
-    leaves value kind others {there} {s} is has frame in_a0 =
+    leaves value others {there} {s} has frame is_there =
         goes_on image (range low (top - low)) is_low (OpImm Addi Sp Sp size)
           (Jalr Zero Ra 0 ∷ others) has tt refl tt
           λ more. subst (Goes (next (returning value)) (there + 4)) (sym raised) (
             does (Jalr Zero Ra 0) more.0.0 more.0.1 (ap (λ n. n % 4) back ∙ can_return) tt (
               ends (inr (inl (record {
                 value = value;
-                kind = kind;
                 is_tree = refl;
-                is = is;
                 is_back = back;
                 has_sp = refl;
-                has_result = in_a0;
+                has_result = elim is_there [
+                  | as_word kind is in_a0 ↦ as_word kind is in_a0
+                  | as_bytes own layout it has_layout is_public low high ↦
+                      as_bytes own layout it has_layout is_public low high
+                ];
                 keeps_registers = λ n kept.
                     let differs : eqb (suc n) 2 ≡ false = grind_qf only kept in
                     rw differs (frame.keeps_registers n kept);
@@ -159,8 +156,8 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
       place = at_end;
       goes_on = λ _ _ locals _ _ _. ends (inl (falls locals));
       leaves_for = λ _ target _ _ _ never _ _ _. absurd (none-ne-some target never);
-      returns = λ value kind others _ _ _ is at_leave kept in_a0.
-          leaves value kind others is at_leave kept in_a0;
+      returns =
+          λ value others _ _ _ at_leave kept is_there. leaves value others at_leave kept is_there;
     }
 
     pub runs_from_head : {tree : Tree (Op ⊕ Call) Value} {here : ℕ} {s : Core}

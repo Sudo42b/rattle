@@ -937,4 +937,4 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness â‰
           (omega only (fits, same_home, last, is_offset, same_whole, positive)) aligned positive
           (decodes context.declarations is_little has_words AnyProvenance tt kind part.own value
             address s.bytes can frame.are_bytes stands decoded).1
-          has frame next
+          has frame Î» after more kept is_word _. next after more kept is_word

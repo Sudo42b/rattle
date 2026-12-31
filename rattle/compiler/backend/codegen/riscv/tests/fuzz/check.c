@@ -6,10 +6,13 @@
 
 typedef unsigned long word;
 
-// A kind is the type's width, plus 1 if it is signed. It is 2 for a pointer this far into `memory`.
+// A kind is the type's width, plus 1 if it is signed. It is 2 for a pointer this far into `memory`,
+// and 0 for a struct's first word.
 struct value { word kind, bits; };
 struct call {
-  void (*code)(void); struct value result; word count; struct value arguments[8];
+  // The masks have the bits of the two result registers that the function has to give.
+  void (*code)(void); struct value result; word second, masks[2]; word count;
+  struct value arguments[8];
   word before[2], after[2];
 };
 extern const struct call calls[];
@@ -59,11 +62,11 @@ asm(
     "mv t1, a0\nmv t2, a1\n"
     ".irp n, 0, 1, 2, 3, 4, 5, 6, 7\nld a\\n, 8*\\n(t2)\n.endr\n"
     "jalr t1\n"
-    "la t0, saved\nld t0, 0(t0)\nmv t1, a0\nli a0, 2\nbne t0, sp, 3f\n"
+    "la t0, saved\nld t0, 0(t0)\nmv t1, a0\nmv t3, a1\nli a0, 2\nbne t0, sp, 3f\n"
     ".irp n, 3, 4, 8, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27\n"
     "la t2, call\nadd t2, t2, t0\naddi t2, t2, \\n\nli a0, \\n\nbne t2, x\\n, 3f\n.endr\n"
     "li a0, 100\naddi t2, t0, 128\n2: addi t2, t2, -8\nld a1, 0(t2)\nbne a1, t2, 3f\nbne t2, t0, 2b\n"
-    "li a0, 0\n3: mv sp, t0\nld a2, 136(sp)\nsd t1, 0(a2)\n"
+    "li a0, 0\n3: mv sp, t0\nld a2, 136(sp)\nsd t1, 0(a2)\nsd t3, 8(a2)\n"
     "ld ra, 128(sp)\nld s0, 144(sp)\nld s1, 152(sp)\nld s2, 160(sp)\nld s3, 168(sp)\nld s4, 176(sp)\n"
     "ld s5, 184(sp)\nld s6, 192(sp)\nld s7, 200(sp)\nld s8, 208(sp)\nld s9, 216(sp)\nld s10, 224(sp)\n"
     "ld s11, 232(sp)\nld gp, 240(sp)\nld tp, 248(sp)\naddi sp, sp, 256\nret\n"
@@ -72,15 +75,18 @@ asm(
 void check(void) {
   word done = 0, failed = 0;
   for (const struct call *it = calls; it->code; it++, done++) {
-    word arguments[8], result;
+    word arguments[8], result[2];
     for (word i = 0; i < 8; i++)
       arguments[i] = i < it->count ? widen(it->arguments[i]) : 0x5a5a5a5a5a5a5a5a;
     for (word i = 0; i < 6; i++) memory[i] = i / 2 == 1 ? it->before[i - 2] : ~i;
-    word changed = call(it->code, arguments, &result), wrong = 0;
+    word changed = call(it->code, arguments, result), wrong = 0;
     for (word i = 0; i < 6; i++) wrong += memory[i] != (i / 2 == 1 ? it->after[i - 2] : ~i);
-    if (!changed && !wrong && result == widen(it->result)) continue;
+    word different = (result[0] ^ widen(it->result)) & it->masks[0];
+    different |= (result[1] ^ it->second) & it->masks[1];
+    if (!changed && !wrong && !different) continue;
     failed++;
-    put("function "), put_number(done), put(" gives "), put_number(result);
+    put("function "), put_number(done), put(" gives "), put_number(result[0]);
+    put(" and "), put_number(result[1]);
     put(", changed "), put_number(changed);
     put(", wrong words "), put_number(wrong), put("\n");
   }

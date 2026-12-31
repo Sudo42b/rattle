@@ -12,6 +12,7 @@ Compiles MIR to RV64IM code, one function at a time, for the calling convention 
 | `refinement/lemmas/Contents.antt` | that a scalar's bytes in memory are those of its word |
 | `refinement/lemmas/Fields.antt`, `Structs.antt` | that a struct's bytes in its home are made of its fields' |
 | `refinement/lemmas/Copies.antt` | that a struct's copy moves its bytes |
+| `refinement/lemmas/Returns.antt` | that a result is in the registers where the convention has it |
 | `refinement/lemmas/Theorem.antt` | that code does what its MIR does |
 | `refinement/lemmas/Sail.antt` | a chip made of the [model after Sail](../../../../rv64-model), which meets `Follows` |
 | `src/`, `proofs/` | the generator, and that it writes that code |
@@ -38,9 +39,9 @@ bazel build //compiler/backend/codegen/riscv/tests/fuzz:riscv_fuzz
 compiler/backend/codegen/riscv/tests/fuzz/compare.sh bazel-bin/compiler/backend/codegen/riscv/tests/fuzz/riscv_fuzz 1 8
 ```
 
-What it takes: functions with no generic parameters, up to 8 parameters and a frame of less than 2 KiB. Their parameters and
-results are `bool`s, pointers or integers of up to 64 bits, and other locals may be structs too. The body has assignments, stores,
-`cond`, `switch`, `block`, `loop`, `exit`, `return` and `unreachable`. A value is one of:
+What it takes: functions with no generic parameters, up to 8 parameters and a frame of less than 2 KiB. Their parameters
+are `bool`s, pointers or integers of up to 64 bits. Results may also be structs of up to 16 bytes, and other locals structs of any
+size that fits. The body has assignments, stores, `cond`, `switch`, `block`, `loop`, `exit`, `return` and `unreachable`. A value is one of:
 
 - an operand, or a load. These are all that a pointer can be so far
 - `+`, `-`, `*`, `/`, `%` or `abs` of integers, strict, wrapping or saturating, `<<` or `>>`, strict or wrapping, and rotations
@@ -62,8 +63,8 @@ misaligned access may trap.
 
 What is left out:
 
-- Everything else: arithmetic with two results, other places in memory, structs as arguments or results, calls,
-  128-bit integers, floats and atomics.
+- Everything else: arithmetic with two results, other places in memory, structs as arguments, results of more
+  than 16 bytes, calls, 128-bit integers, floats and atomics.
 - A jump past more than 262,142 instructions, and a loop with more code than that. `compile` refuses both.
 - A proof that `compile` ends, as on x86.
 - A `Target` for RISC-V. The specs of functions still name x86-64's in places.

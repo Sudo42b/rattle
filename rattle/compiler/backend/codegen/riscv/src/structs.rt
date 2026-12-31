@@ -12,13 +12,13 @@ ghost { from std.List use map };
 ghost { from std.Option use some };
 
 use crate::body::collect;
-use crate::emit::{emit, store_home};
+use crate::emit::{emit, load_home, store_home};
 use crate::frame::Frame;
 use crate::statement::{compute, load_operand, operand_scalar, scalar_of, width_of};
 use layout::{Kind, Layouts, Shape, ShapeId};
 use mir::{List, Operand, Rvalue, Ty};
 use riscv_assembler::Instruction::{Load, Store};
-use riscv_assembler::Register::{Sp, T0};
+use riscv_assembler::Register::{A0, A1, Sp, T0};
 use riscv_assembler::Width;
 
 /// The type's shape, if it has one variant and no tag.
@@ -215,6 +215,51 @@ fn assign_copy(
         return Some(());
     }
     copy_struct(out, frame, id, source, target, 0, home, 0)
+}
+
+/// Loads what a function gives back into `a0`, and the second word of a struct into `a1`.
+pub(crate) fn load_result(
+    out: &mut Vec<u8>,
+    types: &[Ty],
+    frame: &Frame<'_>,
+    source: Operand,
+) -> Option<()>
+    requires { IsFrame (map ty_of types.now) frame.now }
+    ensures {
+        OnSome result (
+          Emits out.old
+            (Code.code_return (shapes_in frame.now) (map ty_of types.now) frame.now.homes
+              (operand_of source))
+            out.new)
+    }
+{
+    if let Operand::Copy(local) = source {
+        if let Some(id) = struct_at(types, frame, local) {
+            return load_struct(out, frame, id, local);
+        }
+    }
+    load_operand(out, types, &frame.homes, A0, source)
+}
+
+/// Loads a struct of up to two words.
+fn load_struct(out: &mut Vec<u8>, frame: &Frame<'_>, id: ShapeId, local: u32) -> Option<()>
+    ensures {
+        (types : _)
+        → OnSome result (
+          Emits out.old (Code.load_struct (shapes_in frame.now) types frame.now.homes id local)
+            out.new)
+    }
+{
+    let from = *frame.homes.get(local as usize)?;
+    let size = frame.layouts.layout(id).size();
+    if size > 16 || from >= (1 << 11) - 8 {
+        return None;
+    }
+    load_home(out, A0, from);
+    if size > 8 {
+        load_home(out, A1, from + 8);
+    }
+    Some(())
 }
 
 /// The shape of a local that has a struct.

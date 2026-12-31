@@ -1,0 +1,541 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the registers have of a function's result: a scalar's word, or a struct's bytes.
+
+from Prim use cc, grind_qf, omega
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.riscv_assembler.specs.Encoding use to_width
+from Rattle.riscv_assembler.specs.Instructions use A0, A1, Bits64, Instruction
+from Rattle.riscv_assembler.specs.Machine use Core, load, read
+from Rattle.riscv_refinement.specs.Code use IsStruct, Scalar, Shapes, load_home
+from Rattle.riscv_refinement.specs.Convention use
+    HasArguments, Holds, IsInCaller, IsStart, Passing, Signature, Taken, after_argument,
+    arguments_end, by_address, direct_passing, in_two_words, in_word, not_passed, passing_by_size,
+    result_bytes, type_align, type_of, type_size, widened, word_bytes
+from Rattle.riscv_refinement.specs.Lemmas.Arguments use pointer_is_direct, short_is_direct
+from Rattle.riscv_refinement.specs.Lemmas.Bodies use keeps, kept_of
+from Rattle.riscv_refinement.specs.Lemmas.Contents use load_is_small
+from Rattle.riscv_refinement.specs.Lemmas.Copies use load_byte
+from Rattle.riscv_refinement.specs.Lemmas.Encodings use bytes_from_low, holds_word
+from Rattle.riscv_refinement.specs.Lemmas.Published use are_published
+from Rattle.riscv_refinement.specs.Lemmas.Runs use
+    AreHomes, HasRest, HasRoom, InFrame, IsByte, Runs, loads_part, next_of, some_bytes
+from Rattle.riscv_refinement.specs.Lemmas.Structs use IsKept, struct_kept
+from Rattle.riscv_refinement.specs.Lemmas.Trees use IsResult, a_scalar, a_struct
+from Rattle.riscv_refinement.specs.Lemmas.Values use
+    CanCarry, HasPublic, IsA, IsOpen, is_bool, is_int, is_ptr, type_of_scalar, typed
+from Rattle.riscv_refinement.specs.Lemmas.Words use wide_from_low, word_low, word_of, word_small
+from RattleDenotation.Context use Context, has_type
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Agreement use Encodes, IsPublic
+from RattleFunction.Processor use Encoding, Image, Setting
+from RattleLanguage.Bytes use Bytes, Range, range
+from RattleLanguage.Layout use layout_of, shape_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Layout.Shapes use Shape
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use Local, Ty
+from RattleLanguage.Target use bits64, little_endian
+from RattleLanguage.Types use Concrete, Declarations, Environment, array_of, instance_of, simd_of
+from RattleLanguage.Value use Byte, Callee, Provenance, Value, Values, aggregate, byte, int, uninit
+from RattleMemory.Memory use Memory
+from RattleTables.View use View
+from SailRV64.Bits use sign_extend
+from SailRV64.Execute use extend_value
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, get_or
+use native.Nat
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (context : Context) (Public : Provenance → Type 0) where
+  -- A struct may take fewer bytes, and then the others are arbitrary.
+  pub data Returned (value : Value) (s : Core) : Type 0 where
+    as_word : (kind : Scalar) → IsA Public kind value → read A0 s ≡ word_of value → Returned value s
+    as_bytes :
+        (own : Concrete) (layout : Layout) (it : IsKept context.declarations own layout value)
+        → layout_of context.declarations own ≡ some layout
+        → HasPublic Public value
+        → ((i : ℕ) → i < layout.size → i < 8 → IsByte (it.its i) (word_bytes (read A0 s) i))
+        → ((i : ℕ)
+            → 8 + i < layout.size
+            → i < 8
+            → IsByte (it.its (8 + i)) (word_bytes (read A1 s) i))
+        → Returned value s
+
+pub same_registers :
+    (context : Context) (Public : Provenance → Type 0) (value : Value) (s now : Core)
+    → read A0 now ≡ read A0 s
+    → read A1 now ≡ read A1 s
+    → Returned context Public value s
+    → Returned context Public value now
+same_registers _ _ _ _ _ in_a0 _ (as_word kind is has) = as_word kind is (in_a0 ∙ has)
+same_registers _ _ _ _ _ in_a0 in_a1 (as_bytes own layout it has_layout is_public low high) =
+    as_bytes own layout it has_layout is_public
+      (λ i inside less.
+        subst (λ word. IsByte (it.its i) (word_bytes word i)) (sym in_a0) (low i inside less))
+      λ i inside less.
+        subst (λ word. IsByte (it.its (8 + i)) (word_bytes word i)) (sym in_a1) (high i inside less)
+
+next_is_word :
+    (homes : List ℕ) (size local : ℕ) → AreHomes homes size → next_of homes size local % 8 ≡ 0
+next_is_word homes size local are =
+    by_list homes (suc local) λ home is. (are.each (suc local) home is).0
+  where
+    by_list : (list : List ℕ) (index : ℕ)
+        → ((home : ℕ) → get_elem? list index ≡ some home → home % 8 ≡ 0)
+        → get_or list index size % 8 ≡ 0
+    by_list [] _ _ = are.is_whole
+    by_list (first ∷ _) zero each = each first refl
+    by_list (_ ∷ rest) (suc index) each = by_list rest index each
+
+whole_word : (address : ℕ) (bytes : ℕ → ℕ)
+    → extend_value false (to_width Bits64) (load 8 address bytes) ≡ load 8 address bytes
+unfolding sign_extend
+whole_word address bytes =
+    let small : load 8 address bytes < 2 ^ 64 = omega only (load_is_small 8 address bytes) in
+    grind only small
+
+mod _ (context : Context) {Public : Provenance → Type 0} (shapes : Shapes) {image : Image}
+    {over : ℕ} {is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47}
+    {Goal : ℕ → Core → Type 0} {start : Core} {homes : List ℕ} {size low top : ℕ}
+    (room : HasRoom homes size low top) (locals : Locals) where
+  abbrev Goes : ℕ → Core → Type 0
+  Goes = Runs image (range low (top - low)) Goal
+
+  abbrev In : Core → Type 0
+  In = InFrame homes start low top (keeps context.declarations locals)
+
+  pub returns_struct :
+      (ty : Ty) (id : ShapeId) (struct : IsStruct shapes context ty id) (source : Local)
+      (value : Value) (from : ℕ) (rest : List Instruction) {here : ℕ} {s : Core}
+      → locals source ≡ some value
+      → has_type context value ty ≡ true
+      → HasPublic Public value
+      → get_elem? homes source ≡ some from
+      → shapes.size id ≤ 16
+      → HasRest image over here (
+          (load_home A0 from ∷ cond (leb (shapes.size id) 8) [] [ load_home A1 (from + 8) ])
+          ++ rest)
+      → In s
+      → ((there : ℕ) (after : Core)
+          → HasRest image over there rest
+          → In after
+          → Returned context Public value after
+          → Goes there after)
+      → Goes here s
+  returns_struct ty id struct source value from rest {here} {s} is right is_public is_from few has
+        frame next =
+      loads_part {is_low = is_low} {Goal = Goal} room A0 false Bits64 source from 0 (word_at 0 s)
+        refl is_from (omega only inside) refl omega (whole_word (low + (from + 0)) s.bytes)
+        (subst
+          (λ at.
+            HasRest image over here (load_home A0 at ∷ (second (leb (shapes.size id) 8) ++ rest)))
+          {x = from} {y = from + 0} omega has)
+        frame λ after more kept in_a0 _. by_size (leb (shapes.size id) 8) refl after more kept in_a0
+    where
+      it : IsKept context.declarations struct.own struct.layout value
+      it = struct_kept context shapes ty id struct value right
+
+      second : Bool → List Instruction
+      second is_short = cond is_short [] [ load_home A1 (from + 8) ]
+
+      word_at : (offset : ℕ) → Core → ℕ
+      word_at offset t = load 8 (low + (from + offset)) t.bytes
+
+      inside : from + 8 ≤ next_of homes size source
+      inside = (room.are_homes.each source from is_from).1
+
+      is_kept :
+          keeps context.declarations locals source ≡ some (some_bytes struct.layout.size it.its)
+      is_kept = ap (λ found. bind found (kept_of context.declarations)) is ∙ it.kept
+
+      fits : from + struct.layout.size ≤ next_of homes size source
+      fits =
+          let held = frame.has_homes source (some_bytes struct.layout.size it.its) is_kept in
+          let same = some-injective held.home from (sym held.is_home ∙ is_from) in
+          let long : top - low ≡ size = omega only room.is_size in
+          subst (λ size. from + struct.layout.size ≤ next_of homes size source) long
+            (subst (λ home. home + struct.layout.size ≤ next_of homes (top - low) source) same
+              held.fits)
+
+      byte_at : (offset i word : ℕ) (t : Core)
+          → In t
+          → word ≡ word_at offset t
+          → offset + i < struct.layout.size
+          → i < 8
+          → IsByte (it.its (offset + i)) (word_bytes word i)
+      byte_at offset i word t kept same inside less =
+          let held = kept.has_homes source (some_bytes struct.layout.size it.its) is_kept in
+          let same_home = some-injective held.home from (sym held.is_home ∙ is_from) in
+          subst (IsByte (it.its (offset + i)))
+            (ap t.bytes {x = low + held.home + (offset + i)} {y = low + (from + offset) + i}
+                (omega only same_home)
+              ∙ sym (load_byte 8 (low + (from + offset)) t.bytes i kept.are_bytes less)
+              ∙ ap (λ word. word_bytes word i) (sym same))
+            (held.is_there (offset + i) inside)
+
+      byte_low : (i word : ℕ)
+          → word ≡ word_at 0 s
+          → i < struct.layout.size
+          → i < 8
+          → IsByte (it.its i) (word_bytes word i)
+      byte_low i word same inside less =
+          subst (λ j. IsByte (it.its j) (word_bytes word i)) {x = 0 + i} {y = i} omega
+            (byte_at 0 i word s frame same (omega only inside) less)
+
+      by_size : (is_short : Bool)
+          → leb (shapes.size id) 8 ≡ is_short
+          → (after : Core) → HasRest image over (here + 4) (second is_short ++ rest)
+          → In after
+          → read A0 after ≡ word_at 0 s
+          → Goes (here + 4) after
+      by_size true short after more kept in_a0 = next (here + 4) after more kept (
+          as_bytes struct.own struct.layout it struct.has_layout is_public
+            (λ i. byte_low i (read A0 after) in_a0)
+            λ i inside _. absurd (grind_qf only (inside, struct.has_size, short)))
+      by_size false long after more kept in_a0 =
+          let is_word = room.are_homes.each source from is_from in
+          let ends = next_is_word homes size source room.are_homes in
+          let past : 8 < struct.layout.size = grind_qf only (struct.has_size, long) in
+          loads_part {is_low = is_low} {Goal = Goal} room A1 false Bits64 source from 8
+            (word_at 8 after) refl is_from (omega only (fits, past, is_word.0, ends)) refl omega
+            (whole_word (low + (from + 8)) after.bytes) more kept
+            λ last at_rest still in_a1 others. next (here + 4 + 4) last at_rest still (
+              as_bytes struct.own struct.layout it struct.has_layout is_public
+                (λ i. byte_low i (read A0 last) (others A0 refl ∙ in_a0))
+                λ i. byte_at 8 i (read A1 last) after kept in_a1)
+
+-- ## What the convention asks
+
+result_in_word : (declarations : Declarations) (kind : Scalar)
+    → declarations.target.pointer_size ≡ bits64
+    → CanCarry kind
+    → direct_passing declarations (type_of_scalar kind) ≡ in_word
+result_in_word _ Scalar.a_bool _ _ = refl
+result_in_word declarations (Scalar.a_pointer is_non_null) has_words _ =
+    pointer_is_direct declarations is_non_null has_words
+result_in_word declarations (Scalar.an_int ty) _ short = short_is_direct declarations ty short
+result_in_word _ (Scalar.a_float _) _ never = absurd never
+
+word_is_wide : {Public : Provenance → Type 0} (kind : Scalar) (value : Value)
+    → IsA Public kind value
+    → word_of value ≡ widened (type_of value) (word_of value)
+word_is_wide _ _ (is_bool true) = refl
+word_is_wide _ _ (is_bool false) = refl
+word_is_wide _ _ (is_ptr _ _ _ _) = refl
+word_is_wide _ _ (is_int {ty} n short _) = sym (
+    wide_from_low ty (word_of (int ty n)) n short (word_small ty short n n n)
+      (word_low ty short n n n))
+
+-- The ways back that need no memory of the caller's
+pub data InRegisters : Passing → Type 0 where
+  in_none : InRegisters not_passed
+  in_one : InRegisters in_word
+  in_two : (is_aligned : Bool) → InRegisters (in_two_words is_aligned)
+
+in_registers_by_size : (size align : ℕ) → size ≤ 16 → InRegisters (passing_by_size size align)
+in_registers_by_size size align few =
+    by_tests (eqb size 0) (leb size 8) (leb size 16) (grind_qf only few)
+  where
+    by_tests : (is_empty is_short fits : Bool)
+        → fits ≡ true
+        → InRegisters (
+            cond is_empty not_passed
+              (cond is_short in_word (cond fits (in_two_words (leb 16 align)) by_address)))
+    by_tests true _ _ _ = in_none
+    by_tests false true _ _ = in_one
+    by_tests false false true _ = in_two (leb 16 align)
+    by_tests false false false never = absurd (cc only never)
+
+size_is : (declarations : Declarations) (own : Concrete) (layout : Layout)
+    → layout_of declarations own ≡ some layout
+    → type_size declarations own ≡ layout.size
+size_is declarations own layout is =
+    ap (λ (found : Option Layout). elim found as (λ _. ℕ) [ some it ↦ it.size | none ↦ 0 ]) is
+
+pub result_in_registers : (context : Context) (shapes : Shapes) (ty : Ty) (own : Concrete)
+    → context.declarations.target.pointer_size ≡ bits64
+    → IsResult context shapes ty own
+    → InRegisters (direct_passing context.declarations own)
+result_in_registers context _ _ _ has_words (a_scalar kind can _ is) =
+    subst InRegisters
+      (sym (
+        ap (direct_passing context.declarations) is
+        ∙ result_in_word context.declarations kind has_words can))
+      in_one
+result_in_registers context shapes _ own _ (a_struct id struct few is) =
+    in_registers_by_size (type_size context.declarations own) (type_align context.declarations own)
+      (omega only (few, struct.has_size,
+        ap (type_size context.declarations) is
+          ∙ size_is context.declarations struct.own struct.layout struct.has_layout))
+
+mod _ (setting : Setting) (parameters : List Passing) (start : Core) where
+  abbrev giving : Passing → Signature
+  giving result = record { parameters = parameters; result = result }
+
+  -- Where an argument is depends on the result only by what goes on the stack.
+  mod _ (a b : Signature) (same : arguments_end setting a start ≡ arguments_end setting b start)
+      (Stands : Encoding) (is_private : ℕ → Bool) where
+    same_caller : (part : Range)
+        → IsInCaller setting a start Stands is_private part
+        → IsInCaller setting b start Stands is_private part
+    same_caller part it = record {
+      is_above = (subst (λ n. n ≤ part.start) same it.is_above.0, it.is_above.1);
+      each = it.each;
+    }
+
+    same_arguments : (passings : List Passing) (arguments : List Value) (taken : Taken)
+        → HasArguments setting a start Stands is_private passings arguments taken
+        → HasArguments setting b start Stands is_private passings arguments taken
+    same_arguments [] _ _ _ = tt
+    same_arguments (_ ∷ _) [] _ _ = tt
+    same_arguments (not_passed ∷ others) (_ ∷ rest) taken has =
+        (tt, same_arguments others rest (after_argument not_passed taken) has.1)
+    same_arguments (in_word ∷ others) (_ ∷ rest) taken has =
+        (has.0, same_arguments others rest (after_argument in_word taken) has.1)
+    same_arguments (in_two_words is_aligned ∷ others) (_ ∷ rest) taken has =
+        (has.0, same_arguments others rest (after_argument (in_two_words is_aligned) taken) has.1)
+    same_arguments (by_address ∷ others) (_ ∷ rest) taken (first, more) = ((same_caller _ first.0,
+          first.1, first.2),
+        same_arguments others rest (after_argument by_address taken) more)
+
+  -- Then the arguments are where they are for one word.
+  pub starts_as_word :
+      (result : Passing) (Stands : Encoding) (is_private : ℕ → Bool) (view : View) (callee : Callee)
+      (arguments : List Value) (own : Concrete)
+      → InRegisters result
+      → IsStart setting (giving result) start Stands is_private view callee arguments own
+      → IsStart setting (giving in_word) start Stands is_private view callee arguments own
+  starts_as_word _ Stands is_private _ _ arguments _ in_none is = record {
+    has_arguments =
+        same_arguments (giving not_passed) (giving in_word) refl Stands is_private parameters
+          arguments (record { words = 0; stack = 0 }) is.has_arguments;
+    has_descriptor = is.has_descriptor;
+    has_result_place = record {
+      is_above = is.has_result_place.is_above;
+      each = is.has_result_place.each;
+    };
+    is_result_aligned = λ never. absurd (cc only never);
+    can_return = is.can_return;
+    is_aligned = is.is_aligned;
+    has_thread_pointer = is.has_thread_pointer;
+    has_limit = is.has_limit;
+    is_above_limit = is.is_above_limit;
+  }
+  starts_as_word _ _ _ _ _ _ _ in_one is = is
+  starts_as_word _ Stands is_private _ _ arguments _ (in_two is_aligned) is = record {
+    has_arguments =
+        same_arguments (giving (in_two_words is_aligned)) (giving in_word) refl Stands is_private
+          parameters arguments (record { words = 0; stack = 0 }) is.has_arguments;
+    has_descriptor = is.has_descriptor;
+    has_result_place = record {
+      is_above = is.has_result_place.is_above;
+      each = is.has_result_place.each;
+    };
+    is_result_aligned = λ never. absurd (cc only never);
+    can_return = is.can_return;
+    is_aligned = is.is_aligned;
+    has_thread_pointer = is.has_thread_pointer;
+    has_limit = is.has_limit;
+    is_above_limit = is.is_above_limit;
+  }
+
+  pub same_end : (result : Passing)
+      → InRegisters result
+      → arguments_end setting (giving result) start ≡ arguments_end setting (giving in_word) start
+  same_end _ in_none = refl
+  same_end _ in_one = refl
+  same_end _ (in_two _) = refl
+
+  low_word : (a b i : ℕ) → a < 2 ^ 64 → i < 8 → word_bytes (a + 2 ^ 64 * b) i ≡ word_bytes a i
+  low_word a b i small less = bytes_from_low 8 (a + 2 ^ 64 * b) a omega i less
+
+  high_word : (a b i : ℕ) → a < 2 ^ 64 → word_bytes (a + 2 ^ 64 * b) (8 + i) ≡ word_bytes b i
+  high_word a b i small =
+      ap (λ d. (a + 2 ^ 64 * b) / d % 256) (native.Nat.pow-add 256 8 i)
+      ∙ ap (λ q. q % 256) (sym (native.Nat.div-div-eq-div-mul (a + 2 ^ 64 * b) (256 ^ 8) (256 ^ i)))
+      ∙ ap (λ q. q / 256 ^ i % 256) {x = (a + 2 ^ 64 * b) / 256 ^ 8} {y = b} (omega only small)
+
+  -- The registers have each of the bytes.
+  are_there : {Stands : Byte → ℕ → Type 0} (size align : ℕ) (its : Bytes) (s : Core)
+      → read A0 s < 2 ^ 64
+      → size ≤ 16
+      → ((i : ℕ) → i < size → i < 8 → Stands (its i) (word_bytes (read A0 s) i))
+      → ((i : ℕ) → 8 + i < size → i < 8 → Stands (its (8 + i)) (word_bytes (read A1 s) i))
+      → (i : ℕ) → i < size
+      → Stands (its i) (result_bytes setting (giving (passing_by_size size align)) start s i)
+  are_there {Stands} size align its s small few low high i inside =
+      by_tests (eqb size 0) (leb size 8) (leb size 16) refl refl (grind_qf only few)
+    where
+      both : Stands (its i) (word_bytes (read A0 s + 2 ^ 64 * read A1 s) i)
+      both = by_half (ltb i 8) refl
+        where
+          by_half : (test : Bool)
+              → ltb i 8 ≡ test
+              → Stands (its i) (word_bytes (read A0 s + 2 ^ 64 * read A1 s) i)
+          by_half true below =
+              let less : i < 8 = grind_qf only below in
+              subst (Stands (its i)) (sym (low_word (read A0 s) (read A1 s) i small less))
+                (low i inside less)
+          by_half false above =
+              let past : 8 ≤ i = grind_qf only above in
+              subst (λ j. Stands (its j) (word_bytes (read A0 s + 2 ^ 64 * read A1 s) j))
+                {x = 8 + (i - 8)} {y = i} (omega only past)
+                (subst (Stands (its (8 + (i - 8))))
+                  (sym (high_word (read A0 s) (read A1 s) (i - 8) small))
+                  (high (i - 8) (omega only (inside, past)) (omega only (inside, few, past))))
+
+      by_tests : (is_empty is_short fits : Bool)
+          → eqb size 0 ≡ is_empty
+          → leb size 8 ≡ is_short
+          → fits ≡ true
+          → Stands (its i) (
+              result_bytes setting
+                (giving (
+                  cond is_empty not_passed
+                    (cond is_short in_word (cond fits (in_two_words (leb 16 align)) by_address))))
+                start s i)
+      by_tests true _ _ empty _ _ = absurd (grind_qf only (empty, inside))
+      by_tests false true _ _ short _ = low i inside (grind_qf only (inside, short))
+      by_tests false false true _ _ _ = both
+      by_tests false false false _ _ never = absurd (cc only never)
+
+abbrev is_struct_value : Value → Bool
+is_struct_value (aggregate _ _ _) = true
+is_struct_value _ = false
+
+is_no_struct : {Public : Provenance → Type 0} {kind : Scalar} {value : Value}
+    → IsA Public kind value
+    → is_struct_value value ≡ false
+is_no_struct (is_bool _) = refl
+is_no_struct (is_int _ _ _) = refl
+is_no_struct (is_ptr _ _ _ _) = refl
+
+never_both :
+    {Public : Provenance → Type 0} {kind : Scalar} {value : Value} {own : Concrete} {variant : ℕ}
+    {values : Values}
+    → IsA Public kind value
+    → value ≡ aggregate own variant values
+    → ⊥
+never_both is same =
+    let never : true ≡ false = sym (ap is_struct_value same) ∙ is_no_struct is in cc only never
+
+-- Only scalars are widened.
+struct_is_wide : (declarations : Declarations) (own : Concrete) (shape : Shape) (word : ℕ)
+    → shape_of declarations own ≡ some shape
+    → word ≡ widened own word
+struct_is_wide _ (array_of _ _) _ _ _ = refl
+struct_is_wide _ (simd_of _ _) _ _ _ = refl
+struct_is_wide _ (instance_of _ _) _ _ _ = refl
+struct_is_wide _ _ shape _ never = absurd (none-ne-some shape never)
+
+mod _ (setting : Setting) (parameters : List Passing) (start : Core)
+    (is_little : setting.program.declarations.target.endianness ≡ little_endian)
+    (has_words : setting.program.declarations.target.pointer_size ≡ bits64)
+    (Describes : Provenance → Type 0) (memory : Memory) (environment : Environment) where
+  abbrev here : Context
+  here = record { declarations = setting.program.declarations; environment = environment }
+
+  abbrev Public : Provenance → Type 0
+  Public = IsPublic Describes memory
+
+  abbrev signature_for : Concrete → Signature
+  signature_for own = record {
+    parameters = parameters;
+    result = direct_passing setting.program.declarations own;
+  }
+
+  stands : (it : Byte) (actual : ℕ)
+      → IsOpen Public it
+      → IsByte it actual
+      → Encodes Describes memory it actual
+  stands (byte _ _) _ is_public is = (is, is_public)
+  stands uninit _ _ _ = tt
+
+  -- What the caller finds of the result
+  pub comes_back : (shapes : Shapes) (ty : Ty) (own : Concrete) (value : Value) (s : Core)
+      → read A0 s < 2 ^ 64
+      → IsResult here shapes ty own
+      → has_type here value ty ≡ true
+      → Returned here Public value s
+      → Holds setting.program.declarations
+          (Encodes Describes memory)
+          value
+          (result_bytes setting (signature_for own) start s)
+        × ((signature_for own).result ≡ in_word → read A0 s ≡ widened (type_of value) (read A0 s))
+  comes_back _ _ own value s _ (a_scalar kind can _ is) _ (as_word own_kind is_a in_a0) =
+      let passes : direct_passing setting.program.declarations own ≡ in_word =
+        ap (direct_passing setting.program.declarations) is
+        ∙ result_in_word setting.program.declarations kind has_words can in
+      (subst
+          (λ passing.
+            Holds setting.program.declarations (Encodes Describes memory) value
+              (result_bytes setting (record { parameters = parameters; result = passing }) start s))
+          (sym passes)
+          (subst
+            (λ word.
+              Holds setting.program.declarations (Encodes Describes memory) value (word_bytes word))
+            (sym in_a0)
+            (holds_word setting.program.declarations is_little has_words Describes memory own_kind
+              value is_a)),
+        λ _. in_a0 ∙ word_is_wide own_kind value is_a ∙ ap (widened (type_of value)) (sym in_a0))
+  comes_back _ ty _ value _ _ (a_scalar kind can is_type _) right
+        (as_bytes _ _ it _ is_public _ _) =
+      absurd (
+        never_both
+          (typed here has_words {Public = Public} kind ty value is_type can right is_public)
+          it.is_value)
+  comes_back shapes ty _ value _ _ (a_struct id struct _ _) right (as_word _ is_a _) =
+      absurd (never_both is_a (struct_kept here shapes ty id struct value right).is_value)
+  comes_back shapes ty own value s small (a_struct id struct few is) right
+        (as_bytes found layout it has_layout is_public low high) =
+      let same_own : found ≡ struct.own =
+        sym (ap type_of it.is_value)
+        ∙ ap type_of (struct_kept here shapes ty id struct value right).is_value in
+      let same : layout ≡ struct.layout = some-injective layout struct.layout (
+        sym has_layout
+        ∙ ap (layout_of setting.program.declarations) same_own
+        ∙ struct.has_layout) in
+      let short : layout.size ≤ 16 =
+        omega only (few, struct.has_size, ap (λ (it : Layout). it.size) same) in
+      let is_size : type_size setting.program.declarations own ≡ layout.size =
+        size_is setting.program.declarations own layout
+          (ap (layout_of setting.program.declarations) (is ∙ sym same_own) ∙ has_layout) in
+      let are_open =
+        are_published Public tt setting.program.declarations found layout has_layout 0 value it.its
+          is_public it.encodes in
+      (record {
+        layout = layout;
+        nans = 0;
+        bytes = it.its;
+        has_layout =
+            ap (λ value. layout_of setting.program.declarations (type_of value)) it.is_value
+            ∙ has_layout;
+        encodes = it.encodes;
+        each =
+            subst
+              (λ size.
+                (i : ℕ)
+                → i < layout.size
+                → Encodes Describes memory (it.its i) (
+                    result_bytes setting
+                      (record {
+                        parameters = parameters;
+                        result = passing_by_size size (type_align setting.program.declarations own);
+                      })
+                      start s i))
+              (sym is_size)
+              (are_there setting parameters start {Stands = Encodes Describes memory} layout.size
+                (type_align setting.program.declarations own) it.its s small short
+                (λ i inside less. stands (it.its i) _ (are_open i) (low i inside less))
+                λ i inside less. stands (it.its (8 + i)) _ (are_open (8 + i)) (high i inside less));
+      },
+        λ _.
+          struct_is_wide setting.program.declarations found struct.shape (read A0 s)
+            (ap (shape_of setting.program.declarations) same_own ∙ struct.has_shape)
+          ∙ ap (λ own. widened own (read A0 s)) (sym (ap type_of it.is_value)))

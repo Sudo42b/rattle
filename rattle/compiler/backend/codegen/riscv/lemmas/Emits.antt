@@ -16,9 +16,9 @@ from Rattle.riscv_backend.specs.Shapes use shapes_from
 from Rattle.riscv_backend.types use statement-Scalar as Scalar
 from Rattle.riscv_refinement.specs.Code use
     Code, Nest, Scalar as Kind, Shapes, a_bool, code_body, code_load, code_of, code_rvalue,
-    code_store, convert, convert_saturating, frame_size, has_code, has_place, has_zeros, homes_of,
-    load_operand, moved_whole, natural, operate, operate_alone, operate_on, scalar_of, store_home,
-    store_parameters, width_of
+    code_store, convert, convert_saturating, fits_in_words, frame_size, has_code, has_place,
+    has_zeros, homes_of, load_operand, moved_whole, natural, operate, operate_alone, operate_on,
+    scalar_of, store_home, store_parameters, width_of
 from Rattle.riscv_refinement.specs.Convention use word_register
 from RattleLanguage.Options use all
 from RattleLanguage.Syntax use
@@ -245,7 +245,7 @@ mod _ (f : Function) (answers : Answers) (needs : Needs) (is_plain : Bool) (nest
       → answers.terms_have_values || eqb (length f.generics.terms) 0 ≡ true
       → length f.parameters ≤ 8
       → frame_size shapes types < 2 ^ 11
-      → has_code (scalar_of f.result) ≡ true
+      → fits_in_words shapes f.result ≡ true
       → types_have f.parameters ≡ true
       → all (has_place shapes) f.variables ≡ true
       → Emits [] (some [ OpImm Addi Register.Sp Register.Sp (2 ^ 12 - frame_size shapes types) ]) a

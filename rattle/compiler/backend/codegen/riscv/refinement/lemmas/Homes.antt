@@ -91,6 +91,7 @@ are_homes shapes types =
     let sizes = map (bytes_of shapes) types in
     let enough : end_from 0 sizes ≤ frame_size shapes types = omega in
     record {
+      is_whole = omega;
       each = λ local home is.
           let it = within 0 (frame_size shapes types) sizes refl enough local home is in
           (it.is_word, omega only (it.has_room, (is_room (get_or sizes local 0)).1), it.ends);

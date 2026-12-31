@@ -732,6 +732,21 @@ mod _ (shapes : Shapes) (types : List Ty) (homes : List ℕ) where
   code_assign _ home rvalue =
       bind (code_value rvalue) λ first. some (first ++ [ store_home T0 home ])
 
+  -- ### Results
+
+  -- A struct of up to two words is in the registers as it is in memory. Its home has whole words.
+  abbrev pub load_struct : ShapeId → (source : Local) → Code
+  load_struct id source = bind (get_elem? homes source) λ from.
+      only_if (leb (shapes.size id) 16)
+        (load_home A0 from ∷ cond (leb (shapes.size id) 8) [] [ load_home A1 (from + 8) ])
+
+  abbrev pub code_return : Operand → Code
+  code_return (copy source) = elim (struct_at source) [
+    | some id ↦ load_struct id source
+    | none ↦ load_operand types homes A0 (copy source)
+  ]
+  code_return source = load_operand types homes A0 source
+
 -- ## Statements
 
 -- Passes this many instructions. It reaches 1 MiB, and a branch only 4 KiB, so each branch just
@@ -784,7 +799,7 @@ mod _ (shapes : Shapes) (types : List Ty) (size : ℕ) where  -- of the locals a
     code_statement below targets (exit depth) =
         bind (get_elem? targets depth) λ target. jump (below - target)
     code_statement _ _ (return source) =
-        bind (load_operand types (homes_of shapes types) A0 source)
+        bind (code_return shapes types (homes_of shapes types) source)
           λ code. some (code ++ leave size)
     -- MIR has undefined behavior if it gets here, or to the end of a function's body.
     code_statement _ _ unreachable = some []
@@ -814,6 +829,12 @@ store_parameters homes index (ℕ.suc count) =
 abbrev pub has_place : Shapes → Ty → Bool
 has_place shapes ty = has_code (scalar_of ty) || is_some (struct_of shapes ty)
 
+-- A result that comes back in `a0`, or in `a0` and `a1`
+abbrev pub fits_in_words : Shapes → Ty → Bool
+fits_in_words shapes ty =
+    has_code (scalar_of ty)
+    || elim (struct_of shapes ty) [ some id ↦ leb (shapes.size id) 16 | none ↦ false ]
+
 abbrev pub is_covered : Plan → Bool
 is_covered plan =
     let f = plan.f in
@@ -822,7 +843,7 @@ is_covered plan =
     && not plan.instantiates
     && leb (length f.parameters) 8
     && ltb (frame_size plan.shapes (local_types f)) (2 ^ 11)  -- an immediate of either sign
-    && has_code (scalar_of f.result)
+    && fits_in_words plan.shapes f.result
     && all (λ ty. has_code (scalar_of ty)) f.parameters
     && all (has_place plan.shapes) f.variables
 

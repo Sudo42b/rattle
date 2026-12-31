@@ -16,7 +16,7 @@ from RattleLanguage.Layout use layout_of
 from RattleLanguage.Layout.Scalars use bool_layout, int_layout, pointer_layout
 from RattleLanguage.Operators use constant_value
 from RattleLanguage.Options use bind, is_some, only_if
-from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Options use All, bind_found, only_if_found
 from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy, fits-from_bits, to_bits-from_bits, to_bits-lt
 from RattleLanguage.Syntax use
     IntTy, Ty, array, generic, i128, i16, i32, i64, i8, isize, maybe_uninit, named, simd, u128, u16,
@@ -24,10 +24,11 @@ from RattleLanguage.Syntax use
 from RattleLanguage.Target use Target, bits32, bits64
 from RattleLanguage.Types use Concrete, scalar
 from RattleLanguage.Value use
-    Pointer, Provenance, Value, Values, aggregate, bool, eqb_IntTy, fits, from_bits, int,
-    next_value, no_provenance, no_values, ptr, to_bits, width
+    Byte, Pointer, Provenance, Value, Values, aggregate, any_bytes, bool, byte, eqb_IntTy, fits,
+    from_bits, int, next_value, no_provenance, no_values, ptr, to_bits, uninit, width
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
 from std.Option use Option, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -52,12 +53,17 @@ pub data IsA (Public : Provenance → Type 0) : Scalar → Value → Type 0 wher
 abbrev pub IsPlain : Scalar → Value → Type 0
 IsPlain = IsA λ _. ⊥
 
--- This holds of what each pointer in the value points into. Those in the bytes of a `maybe_uninit`
--- don't matter yet.
+-- This holds of what the byte is part of a pointer into.
+abbrev pub IsOpen : (Public : Provenance → Type 0) → Byte → Type 0
+IsOpen _ uninit = Unit
+IsOpen Public (byte _ provenance) = Public provenance
+
+-- And of what each pointer in the value points into, or has a byte in a `maybe_uninit`.
 abbrev mutual
   pub HasPublic : (Public : Provenance → Type 0) → Value → Type 0
   HasPublic Public (ptr pointer) = Public pointer.provenance
   HasPublic Public (aggregate _ _ values) = HavePublic Public values
+  HasPublic Public (any_bytes _ list) = All (IsOpen Public) list
   HasPublic _ _ = Unit
 
   pub HavePublic : (Public : Provenance → Type 0) → Values → Type 0
@@ -68,10 +74,16 @@ abbrev mutual
 abbrev pub AnyProvenance : Provenance → Type 0
 AnyProvenance _ = Unit
 
+all_open : (list : List Byte) → All (IsOpen AnyProvenance) list
+all_open [] = tt
+all_open (byte _ _ ∷ rest) = (tt, all_open rest)
+all_open (uninit ∷ rest) = (tt, all_open rest)
+
 mutual
   pub any_public : (value : Value) → HasPublic AnyProvenance value
   any_public (ptr _) = tt
   any_public (aggregate _ _ values) = all_public values
+  any_public (any_bytes _ list) = all_open list
   any_public _ = tt
 
   all_public : (values : Values) → HavePublic AnyProvenance values

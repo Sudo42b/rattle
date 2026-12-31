@@ -1,6 +1,7 @@
 //! Tests the generator against the interpreter, on random functions over integers and pointers. Some
 //! parameters point into 16 bytes of memory, which the function loads from and stores to. It only
-//! passes on the other pointers. Some functions have terms, and locals of random struct types.
+//! passes on the other pointers. Some functions have terms, and locals of random struct types. They may
+//! give back such a struct of up to 16 bytes.
 //!
 //! This prints an assembly file with each function's code, the arguments of its call, and the result
 //! and the memory that the interpreter gives. `check.c` makes the calls on RV64, and `compare.sh` runs it all.
@@ -72,6 +73,7 @@ fn main() {
             Structs {
                 fields: Vec::new(),
                 types: Vec::new(),
+                sizes: Vec::new(),
             }
         };
         let (packed, cells) = random_function(&mut random, &structs);
@@ -88,10 +90,28 @@ fn main() {
             .map(|ty| random.bits(ty))
             .collect();
         let run = |wanted: Wanted| interpret(&packed, &structs, &cells, &arguments, before, wanted);
-        let Some(result) = run(Wanted::Result) else {
-            faulted += 1;
-            continue;
-        };
+        // The first word, the second, and which of their bits the function has to give.
+        let mut result = [0, 0, u64::MAX, 0];
+        if let Some(size) = structs.size_of(function.result) {
+            if run(Wanted::Word(0)).is_none() {
+                faulted += 1;
+                continue;
+            }
+            result[2] = 0;
+            for at in 0..size as u32 {
+                if let Some(byte) = run(Wanted::Byte(at)) {
+                    let (word, shift) = ((at / 8) as usize, at % 8 * 8);
+                    result[word] |= byte << shift;
+                    result[word + 2] |= 0xFF << shift;
+                }
+            }
+        } else {
+            let Some(bits) = run(Wanted::Result) else {
+                faulted += 1;
+                continue;
+            };
+            result[0] = bits;
+        }
         let after = [0, 1].map(|word| run(Wanted::Word(word)).expect("it returned before"));
 
         let bytes = compiled(&function, &structs.types).expect("the generator covers it");
@@ -101,9 +121,19 @@ fn main() {
             code.push_str(&format!(".4byte {word}\n"));
         }
 
-        calls.push_str(
-            &format!(".quad f{made}, {}, {result}, {}", kind(function.result), arguments.len()),
-        );
+        calls.push_str(&format!(
+                ".quad f{made}, {}, {}, {}, {}, {}, {}",
+                if structs.size_of(function.result).is_some() {
+                    IN_WORDS
+                } else {
+                    kind(function.result)
+                },
+                result[0],
+                result[1],
+                result[2],
+                result[3],
+                arguments.len(),
+            ));
         let mut types = function.parameters.clone();
         for index in 0..8 {
             let ty = types.next().unwrap_or(Ty::Usize);
@@ -134,6 +164,9 @@ fn width(ty: Ty) -> u32 {
 /// How `check.c` names a pointer into the memory. Its bits are the offset.
 const IN_MEMORY: u32 = 2;
 
+/// How `check.c` names a struct, whose words it compares as they are.
+const IN_WORDS: u32 = 0;
+
 /// The parameters that point into the memory, from `first` on, and where they point.
 #[derive(Drop)]
 struct Cells {
@@ -149,10 +182,11 @@ impl Cells {
     }
 }
 
-/// What a run gives: the function's result, or a word of the memory that it leaves.
+/// What a run gives: the function's result, a byte of it, or a word of the memory that it leaves.
 #[derive(Clone, Copy)]
 enum Wanted {
     Result,
+    Byte(u32),
     Word(u32),
 }
 
@@ -187,6 +221,8 @@ fn compiled(function: &Function<'_>, types: &[(ItemId, PackedDeclaration)]) -> O
 struct Structs {
     fields: Vec<Vec<Ty>>,
     types: Vec<(ItemId, PackedDeclaration)>,
+    /// Those of the types, in bytes.
+    sizes: Vec<u64>,
 }
 
 impl Structs {
@@ -196,6 +232,13 @@ impl Structs {
             return None;
         };
         Some(self.fields.get(index as usize)?.as_slice())
+    }
+
+    fn size_of(&self, ty: Ty) -> Option<u64> {
+        let Ty::Term(index) = ty else {
+            return None;
+        };
+        self.sizes.get(index as usize).copied()
     }
 
     /// The scalars in a struct, those of its fields' structs included, with the way to each.
@@ -228,6 +271,7 @@ fn random_structs(random: &mut Random) -> Structs {
     let mut structs = Structs {
         fields: Vec::new(),
         types: Vec::new(),
+        sizes: Vec::new(),
     };
     for index in 0..random.below(3) + 1 {
         let mut fields: Vec<Ty> = (0..random.below(7)).map(|_| random_type(random)).collect();
@@ -260,7 +304,30 @@ fn random_structs(random: &mut Random) -> Structs {
         structs.types.push((id, declaration));
         structs.fields.push(fields);
     }
+    structs.sizes = sizes(&structs);
     structs
+}
+
+fn sizes(structs: &Structs) -> Vec<u64> {
+    let mut items = ItemMap::new(limits::CompilationConfig::default());
+    for (id, declaration) in &structs.types {
+        items.insert(*id, &declaration.get());
+    }
+    let mut source = &items;
+    let terms = structs.terms();
+    let generics = Generics {
+        terms: terms.as_list(),
+        ..no_generics()
+    };
+    let layouts = Layouts::new(&generics, &mut source)
+        .ok()
+        .expect("the types have layouts");
+    (0..structs.types.len() as u32)
+        .map(|index| {
+            let id = layouts.shape(Ty::Term(index)).expect("it is a struct");
+            layouts.layout(id).size()
+        })
+        .collect()
 }
 
 fn plain_repr() -> Repr<'static> {
@@ -318,7 +385,11 @@ fn interpret(
         program.add_declaration(*id, declaration.clone());
     }
     program.add_function(ItemId::root("f"), "f", function.clone());
-    program.add_function(id, "start", caller(&function.get(), cells, wanted));
+    let mut start = caller(&function.get(), cells, wanted);
+    if !structs.fields.is_empty() {
+        start = with_terms(&start, structs.terms().as_list());
+    }
+    program.add_function(id, "start", start);
     let arguments: Vec<u128> = arguments
         .iter()
         .chain(before.iter())
@@ -336,6 +407,8 @@ fn interpret(
             | Fault::InvalidValue
             | Fault::Unreachable,
         ) => None,
+        // Such a byte of a struct has nothing to compare.
+        Outcome::Faulted(Fault::Uninitialized) if matches!(wanted, Wanted::Byte(_)) => None,
         _ => {
             eprintln!("{run}");
             panic!("the run didn't return");
@@ -359,7 +432,7 @@ fn caller(function: &Function<'_>, cells: &Cells, wanted: Wanted) -> PackedFunct
     let count = own.len() as u32;
     let (word, first_passed) = (Ty::Int(IntTy::U64), count + 2);
     let slot = first_passed + count;
-    let (memory, given_back, last) = (slot + 1, slot + 2, slot + 3);
+    let (memory, given_back, last, whole_result) = (slot + 1, slot + 2, slot + 3, slot + 4);
     let place = |ty: Ty| Place {
         pointer: Operand::Copy(slot),
         ty,
@@ -403,6 +476,22 @@ fn caller(function: &Function<'_>, cells: &Cells, wanted: Wanted) -> PackedFunct
             body.push(&Statement::Assign(last, Rvalue::Load(place(result))));
             result
         }
+        Wanted::Byte(index) => {
+            let there = Place {
+                pointer: Operand::Copy(whole_result),
+                ty: function.result,
+                projections: List::empty(),
+            };
+            let step = [Projection::Further(Operand::Constant(Ty::Usize, index as u64))];
+            let at = Place {
+                ty: Ty::Int(IntTy::U8),
+                projections: List::new(&step),
+                ..there
+            };
+            body.push(&Statement::Store(there, Operand::Copy(given_back)));
+            body.push(&Statement::Assign(last, Rvalue::Load(at)));
+            Ty::Int(IntTy::U8)
+        }
         Wanted::Word(index) => {
             body.push(&Statement::Assign(last, Rvalue::Load(word_at(index as usize))));
             word
@@ -412,6 +501,11 @@ fn caller(function: &Function<'_>, cells: &Cells, wanted: Wanted) -> PackedFunct
 
     let mut inner = BodyBuf::new();
     inner.push(&Statement::WithStorage(slot, Ty::RawPointer, body.as_body()));
+    if let Wanted::Byte(_) = wanted {
+        let mut around = BodyBuf::new();
+        around.push(&Statement::WithStorage(whole_result, function.result, inner.as_body()));
+        inner = around;
+    }
     let mut whole = BodyBuf::new();
     whole.push(&Statement::WithStorage(memory, Ty::Int(IntTy::U128), inner.as_body()));
     whole.push(&Statement::Unreachable);
@@ -423,6 +517,7 @@ fn caller(function: &Function<'_>, cells: &Cells, wanted: Wanted) -> PackedFunct
     variables.push(Ty::NonNull);
     variables.push(function.result);
     variables.push(result);
+    variables.push(Ty::NonNull);
     pack(parameters.as_slice(), result, variables.as_slice(), &whole)
 }
 
@@ -485,10 +580,29 @@ fn random_function(random: &mut Random, structs: &Structs) -> (PackedFunction, C
     } else {
         result
     };
-    let result = if ready.iter().any(|local| types[*local as usize] == result) {
+    let has_non_null = ready
+        .iter()
+        .any(|local| types[*local as usize] == Ty::NonNull);
+    let result = if has_non_null {
         result
     } else {
         without_non_null(result)
+    };
+    let returned: Vec<Ty> = (0..structs.sizes.len() as u32)
+        .map(Ty::Term)
+        .filter(|ty| structs.size_of(*ty).is_some_and(|size| size <= 16))
+        .filter(|ty| {
+            has_non_null
+                || structs
+                    .parts_of(*ty)
+                    .iter()
+                    .all(|part| part.1 != Ty::NonNull)
+        })
+        .collect();
+    let result = if count < 50 && !returned.is_empty() && random.one_in(2) {
+        random.pick(returned.as_slice())
+    } else {
+        result
     };
     let scope = Scope {
         types: &types,
@@ -502,9 +616,10 @@ fn random_function(random: &mut Random, structs: &Structs) -> (PackedFunction, C
     let mut body = BodyBuf::new();
     let length = random.below(30) + 1;
     push_statements(random, &scope, length, &mut ready, &mut body);
-    let returned = random_part(random, &scope, &ready, &mut all, &mut body).unwrap_or_else(
-        || random_operand(random, result, &types, &ready),
-    );
+    let returned = match random_part(random, &scope, &ready, &mut all, &mut body) {
+        Some(part) => part,
+        None => random_whole(random, result, &scope, &ready, &mut all, &mut body),
+    };
     body.push(&Statement::Return(returned));
     let (parameters, variables) = all.split_at(parameter_count as usize);
     (pack(parameters, result, variables, &body), cells)
@@ -540,6 +655,33 @@ fn random_part(
         from = target;
     }
     Some(Operand::Copy(from))
+}
+
+/// An operand of any type. If no local has such a struct, this makes one in a new local.
+fn random_whole(
+    random: &mut Random,
+    ty: Ty,
+    scope: &Scope<'_>,
+    ready: &[u32],
+    locals: &mut Vec<Ty>,
+    body: &mut BodyBuf,
+) -> Operand {
+    let has_any = ready.iter().any(|local| scope.types[*local as usize] == ty);
+    let Some(fields) = scope.structs.fields_of(ty) else {
+        return random_operand(random, ty, scope.types, ready);
+    };
+    if has_any {
+        return random_operand(random, ty, scope.types, ready);
+    }
+    let mut sources: Vec<Operand> = Vec::new();
+    for field in fields {
+        sources.push(random_whole(random, *field, scope, ready, locals, body));
+    }
+    let target = locals.len() as u32;
+    locals.push(ty);
+    let value = Rvalue::Construct(ty, 0, List::new(sources.as_slice()));
+    body.push(&Statement::Assign(target, value));
+    Operand::Copy(target)
 }
 
 /// Where some statements are.
@@ -762,7 +904,11 @@ fn random_body(random: &mut Random, scope: &Scope<'_>, ready: &[u32]) -> BodyBuf
     push_statements(random, &inside, length, &mut ready, &mut body);
     match random.below(12) {
         0..=3 if scope.blocks > 0 => body.push(&Statement::Exit(random.below(scope.blocks))),
-        4 => {
+        4
+            if scope.structs.fields_of(scope.result).is_none()
+                || ready
+                    .iter()
+                    .any(|local| scope.types[*local as usize] == scope.result) => {
             let source = random_operand(random, scope.result, scope.types, &ready);
             body.push(&Statement::Return(source));
         }
@@ -1109,6 +1255,11 @@ fn check_type_refusals() {
         terms.push(&Term::Named(ItemId::root("Of"), List::new(&[array])));
     }
     terms.push(&Term::Named(ItemId::root("Of"), List::new(&[0])));
+    terms.push(&Term::FixedArray(byte, 16));
+    terms.push(&Term::FixedArray(byte, 17));
+    for array in 13..15 {
+        terms.push(&Term::Named(ItemId::root("Of"), List::new(&[array])));
+    }
     let is_refused = |parameters: &[Ty], result: Ty, variables: &[Ty], body: &BodyBuf| {
         let function = pack(parameters, result, variables, body);
         compiled(&with_terms(&function, terms.as_list()).get(), &types).is_none()
@@ -1127,7 +1278,12 @@ fn check_type_refusals() {
     assert!(is_refused(&[pair], word, &[], &plain));
     let mut returning = BodyBuf::new();
     returning.push(&Statement::Return(Operand::Copy(0)));
-    assert!(is_refused(&[], pair, &[pair], &returning));
+    assert!(!is_refused(&[], pair, &[pair], &returning));
+    // A struct of 17 bytes doesn't fit in two registers, and one of 16 does.
+    let (most, over) = (Ty::Term(15), Ty::Term(16));
+    assert!(!is_refused(&[], most, &[most], &returning));
+    assert!(is_refused(&[], over, &[over], &returning));
+    assert!(!is_refused(&[], word, &[over], &plain));
 
     let assigning = |target: u32, value: Rvalue<'_>| {
         let mut body = BodyBuf::new();

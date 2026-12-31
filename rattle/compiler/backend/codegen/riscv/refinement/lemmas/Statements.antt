@@ -9,14 +9,14 @@ from Prim use cc, grind_qf, omega, rw
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
 from Rattle.riscv_assembler.specs.Instructions use
-    A0, Bne, Branch, Instruction, Load, Register, Sp, Store, T0, T1, Zero
+    A0, A1, Bne, Branch, Instruction, Load, Register, Sp, Store, T0, T1, Zero
 from Rattle.riscv_assembler.specs.Machine use Core, read
 from Rattle.riscv_refinement.specs.Code use
     AreSound, IsStruct, Scalar, Shapes, a_bool, a_float, a_pointer, an_int, back_by, bytes_of,
-    code_arms, code_assign, code_body, code_extract, code_fields, code_load, code_move, code_rvalue,
-    code_statement, code_store, code_tests, code_value, copy_from, field_kind, has_code, has_zeros,
-    homes_of, jump, leave, load_constant, load_operand, moved_bytes, moved_whole, operand_scalar,
-    scalar_of, store_home, struct_at, struct_of, width_of
+    code_arms, code_assign, code_body, code_extract, code_fields, code_load, code_move, code_return,
+    code_rvalue, code_statement, code_store, code_tests, code_value, copy_from, field_kind,
+    has_code, has_zeros, homes_of, jump, leave, load_constant, load_home, load_operand, moved_bytes,
+    moved_whole, operand_scalar, scalar_of, store_home, struct_at, struct_of, width_of
 from Rattle.riscv_refinement.specs.Convention use widened
 from Rattle.riscv_refinement.specs.Lemmas.Bodies use
     AreWords, IsComputed, IsLoaded, computes_rvalue, keeps, keeps_after, kept_of, kept_word,
@@ -27,6 +27,7 @@ from Rattle.riscv_refinement.specs.Lemmas.Jumps use drop-past, goes_back, jumps,
 from Rattle.riscv_refinement.specs.Lemmas.Places use
     AreBelow, AreTyped, At, IsHead, IsLoad, Waits, are_below, at_end, in_block, in_loop, iteration,
     opened, round, still_below, then_body, then_jump
+from Rattle.riscv_refinement.specs.Lemmas.Returns use Returned, as_word, returns_struct
 from Rattle.riscv_refinement.specs.Lemmas.Runs use
     HasRest, HasRoom, InFrame, Runs, RunsOn, a_word, ends, loads_constant, next_of, some_bytes,
     starts, stores_home, with_kept
@@ -67,7 +68,7 @@ from RattleTrees.Node use fault, op, ◌⊕◌
 from RattleTrees.Proofs.Tree use
     again, bind_assoc, fault-bind, iterate_unfold, node-bind, pure-bind, step-bind
 from RattleTrees.Tree use Tree, iterate, node, pure, step, ◌>>=◌
-from native.Bool use eqb, ltb
+from native.Bool use eqb, leb, ltb
 from native.List use drop, drop_left, get_elem?, length, length-append
 use native.Nat
 from std.Bool use Bool, cond, false, true, ◌&&◌
@@ -211,12 +212,10 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
         → In locals s
         → Works (next (exiting depth locals)) there s
     pub returns :
-        (value : Value) (kind : Scalar) (others : List Instruction) (there : ℕ) (s : Core)
-        (locals : Locals)
-        → IsA Public kind value
+        (value : Value) (others : List Instruction) (there : ℕ) (s : Core) (locals : Locals)
         → HasRest image over there (leave size ++ others)
         → In locals s
-        → read A0 s ≡ word_of value
+        → Returned context Public value s
         → Works (next (returning value)) there s
 
   known : (locals : Locals) → AreTyped Public context types locals → AreWords Public types locals
@@ -304,9 +303,9 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
     leaves_for = λ depth target there now locals is are has frame.
         through (exiting depth locals) next there now
           (further later below after depth target there now locals is are has frame);
-    returns = λ value kind others there now locals is has frame in_a0.
+    returns = λ value others there now locals has frame is_there.
         through (returning value) next there now
-          (after.returns value kind others there now locals is has frame in_a0);
+          (after.returns value others there now locals has frame is_there);
   }
 
   -- Inside a block
@@ -318,9 +317,9 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
     goes_on = λ there now locals are has frame.
         through (normally locals) next there now (after.goes_on there now locals are has frame);
     leaves_for = leaves;
-    returns = λ value kind others there now locals is has frame in_a0.
+    returns = λ value others there now locals has frame is_there.
         through (returning value) next there now
-          (after.returns value kind others there now locals is has frame in_a0);
+          (after.returns value others there now locals has frame is_there);
   }
     where
       leaves : (depth target there : ℕ) (now : Core) (locals : Locals)
@@ -358,9 +357,9 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
         place = in_loop body inside head is_code is_near at_head after.place;
         goes_on = goes_round;
         leaves_for = leaves;
-        returns = λ value kind others there now locals is has frame in_a0.
+        returns = λ value others there now locals has frame is_there.
             leaves_by (returning value) there now
-              (after.returns value kind others there now locals is has frame in_a0);
+              (after.returns value others there now locals has frame is_there);
       }
     where
       goes_round : (there : ℕ) (now : Core) (locals : Locals)
@@ -1812,6 +1811,104 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
           ∙ bind_assoc (run_statement context types first locals)
               (and_then (run_body context types others)) next)
 
+  -- A return, up to where it leaves
+  runs_return :
+      (source : Operand) (locals : Locals) (first rest : List Instruction)
+      (next : Flow → Tree (Op ⊕ Call) Value) {here : ℕ} {s : Core}
+      → AreTyped Public context types locals
+      → code_return shapes types homes source ≡ some first
+      → ((value : Value) (others : List Instruction) (there : ℕ) (now : Core) (locals : Locals)
+          → HasRest image over there (leave size ++ others)
+          → In locals now
+          → Returned context Public value now
+          → Works (next (returning value)) there now)
+      → HasRest image over here (first ++ (leave size ++ rest))
+      → In locals s
+      → Works (run_statement context types (return source) locals >>= next) here s
+  runs_return source locals first rest next {here} {s} are is_first leaves has frame =
+      by_source source is_first
+    where
+      Leaves : Option Value → ℕ → Core → Type 0
+      Leaves found = Works (ending next found)
+
+      there_is : (found : Option Value) (value : Value) (there : ℕ) (now : Core)
+          → found ≡ some value
+          → HasRest image over there (leave size ++ rest)
+          → In locals now
+          → Returned context Public value now
+          → Leaves found there now
+      there_is found value there now is at_leave kept is_there =
+          subst (λ t. Works t there now)
+            (sym (ap (λ v. ending next v) is ∙ pure-bind (returning value) next))
+            (leaves value rest there now locals at_leave kept is_there)
+
+      scalar : (source : Operand)
+          → load_operand types homes A0 source ≡ some first
+          → Leaves (value_of context locals source) here s
+      scalar source is_first =
+          elim (loads_operand context has_words none_is {is_low = is_low}
+            {Goal = Goal (ending next (value_of context locals source))} room A0 source locals first
+            refl (known locals are) is_first) [
+              | inl undefined ↦ fails (ap (λ v. ending next v) undefined ∙ fault-bind next)
+              | inr it ↦
+                  it.loads (leave size ++ rest) _ _ has frame λ there now at_leave kept in_a0 _.
+                    there_is (value_of context locals source) it.value there now it.is_found
+                      at_leave kept (as_word it.kind it.is in_a0)
+            ]
+
+      by_struct : (local : Local) (found : Option ShapeId)
+          → struct_at shapes types homes local ≡ found
+          → elim found as (λ _. Option (List Instruction)) [
+            | some id ↦ bind (get_elem? homes local) λ from.
+                only_if
+                  (leb (shapes.size id) 16)
+                  (load_home A0 from ∷ cond (leb (shapes.size id) 8) [] [ load_home A1 (from + 8) ])
+            | none ↦ load_operand types homes A0 (copy local)
+          ]
+            ≡ some first
+          → Leaves (locals local) here s
+      by_struct local none _ is_first = scalar (copy local) is_first
+      by_struct local (some id) is_id is_first =
+          let (ty, is_ty, is_struct) =
+            bind_found (get_elem? types local) (struct_of shapes) is_id in
+          let (from, is_from, made) = bind_found (get_elem? homes local) _ is_first in
+          let (few, same) =
+            only_if_found (leb (shapes.size id) 16)
+              (load_home A0 from ∷ cond (leb (shapes.size id) 8) [] [ load_home A1 (from + 8) ])
+              made in
+          by_value ty is_ty (sound.structs ty id is_struct) from is_from (grind_qf only few) same
+            (locals local) refl
+        where
+          by_value : (ty : Ty)
+              → get_elem? types local ≡ some ty
+              → IsStruct shapes context ty id
+              → (from : ℕ) → get_elem? homes local ≡ some from
+              → shapes.size id ≤ 16
+              → (load_home A0 from ∷ cond (leb (shapes.size id) 8) [] [ load_home A1 (from + 8) ])
+                ≡ first
+              → (found : Option Value) → locals local ≡ found
+              → Leaves (locals local) here s
+          by_value _ _ _ _ _ _ _ none is = fails (ap (λ v. ending next v) is ∙ fault-bind next)
+          by_value ty is_ty struct from is_from few same (some value) is =
+              let (other, is_other, right, is_public) = are local value is in
+              returns_struct context shapes {is_low = is_low}
+                {Goal = Goal (ending next (locals local))} room locals ty id struct local value from
+                (leave size ++ rest) is
+                (subst (λ ty. has_type context value ty ≡ true)
+                  (some-injective other ty (sym is_other ∙ is_ty)) right)
+                is_public is_from few
+                (subst (λ them. HasRest image over here (them ++ (leave size ++ rest))) (sym same)
+                  has)
+                frame
+                λ there now at_leave kept. there_is (locals local) value there now is at_leave kept
+
+      by_source : (source : Operand)
+          → code_return shapes types homes source ≡ some first
+          → Leaves (value_of context locals source) here s
+      by_source (copy local) is_first =
+          by_struct local (struct_at shapes types homes local) refl is_first
+      by_source (constant ty bits) is_first = scalar (constant ty bits) is_first
+
   mutual
     pub runs_statement :
         (first : Statement) (targets : List ℕ) (locals : Locals) (code rest : List Instruction)
@@ -2038,28 +2135,14 @@ mod _ (context : Context) (is_little : context.declarations.target.endianness �
     runs_statement (return source) targets locals code rest next {here = here} {s = s} are below
           is_code after has frame =
         let (first, is_first, last) =
-          bind_found (load_operand types homes A0 source) (λ code. some (code ++ leave size))
+          bind_found (code_return shapes types homes source) (λ code. some (code ++ leave size))
             is_code in
-        let whole : Tree (Op ⊕ Call) Value =
-          run_statement context types (return source) locals >>= next in
-        elim (loads_operand context has_words none_is {is_low = is_low} {Goal = Goal whole} room A0
-          source locals first refl (known locals are) is_first) [
-            | inl undefined ↦ fails (ap (λ v. ending next v) undefined ∙ fault-bind next)
-            | inr it ↦
-                it.loads (leave size ++ rest) _ _
-                  (subst (λ them. HasRest image over here them)
-                    (sym
-                        (ap (λ them. them ++ rest) (some-injective (first ++ leave size) code last))
-                      ∙ append_assoc first (leave size) rest)
-                    has)
-                  frame
-                  λ there now at_leave kept in_a0 _.
-                    subst (λ t. Works t there now)
-                      (sym
-                        (ap (λ v. ending next v) it.is_found ∙ pure-bind (returning it.value) next))
-                      (after.returns it.value it.kind rest there now locals it.is at_leave kept
-                        in_a0)
-          ]
+        runs_return source locals first rest next are is_first after.returns
+          (subst (λ them. HasRest image over here them)
+            (sym (ap (λ them. them ++ rest) (some-injective (first ++ leave size) code last))
+              ∙ append_assoc first (leave size) rest)
+            has)
+          frame
     runs_statement unreachable _ _ _ _ next _ _ _ _ _ _ = fails (fault-bind next)
     runs_statement _ _ _ code _ _ _ _ never _ _ _ = absurd (none-ne-some code never)
 
