@@ -3,10 +3,11 @@ mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim use cc, grind_qf, omega, rw
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
 pub from Rattle.goal_lemmas.specs.Bridge use usual as default_tactic
+from Rattle.layout.specs.Internal.Functions use answers_of
 from Rattle.goal_lemmas.specs.Bridge {𝓁} use popped, popped_none
 from Rattle.mir.contracts use bytes-Writer-read-Hidden
 from Rattle.mir.specs.Bodies use arms_with, body_of, statement_of
-from Rattle.mir.specs.Items use generics_of, written_function_of
+from Rattle.mir.specs.Items use written_function_of
 from Rattle.mir.specs.Meaning use int_ty_of, operand_of, term_of, ty_of
 from Rattle.mir.types use ty-Ty as Mir-Ty
 from Rattle.riscv_assembler.specs.Instructions use Addi, OpImm, Sp, T0
@@ -15,8 +16,8 @@ from Rattle.riscv_backend.specs.Emits use Emits, bytes_of, kind_of
 from Rattle.riscv_backend.specs.Frames use AreNear, IsFrame
 from Rattle.riscv_backend.specs.Lemmas.Emits use
     binary_code, both, cast_code, function_code, is_argument, is_number, is_scalar, kind_has_code,
-    known_code, load_code, no_generics, no_projections, nothing, on_bool, on_some, one,
-    saturating_code, some-same, store_code, store_more, unary_code
+    known_code, load_code, no_projections, nothing, on_bool, on_some, one, saturating_code,
+    some-same, store_code, store_more, unary_code
 from Rattle.riscv_backend.specs.Lemmas.Frames use are_near, as_many, one_word
 from Rattle.riscv_backend.specs.Lemmas.Puts use
     all_arms, arms_before, arms_before_last, before_last, element_of_map, fits_if_wide, from_end,
@@ -813,8 +814,8 @@ function-compile-store_parameters-requires known =
         ≡ length function.parameters + length function.variables =
       ap length (known.deref.ensures.value ∙ types)
       ∙ length-append function.parameters function.variables in
-    let parameters = known.parameters.is ∙ known.len-2.ensures.value in
-    (omega only (parameters, known.len-else-is_generic.ensures.value, known.if-len-gt8.is),
+    let parameters = known.parameters.is ∙ known.len-3.ensures.value in
+    (omega only (parameters, known.len.ensures.value, known.if-len-gt8.is),
       omega only (count, all, parameters),
       has_near {types = known.deref.result.now} known.deref-2.ensures.value frame)
 
@@ -823,15 +824,8 @@ function-compile-returns known = λ bytes same needs is_plain nest.
     let function = known.args.function.now in
     let parameters : known.parameters.result ≡ length (map ty_of function.parameters) =
       known.parameters.is
-      ∙ known.len-2.ensures.value
+      ∙ known.len-3.ensures.value
       ∙ sym (length-map function.parameters ty_of) in
-    let generics : generics_of function.generics ≡ record { parameter_count = 0; terms = [] } =
-      elim known.after-if-parameter_count-gt0.branch [
-        | inl way ↦ absurd (cc only (way.is_generic-is, known.if-is_generic.is))
-        | inr way ↦
-            no_generics term_of function.generics.parameter_count function.generics.terms
-              way.if-parameter_count-gt0.is (omega only (way.if-len-gt0.is, way.len.ensures.value))
-      ] in
     let types : known.borrow-append-2.new ≡ function.parameters ++ function.variables =
       known.append.ensures.elements
       ∙ ap₂ (λ xs ys. xs ++ ys) (known.collect-types.ensures.value ∙ known.clone-2.ensures.value)
@@ -857,9 +851,22 @@ function-compile-returns known = λ bytes same needs is_plain nest.
           (rw known.in_ok-compile_body.is at known.compile_body.ensures.value)) in
     let ends : known.borrow-compile_body.new ≡ bytes = cc only same in
     rw (known.in-Start.is, sym ends)
-      (function_code (written_function_of function) needs is_plain nest generics
-        (omega only (known.if-len-gt8.is, known.len-else-is_generic.ensures.value,
-          length-map function.parameters ty_of))
+      (function_code (written_function_of function)
+        (answers_of known.args.layouts.now).terms_have_values needs is_plain nest
+        (omega only known.if-parameter_count-gt0.is)
+        (elim known.not-then-len-gt0.branch [
+          | inl way ↦
+              let empty : length (map term_of function.generics.terms) ≡ 0 =
+                omega only (way.if-len-gt0.is, known.len-2.ensures.value,
+                  length-map function.generics.terms term_of) in
+              grind_qf only empty
+          | inr way ↦
+              let have : (answers_of known.args.layouts.now).terms_have_values ≡ true =
+                sym way.terms_have_values.ensures.value ∙ way.if-not-terms_have_values.is in
+              grind_qf only have
+        ])
+        (omega only
+          (known.if-len-gt8.is, known.len.ensures.value, length-map function.parameters ty_of))
         (omega only (frame.is_size, frame.is_small))
         (is_scalar _ known.scalar_of.result known.scalar_of.ensures.value
           (sym known.is_none.ensures.value ∙ known.if-is_none.is))

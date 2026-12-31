@@ -11,20 +11,22 @@ from std.Bool use Bool, false, true, ◌||◌
 from std.List use []
 
 -- Its table isn't in its frame, and its scalars are aligned as LP64 has them. Nothing else in a plan but the function matters yet.
-abbrev pub plan_of : Function → Needs → (is_plain : Bool) → Nest → Plan
-plan_of f needs is_plain nest = record {
+abbrev pub plan_of : Function → (terms_have_values : Bool) → Needs → (is_plain : Bool) → Nest → Plan
+plan_of f terms_have_values needs is_plain nest = record {
   f = f;
   shapes = natural;
+  terms_have_values = terms_have_values;
   instantiates = false;
   needs = needs;
   is_plain = is_plain;
   nest = nest;
 }
 
-abbrev pub IsCompiled : Function → Bytes → Type 0
-IsCompiled f bytes =
+-- What `Layouts::terms_have_values` says is all that the code depends on of the layouts.
+abbrev pub IsCompiled : Function → (terms_have_values : Bool) → Bytes → Type 0
+IsCompiled f terms_have_values bytes =
     (needs : Needs) (is_plain : Bool) (nest : Nest)
-    → Emits [] (code_of (plan_of f needs is_plain nest)) bytes
+    → Emits [] (code_of (plan_of f terms_have_values needs is_plain nest)) bytes
 
 -- Whether some code goes through a pointer. Only then does it matter how the target aligns scalars.
 abbrev mutual

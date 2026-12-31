@@ -1,5 +1,6 @@
 //! Compiles a whole function.
 
+ghost { from Rattle.layout.specs.Internal.Functions use answers_of };
 ghost { from Rattle.mir.specs.Items use function_of };
 ghost { from Rattle.mir.specs.Meaning use ty_of };
 ghost { from Rattle.riscv_backend.specs.Compiled use IsCompiled };
@@ -14,6 +15,7 @@ use crate::body::{collect, compile_body};
 use crate::emit::{emit, store_home};
 use crate::frame::lay_out;
 use crate::statement::scalar_of;
+use layout::Layouts;
 use mir::{Entry, Function, List, Ty};
 use riscv_assembler::Instruction::OpImm;
 use riscv_assembler::Register::{self, Sp};
@@ -31,14 +33,22 @@ const ARGUMENTS: [Register; 8] = [
 ];
 
 /// Gives the bytes of a function's code, or `None` if it has a part that this doesn't cover yet.
-pub fn compile(function: &Function<'_>) -> Option<Vec<u8>>
-    ensures { (bytes : _) → result ≡ Some bytes → IsCompiled (function_of function.now) bytes }
+/// `layouts` are those of the function's generics.
+pub fn compile(function: &Function<'_>, layouts: &Layouts<'_>) -> Option<Vec<u8>>
+    ensures {
+        (bytes : _)
+        → result ≡ Some bytes
+        → IsCompiled (function_of function.now) (answers_of layouts.now).terms_have_values bytes
+    }
 {
     let Entry::Start = function.entry else {
         return None;
     };
-    let is_generic = function.generics.parameter_count > 0 || function.generics.terms.len() > 0;
-    if is_generic || function.parameters.len() > 8 {
+    if function.generics.parameter_count > 0 || function.parameters.len() > 8 {
+        return None;
+    }
+    // MIR stops if a term has no value.
+    if function.generics.terms.len() > 0 && !layouts.terms_have_values() {
         return None;
     }
     let parameters = function.parameters.len() as u32;

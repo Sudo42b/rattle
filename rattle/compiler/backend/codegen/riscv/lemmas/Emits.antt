@@ -20,13 +20,13 @@ from Rattle.riscv_refinement.specs.Code use
 from Rattle.riscv_refinement.specs.Convention use word_register
 from RattleLanguage.Options use all
 from RattleLanguage.Syntax use
-    BinaryOp, Function, Generics, Operand, Term, Ty, UnaryOp, binary, cast, deref, local_types,
-    saturating_cast, u8, unary
+    BinaryOp, Function, Operand, Ty, UnaryOp, binary, cast, deref, local_types, saturating_cast, u8,
+    unary
 from RattleTables.Requests use Needs
-from native.Bool use is_le, leb, ltb
+from native.Bool use eqb, is_le, leb, ltb
 from native.List use get_elem?, get_or, length
-from std.Bool use Bool, false, true
-from std.List use List, [], append-nil, append_assoc, map, ◌++◌, ◌∷◌
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
@@ -238,17 +238,8 @@ all-append test (first ∷ rest) ys are others =
     let rest_are : all test rest ≡ true = grind_qf only are in
     rw is (all-append test rest ys rest_are others)
 
-pub no_generics : {A : Type 0} (term_of : A → Term) (count : ℕ) (terms : List A)
-    → count ≤ 0
-    → length terms ≤ 0
-    → ◌≡◌ {A = Generics}
-        (record { parameter_count = count; terms = map term_of terms })
-        (record { parameter_count = 0; terms = [] })
-no_generics _ zero [] _ _ = refl
-no_generics _ (suc _) _ never _ = absurd (omega only never)
-no_generics _ _ (_ ∷ _) _ never = absurd (omega only never)
-
-mod _ (f : Function) (needs : Needs) (is_plain : Bool) (nest : Nest) where
+mod _ (f : Function) (terms_have_values : Bool) (needs : Needs) (is_plain : Bool)
+    (nest : Nest) where
   abbrev types : List Ty
   types = local_types f
 
@@ -256,7 +247,8 @@ mod _ (f : Function) (needs : Needs) (is_plain : Bool) (nest : Nest) where
   types_have = all λ ty. has_code (scalar_of ty)
 
   pub function_code : {a b c : Bytes}
-      → f.generics ≡ record { parameter_count = 0; terms = [] }
+      → f.generics.parameter_count ≡ 0
+      → terms_have_values || eqb (length f.generics.terms) 0 ≡ true
       → length f.parameters ≤ 8
       → frame_size natural types < 2 ^ 11
       → has_code (scalar_of f.result) ≡ true
@@ -265,11 +257,11 @@ mod _ (f : Function) (needs : Needs) (is_plain : Bool) (nest : Nest) where
       → Emits [] (some [ OpImm Addi Register.Sp Register.Sp (2 ^ 12 - frame_size natural types) ]) a
       → Emits a (some (store_parameters (homes_of natural types) 0 (length f.parameters))) b
       → Emits b (code_body natural types (frame_size natural types) 0 [] f.body) c
-      → Emits [] (code_of (plan_of f needs is_plain nest)) c
-  function_code generics few small result parameters variables first second body =
+      → Emits [] (code_of (plan_of f terms_have_values needs is_plain nest)) c
+  function_code generics known few small result parameters variables first second body =
       let is_few : leb (length f.parameters) 8 ≡ true = grind_qf only few in
       let is_small : ltb (frame_size natural types) (2 ^ 11) ≡ true = grind_qf only small in
-      rw (generics, is_few, is_small, result,
+      rw (generics, known, is_few, is_small, result,
           all-append (λ ty. has_code (scalar_of ty)) f.parameters f.variables parameters variables,
           body.is_code)
         (both first (both second (known_code body)))

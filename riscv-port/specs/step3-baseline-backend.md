@@ -1,6 +1,6 @@
 # 3단계: baseline 생성기를 RISC-V로 포팅
 
-상태: **진행 중** (3.1~3.4, 조각 1, 2a, 2b, 2c의 1단계(프레임) 완료, 다음은 2c의 2단계: 복사와 `construct`). 선행 조건인 2단계는 2026-12-27에 끝났다. 브랜치: `rv64-embedded`.
+상태: **진행 중** (3.1~3.4, 조각 1, 2a, 2b, 2c의 1단계(프레임)와 2단계의 1/3, 2/3 완료, 다음은 2c의 2단계 3/3: 복사와 `construct`, `extract`). 선행 조건인 2단계는 2026-12-27에 끝났다. 브랜치: `rv64-embedded`.
 
 ## 목표
 
@@ -75,7 +75,30 @@ MIR을 rv64 기계어로 내리는 baseline 생성기를 만들고, x86 baseline
 - 결정 (2c, 2단계): 실행 불변식에서 자리의 내용은 "넓힌 워드" 또는 "바이트열"이다(`Kept`, `logs/step3b-riscv-kept-bytes.md`).
 - 확인 (2c, 2단계): 컴파일러의 MIR에서 구조체 타입은 `Ty::Term`으로만 함수에 들어온다(`compiler/mir/src/ty.rt`에 `Named`가 없다). 그래서 구조체를 쓰는 함수는 제네릭 매개변수가 없어도 `generics.terms`가 비어 있지 않다. 지금 rv64의 `is_generic`은 `terms`가 있으면 거절하므로, `construct`를 넣어도 그런 함수에 닿지 않는다.
   - 표가 필요하다는 뜻은 아니다. 매개변수가 없으면 타입의 배치를 컴파일할 때 모두 안다. 다만 MIR은 `terms`가 있는 함수의 첫머리에서 `reserve for_tables`를 하고(`Tables.builds_tables`), 타입 환경이 비어 있지 않으며, 배치가 없는 타입이 있으면 `type_overflow`로 중단한다(`can_start`).
-  - 그래서 2단계를 셋으로 나눈다. (1) 자리의 내용(완료). (2) 매개변수가 없고 `terms`만 있는 함수를 받기. `compile`이 `Layouts`를 받는다. (3) 복사, `construct`, `extract`. `extract`를 원래의 3단계에서 앞당기는 이유는 그것이 없으면 만든 구조체를 실행해서 비교할 수 없기 때문이다.
+  - 그래서 2단계를 셋으로 나눈다. (1) 자리의 내용(완료). (2) 매개변수가 없고 `terms`만 있는 함수를 받기(완료, `logs/step3b-riscv-terms.md`). `compile`이 `Layouts`를 받는다. (3) 복사, `construct`, `extract`. `extract`를 원래의 3단계에서 앞당기는 이유는 그것이 없으면 만든 구조체를 실행해서 비교할 수 없기 때문이다.
+- 결정 (2c, 2단계의 2/3): 거절하는 조건.
+  - `terms`가 있는데 `Layouts::terms_have_values`가 false이면 거절한다. 매개변수가 없어도 값이 없는 term이 있을 수 있고(예: 길이 자리에 타입을 쓴 배열), 그때 MIR은 `type_overflow`로 중단한다.
+  - 너무 깊거나 큰 타입은 값이 있어도 배치가 없다. 그래서 `terms_have_values`만으로는 부족하고, 지역 변수와 결과마다 배치를 따로 확인해야 한다. 2/3에서는 타입이 `Ty::Term`인 지역 변수, 인자, 결과를 모두 거절하므로 남는 것은 배치가 언제나 있는 스칼라뿐이다. 3/3부터는 `Layouts::shape`가 `None`이면 거절한다.
+- 결정 (2c, 2단계의 2/3): 정리의 전제. `bytes_implement`는 `terms`가 있는 함수(`builds_tables`)에만 `IsFor`(그 `Layouts`가 이 프로그램의 것이라는 조건)를 요구한다. `terms`가 없는 함수의 전제는 전과 같다. 3/3에서도 이를 지키려면 스칼라의 정렬과 크기는 계속 `natural`에서 읽고, `Layouts`는 `Ty::Term`에만 물어야 한다.
+- 결정 (2c, 2단계): 스칼라를 가리키는 term(`Term::Type(u32)` 등)이 타입인 지역 변수, 인자, 결과는 조각 2 동안 거절한다. `terms` 목록에 그런 항목이 있는 것은 받는다.
+  - 근거: 프런트엔드는 스칼라 타입을 `Ty::Term`이 아니라 스칼라로 바로 쓴다(`compiler/lower/src/erasure.rt`의 `Erased::Scalar`). `Term::Type`을 만드는 곳에서 찾은 것은 내장 함수와 옵티마이저의 출력이다(`lower/src/built_in.rt`, `optimize/src/terms/output.rt`). 제네릭을 구체화한 함수에서 이런 지역 변수가 나오는지는 미확인이다.
+  - 받을 때는 x86처럼 한다. `Layouts::kind`가 `Scalar(ty)`이면 `ty`와 똑같이 다룬다(`baseline/src/frame.rt`의 `of_term`). 바이트열로 두면 안 된다. 같은 `u32` 값이 자리에 따라 "넓힌 워드"와 "바이트열"로 갈려, 두 지역 변수 사이의 대입이 틀린다.
+  - 그래서 3/3의 생성기는 `kind`가 `Scalar`인 `Ty::Term`을 명시적으로 거절해야 한다.
+- 설계 (2c, 2단계의 3/3): `Shapes`의 모양. 지금은 `align`과 `bytes`뿐이다. x86의 `Shapes`(`Internal/Frame.antt`)를 따라 타입에서 `ShapeId`를 얻고, 나머지는 `ShapeId`로 묻는다.
+
+  | 필드 | 쓰는 곳 | 넣는 때 |
+  |---|---|---|
+  | `terms_have_values` | 함수를 받는 조건. 지금은 `Plan`에 있고, x86처럼 `Shapes`로 옮긴다 | 3/3 |
+  | `shape : Ty → Option ShapeId` | 배치가 없는 타입을 거절 | 3/3 |
+  | `size`, `align`, `kind` | 자리의 크기, 복사 폭, 스칼라 term의 거절 | 3/3 |
+  | `offset : ShapeId → variant → index → Option ℕ`, `field` | `construct`와 `extract`의 필드 자리와 타입 | 3/3 |
+  | `variant_count` | variant가 하나가 아닌 타입의 `construct`를 거절 | 3/3 |
+  | `element` | 배열의 원소 | 2d |
+  | `tag`, `tag_of_variant`, `variant_of_tag`, `untagged` | enum의 태그 | 2e |
+
+  - `Ty`가 아니라 `ShapeId`로 묻는 이유: 필드의 타입은 그 구조체의 선언 안에서만 뜻이 있다. 2d의 중첩된 필드는 함수의 `Ty`로 부를 수 없다.
+  - `is_vector`는 넣지 않는다. RV64IM에는 벡터 명령이 없다.
+- 결정 (2c, 2단계의 3/3, 사용자): variant가 여럿인 enum의 `construct`는 태그를 다루는 2e까지 거절한다.
 - 포인터는 `Scalar`의 새 갈래 `a_pointer`로 둔다. x86은 `u64`로 합치지만, 그러면 "값이 그 타입의 정수다"라는 지금의 보조정리가 거짓이 된다. 부동소수점 갈래는 그대로 둔다.
 
 **포인터의 출처.** 반환할 때 증명은 "이 포인터가 가리키는 블록이 공개되어 있다"(`IsPublic`)를 보여야 한다. 그래서 값의 술어 `IsA`가 이 조건을 매개변수(`Public`)로 받는다. 인자의 포인터는 `HasArguments`의 `Encodes`가 공개를 주고, 상수는 `no_provenance`라 언제나 공개다.

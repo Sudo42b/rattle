@@ -4,6 +4,9 @@
 from Prim use omega
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
 from Rattle.base.specs.Text use Bytes
+from Rattle.layout.specs.Internal.Functions use answers_of
+from Rattle.layout.specs.Layouts use IsFor
+from Rattle.layout.specs.Types.Layouts use Layouts
 from Rattle.object.specs.Code use little_endian
 from Rattle.riscv_assembler.specs.Encoding use encode
 from Rattle.riscv_assembler.specs.Instructions use Addi, Instruction, OpImm, Sp
@@ -14,24 +17,26 @@ from Rattle.riscv_refinement.specs.Code use
     AreSound, Code, Nest, Plan, Shapes, code_of, frame_size, homes_of, is_covered, natural,
     store_parameters
 from Rattle.riscv_refinement.specs.Lemmas.Contents use AlignsNaturally, natural_is_sound
-from Rattle.riscv_refinement.specs.Lemmas.Theorem use code_implements
-from Rattle.riscv_refinement.specs.Lemmas.Trees use own_context
+from Rattle.riscv_refinement.specs.Lemmas.Theorem use IsCovered, code_implements, covered
+from Rattle.riscv_refinement.specs.Lemmas.Trees use HaveValues, own_context
 from Rattle.riscv_refinement.specs.Processor use
     Chip, Follows, HasBytes, HasCode, Interface, processor_of
+from RattleDenotation.Tables use builds_tables
 from RattleFunction.Function use ImplementsOwn
 from RattleFunction.Processor use Image, Setting, function
 from RattleLanguage.Bytes use in_range
 from RattleLanguage.Options use bind
-from RattleLanguage.Syntax use Function, FunctionId, local_types
+from RattleLanguage.Syntax use Function, FunctionId, Generics, local_types
 from RattleLanguage.Target use bits64, little_endian as is_low_first
-from RattleLanguage.Types use Concrete
+from RattleLanguage.Types use Concrete, Declarations, Environment, instantiate
 from RattleLanguage.Value use Callee
 from RattleTables.Requests use Needs
 from RattleTables.Table use function_item
+from native.Bool use eqb, ltb
 from native.List use get_or, length, length-append
-from std.Bool use Bool, cond, false, true
+from std.Bool use Bool, cond, false, true, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Option use none, none-ne-some, some
+from std.Option use Option, none, none-ne-some, some
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 pub encode_length : (i : Instruction) → length (encode i) ≡ 4
@@ -88,11 +93,20 @@ mod _ (image : Image) where
               (has.is_code (4 + j) (omega only (less, whole)));
       }
 
+without_terms : (declarations : Declarations) (generics : Generics)
+    → ltb 0 (generics.parameter_count + length generics.terms) ≡ false
+    → HaveValues declarations generics
+without_terms _ record { parameter_count = zero; terms = [] } _ = refl
+without_terms _ record { parameter_count = zero; terms = _ ∷ _ } never =
+    absurd (grind_qf only never)
+without_terms _ record { parameter_count = suc _; terms = _ } never = absurd (grind_qf only never)
+
 mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting)
     (has_words : setting.program.declarations.target.pointer_size ≡ bits64)
     (is_little : setting.program.declarations.target.endianness ≡ is_low_first) (id : FunctionId)
     (f : Function) (bytes : Bytes) (has_mir : setting.program.functions id ≡ some f)
-    (compiled : IsCompiled f bytes)
+    (layouts : Layouts) (compiled : IsCompiled f (answers_of layouts).terms_have_values bytes)
+    (is_for : builds_tables f ≡ true → IsFor layouts setting.program.declarations f.generics)
     (aligns : accesses f.body ≡ true → AlignsNaturally setting.program.declarations.target)
     (is_placed : (callee : Callee) (result : Concrete) (way address : ℕ)
       → callee.id ≡ id
@@ -113,7 +127,7 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
   nest = record { item = function_item id; scopes = λ _. none }
 
   abbrev plan : Plan
-  plan = plan_of f no_needs false nest
+  plan = plan_of f (answers_of layouts).terms_have_values no_needs false nest
 
   -- Nothing depends on how scalars are aligned, so nothing is assumed of it.
   abbrev unknown : Shapes
@@ -133,19 +147,45 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
             none)
         (in_body (λ _. none) natural types size 0 [] f.body none_do)
 
+  have_values :
+      f.generics.parameter_count ≡ 0
+      → (answers_of layouts).terms_have_values || eqb (length f.generics.terms) 0 ≡ true
+      → HaveValues setting.program.declarations f.generics
+  have_values is_plain are_known = by_test (builds_tables f) refl
+    where
+      by_test : (test : Bool)
+          → builds_tables f ≡ test
+          → HaveValues setting.program.declarations f.generics
+      by_test false none_do = without_terms setting.program.declarations f.generics none_do
+      by_test true builds = by_terms (instantiate setting.program.declarations f.generics []) refl
+        where
+          are_all_known : (answers_of layouts).terms_have_values ≡ true
+          are_all_known = grind_qf only (is_plain, are_known, builds)
+
+          by_terms : (found : Option Environment)
+              → instantiate setting.program.declarations f.generics [] ≡ found
+              → HaveValues setting.program.declarations f.generics
+          by_terms none is = rw is refl
+          by_terms (some environment) is =
+              rw is ((is_for builds).has_values [] environment is are_all_known)
+
   pub bytes_implement : ImplementsOwn (processor_of chip it) setting id
   bytes_implement = by_use (accesses f.body) refl
     where
       made : Emits [] (code_of plan) bytes
       made = compiled no_needs false nest
 
+      c : IsCovered plan made.code
+      c = covered plan made.code made.is_code
+
       with_shapes : (shapes : Shapes)
-          → AreSound shapes (own_context setting.program.declarations)
+          → AreSound shapes (own_context setting.program.declarations f.generics)
           → code_of (record plan { shapes = shapes }) ≡ some made.code
           → ImplementsOwn (processor_of chip it) setting id
       with_shapes shapes sound is_code =
           code_implements follows it setting has_words is_little id
             (record plan { shapes = shapes }) made.code has_mir is_code sound
+            (have_values c.is_plain c.are_known)
             λ callee result way address same less is.
               has_code setting.image address made.code
                 (subst (HasBytes setting.image address) made.is_new
@@ -156,7 +196,8 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
           (test : Bool) → accesses f.body ≡ test → ImplementsOwn (processor_of chip it) setting id
       by_use true some_do =
           with_shapes natural
-            (natural_is_sound (own_context setting.program.declarations) has_words (aligns some_do))
+            (natural_is_sound (own_context setting.program.declarations f.generics) has_words
+              (aligns some_do))
             made.is_code
       by_use false none_do =
           with_shapes unknown (λ _ align never. absurd (none-ne-some align never))

@@ -14,7 +14,7 @@ from Rattle.riscv_assembler.specs.Machine use
     CanExecute, Core, access_of, destination, effective, execute, read, read_number, set, stored
 from Rattle.riscv_refinement.specs.Code use
     AreSound, Plan, Scalar, code_body, code_of, frame_size, has_code, has_zeros, homes_of,
-    is_covered, is_generic, moved_bytes, scalar_of, store_home, store_parameters, width_of
+    is_covered, moved_bytes, scalar_of, store_home, store_parameters, width_of
 from Rattle.riscv_refinement.specs.Convention use
     HasReturned, Holds, IsStart, Passing, Signature, arguments_end, direct_passing, in_word,
     signature_by, signature_of, type_of, widened, word_bytes, word_passing, word_register
@@ -35,7 +35,7 @@ from Rattle.riscv_refinement.specs.Lemmas.Places use AreTyped, IsHead, IsLoad, I
 from Rattle.riscv_refinement.specs.Lemmas.Runs use
     HasRest, HasRoom, InFrame, Runs, RunsOn, is_scratch, next_is, sets, stored_elsewhere, with_end
 from Rattle.riscv_refinement.specs.Lemmas.Trees use
-    HaveCode, IsEntered, body_tree, entered, enters, known_arguments, own_context
+    HaveCode, HaveValues, IsEntered, body_tree, entered, enters, known_arguments, own_context
 from Rattle.riscv_refinement.specs.Lemmas.Values use
     AnyProvenance, CanCarry, HasPublic, IsA, any_public, is_bool, is_int, is_ptr, type_of_scalar
 from Rattle.riscv_refinement.specs.Lemmas.Words use wide_from_low, word_low, word_of, word_small
@@ -93,8 +93,8 @@ from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- What `code_of` says when it gives code
 pub record IsCovered (plan : Plan) (code : List Instruction) : Type 0 where
-  pub is_plain : is_generic plan.f.generics ≡ false
-  pub has_no_table : builds_tables plan.f ≡ false
+  pub is_plain : plan.f.generics.parameter_count ≡ 0
+  pub are_known : plan.terms_have_values || eqb (length plan.f.generics.terms) 0 ≡ true
   pub are_few : length plan.f.parameters ≤ 8
   pub is_small : frame_size plan.shapes (local_types plan.f) < 2 ^ 11
   pub has_result : has_code (scalar_of plan.f.result) ≡ true
@@ -146,7 +146,7 @@ covered plan code is = by_test (is_covered plan) refl is
             (λ body. some (whole body)) same in
         record {
           is_plain = grind_qf only passes;
-          has_no_table = grind_qf only passes;
+          are_known = grind_qf only passes;
           are_few = grind_qf only passes;
           is_small = grind_qf only passes;
           has_result = grind_qf only passes;
@@ -273,7 +273,8 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
     (is_little : setting.program.declarations.target.endianness ≡ little_endian) (id : FunctionId)
     (plan : Plan) (code : List Instruction) (has_mir : setting.program.functions id ≡ some plan.f)
     (is_code : code_of plan ≡ some code)
-    (are_sound : AreSound plan.shapes (own_context setting.program.declarations))
+    (are_sound : AreSound plan.shapes (own_context setting.program.declarations plan.f.generics))
+    (have_values : HaveValues setting.program.declarations plan.f.generics)
     (is_placed : (callee : Callee) (result : Concrete) (way address : ℕ)
       → callee.id ≡ id
       → way < 2
@@ -286,7 +287,7 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
   c = covered plan code is_code
 
   abbrev context : Context
-  context = own_context setting.program.declarations
+  context = own_context setting.program.declarations plan.f.generics
 
   abbrev homes : List ℕ
   homes = homes_of plan.shapes (local_types plan.f)
@@ -317,8 +318,32 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
     abbrev at_tree : Thread
     at_tree = resumed tree site.callers
 
+    -- A function with terms makes room for tables too, even if it needs none.
+    abbrev reserving_tables : Thread
+    reserving_tables = resumed (reserving true for_tables tree) site.callers
+
+    abbrev based : (builds : Bool) → State processor
+    based false = after_step processor setting start at_tree start.memory
+    based true =
+        after_step processor setting
+          (after_step processor setting start reserving_tables start.memory) at_tree start.memory
+
+    abbrev builds : Bool
+    builds = builds_tables plan.f
+
     abbrev base : State processor
-    base = after_step processor setting start at_tree start.memory
+    base = record start {
+      thread = at_tree;
+      frames = (based builds).frames;
+      steps = (based builds).steps;
+    }
+
+    is_later : start.steps < base.steps
+    is_later = by_test builds
+      where
+        by_test : (test : Bool) → start.steps < (based test).steps
+        by_test true = omega
+        by_test false = omega
 
     abbrev Exit : State processor → Type 0
     Exit = IsExit processor setting site start
@@ -328,8 +353,8 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
 
     abbrev Entered : Type 0
     Entered =
-        IsEntered setting.program.declarations has_words plan.f c.is_plain c.has_result c.have
-          site.callee.generic_args site.arguments site.result_type
+        IsEntered setting.program.declarations has_words plan.f c.is_plain have_values c.has_result
+          c.have site.callee.generic_args site.arguments site.result_type
 
     -- Where the function's code ends
     abbrev over : ℕ
@@ -415,7 +440,7 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
     reserving_frame builds =
         at_node (op (inl (reserve for_frame)) λ _. reserving builds for_tables tree) site.callers
 
-    is_at : start.thread ≡ reserving_frame false
+    is_at : start.thread ≡ reserving_frame builds
     is_at =
         entry.has_entered
         ∙ ap
@@ -425,13 +450,45 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
                 site.callers)
             (ap setting.program.functions same_id ∙ has_mir)
         ∙ ap (λ n. at_node n site.callers) (root-node _)
-        ∙ ap reserving_frame c.has_no_table
 
     first_step :
         Reaches processor setting (Goal start) base → Reaches processor setting (Goal start) start
-    first_step = by_step (
-        subst (λ thread. ThreadStep (program_in setting) thread at_tree) (sym is_at)
-          (reserves for_frame (λ _. tree) site.callers))
+    first_step = by_test builds is_at
+      where
+        by_test : (test : Bool)
+            → start.thread ≡ reserving_frame test
+            → Reaches processor setting (Goal start) (record start {
+              thread = at_tree;
+              frames = (based test).frames;
+              steps = (based test).steps;
+            })
+            → Reaches processor setting (Goal start) start
+        by_test false is more =
+            by_step
+              (subst (λ thread. ThreadStep (program_in setting) thread at_tree) (sym is)
+                (reserves for_frame (λ _. tree) site.callers))
+              more
+        by_test true is more =
+            by_step
+              (subst (λ thread. ThreadStep (program_in setting) thread reserving_tables) (sym is)
+                (reserves for_frame (λ _. reserving true for_tables tree) site.callers))
+              (by_step
+                (subst (λ n. ThreadStep (program_in setting) (at_node n site.callers) at_tree)
+                  (sym (root-node (op (inl (reserve for_tables)) λ _. tree)))
+                  (reserves for_tables (λ _. tree) site.callers))
+                more)
+
+    -- Only a call or a return changes them.
+    keeps_frames : base.frames ≡ start.frames
+    keeps_frames = by_test builds is_at
+      where
+        by_test :
+            (test : Bool) → start.thread ≡ reserving_frame test → (based test).frames ≡ start.frames
+        by_test false is = ap (λ thread. frames_after thread start.frames) is
+        by_test true is =
+            ap (λ thread. frames_after reserving_tables (frames_after thread start.frames)) is
+            ∙ ap (λ n. frames_after (at_node n site.callers) start.frames)
+                (root-node (op (inl (reserve for_tables)) λ _. tree))
 
     has_faulted :
         {left : Tree (Op ⊕ Call) Value} → left ≡ node fault → HasFaulted (resumed left site.callers)
@@ -545,8 +602,8 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
       -- ## The run
 
       body_is :
-          tree ≡ body_tree setting.program.declarations has_words plan.f c.is_plain c.has_result
-            c.have arguments
+          tree ≡ body_tree setting.program.declarations has_words plan.f c.is_plain have_values
+            c.has_result c.have arguments
       body_is = e.is_tree
 
       mod _ {memory : Memory} {seen : ℕ → ℕ} (touched : List Access) (holding : Holding memory seen)
@@ -630,7 +687,7 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
             };
             tables = no_updates;
           };
-          same_frames = ap (λ thread. frames_after thread start.frames) is_at;
+          same_frames = keeps_frames;
         }
           where
             left_so :
@@ -1121,9 +1178,9 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
 
       goes : Reaches processor setting (Goal start) base
       goes =
-          goes_on start.touched (frame_at_start entry.is_call.in_sync) valid.0 start tree
-            (suc start.steps) start.cpu.registers start.instructions
-            (chip.program_counter start.cpu.registers) core omega omega
+          goes_on start.touched (frame_at_start entry.is_call.in_sync) valid.0 start tree base.steps
+            start.cpu.registers start.instructions (chip.program_counter start.cpu.registers) core
+            is_later omega
             (subst
               (λ t.
                 Goes start.touched (frame_at_start entry.is_call.in_sync) valid.0 t
@@ -1150,8 +1207,8 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
     reaches : Reaches processor setting (Goal start) start
     reaches =
         first_step
-          (elim (enters setting.program.declarations has_words plan.f c.is_plain c.has_result c.have
-            site.callee.generic_args site.arguments site.result_type) [
+          (elim (enters setting.program.declarations has_words plan.f c.is_plain have_values
+            c.has_result c.have site.callee.generic_args site.arguments site.result_type) [
               | inl same ↦ faults (has_faulted same)
               | inr e ↦ assumes λ valid. goes e valid
             ])

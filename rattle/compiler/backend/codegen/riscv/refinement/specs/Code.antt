@@ -29,26 +29,25 @@ from Rattle.riscv_assembler.specs.Instructions use
 from Rattle.riscv_assembler.specs.Machine use size
 from Rattle.riscv_refinement.specs.Convention use widened, word_register
 from RattleDenotation.Context use Context, type_layout
-from RattleDenotation.Tables use builds_tables
 from RattleIeee.Float use Format
 from RattleLanguage.Layout.Scalars use Layout
 from RattleLanguage.Options use all, bind, only_if
 from RattleLanguage.Syntax use
-    Arms, BinaryOp, Body, Function, Generics, IntTy, Operand, Place, Rvalue, Statement, Ty, UnaryOp,
-    abs, add, arm, assign, binary, bit_and, bit_deposit, bit_extract, bit_nand, bit_or, bit_xor,
-    block, carryless_mul, cast, constant, copy, count_ones, deref, div, eq, exit, float, ge, gt,
-    i128, i16, i32, i64, i8, int, isize, le, leading_zeros, load, local_types, loop, lt, max,
-    maybe_nan, min, mul, ne, neg, non_null, operand, otherwise, raw_pointer, rem, return,
-    reverse_bits, rotate_left, rotate_right, saturating, saturating_cast, shl, shr, skip, store,
-    strict, sub, swap_bytes, switch, three_way, trailing_zeros, truncating_cast, u128, u16, u32,
-    u64, u8, unary, unreachable, usize, wrapping, ◌⨾◌
+    Arms, BinaryOp, Body, Function, IntTy, Operand, Place, Rvalue, Statement, Ty, UnaryOp, abs, add,
+    arm, assign, binary, bit_and, bit_deposit, bit_extract, bit_nand, bit_or, bit_xor, block,
+    carryless_mul, cast, constant, copy, count_ones, deref, div, eq, exit, float, ge, gt, i128, i16,
+    i32, i64, i8, int, isize, le, leading_zeros, load, local_types, loop, lt, max, maybe_nan, min,
+    mul, ne, neg, non_null, operand, otherwise, raw_pointer, rem, return, reverse_bits, rotate_left,
+    rotate_right, saturating, saturating_cast, shl, shr, skip, store, strict, sub, swap_bytes,
+    switch, three_way, trailing_zeros, truncating_cast, u128, u16, u32, u64, u8, unary, unreachable,
+    usize, wrapping, ◌⨾◌
 from RattleLanguage.Types use scalar
 from RattleLanguage.Value use is_signed, width
 from RattleTables.Requests use Needs
 from RattleTables.Table use Item
 from native.Bool use eqb, leb, ltb
 from native.List use get_elem?, get_or, length
-from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], map, ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
@@ -141,6 +140,7 @@ pub record Nest : Type 0 where
 pub record Plan : Type 0 where
   pub f : Function
   pub shapes : Shapes
+  pub terms_have_values : Bool  -- each of its generics' terms is known to have one
   pub instantiates : Bool  -- its frame holds its table
   pub needs : Needs
   pub is_plain : Bool  -- its table is globals
@@ -660,15 +660,11 @@ store_parameters homes index (ℕ.suc count) =
     store_home (word_register index) (get_or homes index 0)
     ∷ store_parameters homes (index + 1) count
 
-abbrev pub is_generic : Generics → Bool
-is_generic record { parameter_count = ℕ.zero; terms = [] } = false
-is_generic _ = true
-
 abbrev pub is_covered : Plan → Bool
 is_covered plan =
     let f = plan.f in
-    not (is_generic f.generics)
-    && not (builds_tables f)
+    eqb f.generics.parameter_count 0
+    && (plan.terms_have_values || eqb (length f.generics.terms) 0)
     && not plan.instantiates
     && leb (length f.parameters) 8
     && ltb (frame_size plan.shapes (local_types f)) (2 ^ 11)  -- an immediate of either sign

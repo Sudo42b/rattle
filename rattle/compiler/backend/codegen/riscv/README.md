@@ -36,7 +36,7 @@ bazel build //compiler/backend/codegen/riscv/tests/fuzz:riscv_fuzz
 compiler/backend/codegen/riscv/tests/fuzz/compare.sh bazel-bin/compiler/backend/codegen/riscv/tests/fuzz/riscv_fuzz 1 8
 ```
 
-What it takes: functions with no generics, up to 8 parameters and up to 253 locals, all of them `bool`s, pointers or integers of up to
+What it takes: functions with no generic parameters, up to 8 parameters and up to 253 locals, all of them `bool`s, pointers or integers of up to
 64 bits, whose body has assignments, stores, `cond`, `switch`, `block`, `loop`, `exit`, `return` and `unreachable`. A value is one of:
 
 - an operand, or a load. These are all that a pointer can be so far
@@ -47,6 +47,10 @@ What it takes: functions with no generics, up to 8 parameters and up to 253 loca
 - a cast from an integer or a `bool` to an integer, strict or truncating, and a saturating cast from an integer to an integer
 
 A load or store goes through a pointer to a scalar of such a type, with no projections.
+
+A function may have terms in its generics, as one that uses a struct has, if its `Layouts` says that each has a value. No local may
+have a term as its type yet, even one that stands for a scalar. For a function with terms, `bytes_implement` also asks that the
+`Layouts` is for the program (`IsFor`).
 
 What is left out:
 

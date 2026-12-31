@@ -6,6 +6,7 @@ rattle_binary(
     logic = "//compiler:riscv_logic",
     proved = False,
     deps = [
+        "//compiler/backend/abi/layout",
         "//compiler/backend/codegen/riscv:riscv_backend",
         "//compiler/base",
         "//compiler/interpreter",

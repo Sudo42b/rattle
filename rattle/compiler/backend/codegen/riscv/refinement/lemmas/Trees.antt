@@ -5,7 +5,7 @@
 -- with well-typed arguments in its first locals.
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
-from Rattle.riscv_refinement.specs.Code use Scalar, has_code, is_generic, scalar_of
+from Rattle.riscv_refinement.specs.Code use Scalar, has_code, scalar_of
 from Rattle.riscv_refinement.specs.Lemmas.Bodies use AreKnown
 from Rattle.riscv_refinement.specs.Lemmas.Values use
     CanCarry, HasPublic, IsA, carried, type_of_scalar, typed
@@ -19,7 +19,8 @@ from RattleLanguage.Layout use layout_of
 from RattleLanguage.Options use all, bind, is_some, only_if
 from RattleLanguage.Syntax use Function, Generics, Ty, local_types, type_overflow
 from RattleLanguage.Target use bits64
-from RattleLanguage.Types use Concrete, Declarations, compare_concrete, instantiate, same_type
+from RattleLanguage.Types use
+    Concrete, Declarations, Environment, compare_concrete, instantiate, same_type
 from RattleLanguage.Value use Provenance, Value
 from RattleTrees.Node use fault, ◌⊕◌
 from RattleTrees.Proofs.Tree use fault-bind, pure-bind
@@ -112,8 +113,21 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
 
 -- ## The tree
 
-abbrev pub own_context : Declarations → Context
-own_context declarations = record { declarations = declarations; environment = [] }
+-- The values of a function's terms, if it takes no generic arguments
+abbrev pub own_environment : Declarations → Generics → Environment
+own_environment declarations generics = elim (instantiate declarations generics []) [
+  | some environment ↦ environment
+  | none ↦ []
+]
+
+abbrev pub own_context : Declarations → Generics → Context
+own_context declarations generics = record {
+  declarations = declarations;
+  environment = own_environment declarations generics;
+}
+
+abbrev pub HaveValues : Declarations → Generics → Type 0
+HaveValues declarations generics = all is_some (own_environment declarations generics) ≡ true
 
 -- What is left of `denotation` once the frame is there
 abbrev pub entered :
@@ -125,10 +139,11 @@ entered declarations f generic_args arguments result =
       (aborting type_overflow)
 
 mod _ (declarations : Declarations) (has_words : declarations.target.pointer_size ≡ bits64)
-    (f : Function) (is_plain : is_generic f.generics ≡ false)
+    (f : Function) (is_plain : f.generics.parameter_count ≡ 0)
+    (have_values : HaveValues declarations f.generics)
     (has_result : has_code (scalar_of f.result) ≡ true) (have : HaveCode (local_types f)) where
   abbrev context : Context
-  context = own_context declarations
+  context = own_context declarations f.generics
 
   abbrev pub body_tree : List Value → Tree (Op ⊕ Call) Value
   body_tree arguments = run_body context (local_types f) f.body (get_elem? arguments) >>= λ flow.
@@ -147,32 +162,31 @@ mod _ (declarations : Declarations) (has_words : declarations.target.pointer_siz
   starts =
       let here = has_layout context has_words f.result has_result in
       let others = have_layouts context has_words (local_types f) have in
-      grind_qf only (here, others)
+      grind_qf only (have_values, here, others)
 
   no_context : (generic_args : List Concrete)
       → (generic_args ≡ []) × (context_of declarations f generic_args ≡ some context)
         ⊎ (context_of declarations f generic_args ≡ none)
-  no_context generic_args = by_generics f.generics refl is_plain generic_args
+  no_context [] = by_values (instantiate declarations f.generics []) refl
     where
-      context_by : Generics → List Concrete → Option Context
-      context_by generics given =
-          bind (instantiate declarations generics given)
-            λ environment. some (record { declarations = declarations; environment = environment })
+      with_values : Environment → Context
+      with_values environment = record { declarations = declarations; environment = environment }
 
-      by_generics : (generics : Generics)
-          → f.generics ≡ generics
-          → is_generic generics ≡ false
-          → (generic_args : List Concrete)
-          → (generic_args ≡ []) × (context_of declarations f generic_args ≡ some context)
-            ⊎ (context_of declarations f generic_args ≡ none)
-      by_generics record { parameter_count = zero; terms = [] } is _ [] =
-          inl (refl, ap (λ it. context_by it []) is)
-      by_generics record { parameter_count = zero; terms = [] } is _ (first ∷ rest) =
-          let differs : eqb (suc (length rest)) 0 ≡ false = grind_qf in
-          inr (ap (λ it. context_by it (first ∷ rest)) is ∙ rw differs refl)
-      by_generics record { parameter_count = zero; terms = _ ∷ _ } _ never _ =
-          absurd (cc only never)
-      by_generics record { parameter_count = suc _; terms = _ } _ never _ = absurd (cc only never)
+      by_values : (found : Option Environment)
+          → instantiate declarations f.generics [] ≡ found
+          → (◌≡◌ {A = List Concrete} [] []) × (context_of declarations f [] ≡ some context)
+            ⊎ (context_of declarations f [] ≡ none)
+      by_values (some environment) is = inl (refl,
+          ap (λ it. bind it λ environment. some (with_values environment)) is
+            ∙ ap
+                (λ (it : Option Environment).
+                  some (with_values (elim it [ some environment ↦ environment | none ↦ [] ])))
+                (sym is))
+      by_values none is = inr (ap (λ it. bind it λ environment. some (with_values environment)) is)
+  no_context (first ∷ rest) =
+      let differs : eqb (suc (length rest)) f.generics.parameter_count ≡ false =
+        grind_qf only is_plain in
+      inr (rw differs refl)
 
   pub enters : (generic_args : List Concrete) (arguments : List Value) (result : Concrete)
       → (entered declarations f generic_args arguments result ≡ node fault)
