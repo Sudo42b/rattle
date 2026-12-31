@@ -3,6 +3,7 @@
 from Prim use cc, grind_qf, omega, rw
 from Prim.Native.Nat use compare, suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
 from Rattle.base.specs.Text use Bytes
+from Rattle.layout.specs.Soundness use Answers
 from Rattle.mir.specs.Meaning use binary_op_of, operand_of, place_of, project, ty_of
 from Rattle.mir.specs.Types.Rvalues.RvaluePlace use Place as Mir-Place
 from Rattle.mir.types use operator-BinaryOp as Mir-BinaryOp, rvalue-Projection as Projection
@@ -11,11 +12,12 @@ from Rattle.riscv_assembler.specs.Instructions use
     A0, A1, A2, A3, A4, A5, A6, A7, Addi, Instruction, Load, OpImm, Register, Store, T0
 from Rattle.riscv_backend.specs.Compiled use plan_of
 from Rattle.riscv_backend.specs.Emits use AreSupported, Emits, IsScalar, OnSome, bytes_of, kind_of
+from Rattle.riscv_backend.specs.Shapes use shapes_from
 from Rattle.riscv_backend.types use statement-Scalar as Scalar
 from Rattle.riscv_refinement.specs.Code use
-    Code, Nest, Scalar as Kind, a_bool, code_body, code_load, code_of, code_rvalue, code_store,
-    convert, convert_saturating, frame_size, has_code, has_zeros, homes_of, load_operand,
-    moved_whole, natural, operate, operate_alone, operate_on, scalar_of, store_home,
+    Code, Nest, Scalar as Kind, Shapes, a_bool, code_body, code_load, code_of, code_rvalue,
+    code_store, convert, convert_saturating, frame_size, has_code, has_place, has_zeros, homes_of,
+    load_operand, moved_whole, natural, operate, operate_alone, operate_on, scalar_of, store_home,
     store_parameters, width_of
 from Rattle.riscv_refinement.specs.Convention use word_register
 from RattleLanguage.Options use all
@@ -100,31 +102,31 @@ on_some none _ _ = tt
 
 -- ## Expressions
 
-mod _ (homes : List ℕ) where
+mod _ (types : List Ty) (homes : List ℕ) where
   pub binary_code : (op : BinaryOp) (ty : Ty) (kind : Kind) (left right : Operand) {a b c d : Bytes}
       → scalar_of ty ≡ some kind
-      → Emits a (load_operand homes T0 left) b
-      → Emits b (load_operand homes Register.T1 right) c
+      → Emits a (load_operand types homes T0 left) b
+      → Emits b (load_operand types homes Register.T1 right) c
       → Emits c (operate_on op (some kind)) d
-      → Emits a (code_rvalue homes (binary op ty left right)) d
+      → Emits a (code_rvalue types homes (binary op ty left right)) d
   binary_code op ty kind left right is first second third =
       rw (is, first.is_code, second.is_code, third.is_code)
         (both (both (known_code first) (known_code second)) (known_code third))
 
   pub unary_code : (op : UnaryOp) (ty : Ty) (kind : Kind) (source : Operand) {a b c : Bytes}
       → scalar_of ty ≡ some kind
-      → Emits a (load_operand homes T0 source) b
+      → Emits a (load_operand types homes T0 source) b
       → Emits b (operate_alone op (some kind)) c
-      → Emits a (code_rvalue homes (unary op ty source)) c
+      → Emits a (code_rvalue types homes (unary op ty source)) c
   unary_code op ty kind source is first second =
       rw (is, first.is_code, second.is_code) (both (known_code first) (known_code second))
 
   pub cast_code : (from to : Ty) (source : Operand) {one two : Kind} {a b c : Bytes}
       → scalar_of from ≡ some one
       → scalar_of to ≡ some two
-      → Emits a (load_operand homes T0 source) b
+      → Emits a (load_operand types homes T0 source) b
       → Emits b (convert (some one) (some two)) c
-      → Emits a (code_rvalue homes (cast from to source)) c
+      → Emits a (code_rvalue types homes (cast from to source)) c
   cast_code from to source is_from is_to first second =
       rw (is_from, is_to, first.is_code, second.is_code)
         (both (known_code first) (known_code second))
@@ -132,9 +134,9 @@ mod _ (homes : List ℕ) where
   pub saturating_code : (from to : Ty) (source : Operand) {one two : Kind} {a b c : Bytes}
       → scalar_of from ≡ some one
       → scalar_of to ≡ some two
-      → Emits a (load_operand homes T0 source) b
+      → Emits a (load_operand types homes T0 source) b
       → Emits b (convert_saturating (some one) (some two)) c
-      → Emits a (code_rvalue homes (saturating_cast from to source)) c
+      → Emits a (code_rvalue types homes (saturating_cast from to source)) c
   saturating_code from to source is_from is_to first second =
       rw (is_from, is_to, first.is_code, second.is_code)
         (both (known_code first) (known_code second))
@@ -148,19 +150,19 @@ mod _ (homes : List ℕ) where
   pub load_code : (pointer : Operand) (ty : Ty) (kind : Kind) {a b c : Bytes}
       → scalar_of ty ≡ some kind
       → has_code (some kind) ≡ true
-      → Emits a (load_operand homes T0 pointer) b
+      → Emits a (load_operand types homes T0 pointer) b
       → Emits b (some [ Load T0 (has_zeros kind) (width_of kind) T0 0 ]) c
-      → Emits a (code_load natural homes (deref pointer ty)) c
+      → Emits a (code_load natural types homes (deref pointer ty)) c
   load_code pointer ty kind is has first second =
       rw (first.is_code, is_whole ty kind is has) (both (known_code first) second)
 
   pub store_code : (pointer source : Operand) (ty : Ty) (kind : Kind) {a b c d : Bytes}
       → scalar_of ty ≡ some kind
       → has_code (some kind) ≡ true
-      → Emits a (load_operand homes T0 pointer) b
-      → Emits b (load_operand homes Register.T1 source) c
+      → Emits a (load_operand types homes T0 pointer) b
+      → Emits b (load_operand types homes Register.T1 source) c
       → Emits c (some [ Store (width_of kind) Register.T1 T0 0 ]) d
-      → Emits a (code_store natural homes (deref pointer ty) source) d
+      → Emits a (code_store natural types homes (deref pointer ty) source) d
   store_code pointer source ty kind is has first second third =
       rw (first.is_code, second.is_code, is_whole ty kind is has)
         (both (both (known_code first) (known_code second)) third)
@@ -228,40 +230,30 @@ is_scalar ty (some (Scalar.Int _)) is _ = rw is refl
 is_scalar ty (some (Scalar.Pointer _)) is _ = rw is refl
 is_scalar _ none _ never = absurd (cc only never)
 
-all-append : (test : Ty → Bool) (xs ys : List Ty)
-    → all test xs ≡ true
-    → all test ys ≡ true
-    → all test (xs ++ ys) ≡ true
-all-append _ [] _ _ others = others
-all-append test (first ∷ rest) ys are others =
-    let is : test first ≡ true = grind_qf only are in
-    let rest_are : all test rest ≡ true = grind_qf only are in
-    rw is (all-append test rest ys rest_are others)
-
-mod _ (f : Function) (terms_have_values : Bool) (needs : Needs) (is_plain : Bool)
-    (nest : Nest) where
+mod _ (f : Function) (answers : Answers) (needs : Needs) (is_plain : Bool) (nest : Nest) where
   abbrev types : List Ty
   types = local_types f
+
+  abbrev shapes : Shapes
+  shapes = shapes_from (ltb 0 (length f.generics.terms)) answers
 
   abbrev types_have : List Ty → Bool
   types_have = all λ ty. has_code (scalar_of ty)
 
   pub function_code : {a b c : Bytes}
       → f.generics.parameter_count ≡ 0
-      → terms_have_values || eqb (length f.generics.terms) 0 ≡ true
+      → answers.terms_have_values || eqb (length f.generics.terms) 0 ≡ true
       → length f.parameters ≤ 8
-      → frame_size natural types < 2 ^ 11
+      → frame_size shapes types < 2 ^ 11
       → has_code (scalar_of f.result) ≡ true
       → types_have f.parameters ≡ true
-      → types_have f.variables ≡ true
-      → Emits [] (some [ OpImm Addi Register.Sp Register.Sp (2 ^ 12 - frame_size natural types) ]) a
-      → Emits a (some (store_parameters (homes_of natural types) 0 (length f.parameters))) b
-      → Emits b (code_body natural types (frame_size natural types) 0 [] f.body) c
-      → Emits [] (code_of (plan_of f terms_have_values needs is_plain nest)) c
+      → all (has_place shapes) f.variables ≡ true
+      → Emits [] (some [ OpImm Addi Register.Sp Register.Sp (2 ^ 12 - frame_size shapes types) ]) a
+      → Emits a (some (store_parameters (homes_of shapes types) 0 (length f.parameters))) b
+      → Emits b (code_body shapes types (frame_size shapes types) 0 [] f.body) c
+      → Emits [] (code_of (plan_of f answers needs is_plain nest)) c
   function_code generics known few small result parameters variables first second body =
       let is_few : leb (length f.parameters) 8 ≡ true = grind_qf only few in
-      let is_small : ltb (frame_size natural types) (2 ^ 11) ≡ true = grind_qf only small in
-      rw (generics, known, is_few, is_small, result,
-          all-append (λ ty. has_code (scalar_of ty)) f.parameters f.variables parameters variables,
-          body.is_code)
+      let is_small : ltb (frame_size shapes types) (2 ^ 11) ≡ true = grind_qf only small in
+      rw (generics, known, is_few, is_small, result, parameters, variables, body.is_code)
         (both first (both second (known_code body)))

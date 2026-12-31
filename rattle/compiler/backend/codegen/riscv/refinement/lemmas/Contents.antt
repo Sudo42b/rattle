@@ -5,6 +5,7 @@
 -- stores has the bytes that MIR stores.
 
 from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
 from Rattle.riscv_assembler.specs.Encoding use to_width
 from Rattle.riscv_assembler.specs.Instructions use Bits16, Bits32, Bits64, Bits8, Width
 from Rattle.riscv_assembler.specs.Machine use load, size, stored
@@ -17,9 +18,8 @@ from Rattle.riscv_refinement.specs.Lemmas.Encodings use
 from Rattle.riscv_refinement.specs.Lemmas.Values use
     CanCarry, IsA, carried, is_bool, is_int, is_ptr, lowest, type_of_scalar
 from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, wide, word_of
-from RattleDenotation.Context use Action, Context, concrete, performs, with_layout
+from RattleDenotation.Context use Action, Context, concrete, performs, type_layout, with_layout
 from RattleDenotation.Operations use abort
-from RattleFunction.Agreement use Encodes, IsPublic
 from RattleLanguage.Bytes use
     Bytes, byte_number, byte_provenance, number_bytes, read_digits, read_number, read_provenance,
     same_provenance
@@ -35,7 +35,6 @@ from RattleLanguage.Types use Declarations
 from RattleLanguage.Value use
     Byte, Pointer, Provenance, Value, bool, byte, eqb_IntTy, fits, from_bits, int, no_provenance,
     ptr, to_bits, uninit, width
-from RattleMemory.Memory use Memory
 from SailRV64.Bits use sign_extend, truncate
 from SailRV64.Execute use extend_value
 from native.Bool use all_below, eqb, leb, ltb
@@ -89,7 +88,7 @@ mod _ (declarations : Declarations) where
   layout_for (a_float format) = float_layout declarations.target format
   layout_for (a_pointer is_non_null) = pointer_layout declarations.target (lowest is_non_null)
 
-  layout_is : (kind : Scalar)
+  pub layout_is : (kind : Scalar)
       → CanCarry kind
       → layout_of declarations (type_of_scalar kind) ≡ some (layout_for kind)
   layout_is a_bool _ = refl
@@ -127,21 +126,20 @@ has_size _ (an_int ty) _ short = int_size ty short
 has_size _ (a_float _) _ never = absurd never
 has_size _ (a_pointer _) has_words _ = rw has_words refl
 
+-- As `Encodes`, for any property of what a pointer points into
+abbrev pub Reads : (Public : Provenance → Type 0) → Byte → (actual : ℕ) → Type 0
+Reads _ uninit _ = Unit
+Reads Public (byte n provenance) actual = (actual ≡ n) × Public provenance
+
 mod _ (declarations : Declarations) (is_little : declarations.target.endianness ≡ little_endian)
     (has_words : declarations.target.pointer_size ≡ bits64) where
-  mod _ (Describes : Provenance → Type 0) (memory : Memory) where
-    abbrev Public : Provenance → Type 0
-    Public = IsPublic Describes memory
-
+  mod _ (Public : Provenance → Type 0) (none_is : Public no_provenance) where
     -- MIR's bytes, and the processor's at this address
     abbrev pub Stand : (size : ℕ) → Bytes → (address : ℕ) (bytes : ℕ → ℕ) → Type 0
-    Stand size its address bytes =
-        (i : ℕ) → i < size → Encodes Describes memory (its i) (bytes (address + i))
+    Stand size its address bytes = (i : ℕ) → i < size → Reads Public (its i) (bytes (address + i))
 
-    byte_is : (it : Byte) (n actual : ℕ)
-        → byte_number it ≡ some n
-        → Encodes Describes memory it actual
-        → actual ≡ n
+    byte_is :
+        (it : Byte) (n actual : ℕ) → byte_number it ≡ some n → Reads Public it actual → actual ≡ n
     byte_is (byte m _) n _ found is = is.0 ∙ some-injective m n found
     byte_is uninit n _ never _ = absurd (none-ne-some n never)
 
@@ -165,7 +163,7 @@ mod _ (declarations : Declarations) (is_little : declarations.target.endianness 
         let rest =
           number_is size (λ i. its (suc i)) high (address + 1) bytes small
             (λ i less.
-              subst (λ a. Encodes Describes memory (its (suc i)) (bytes a)) {x = address + suc i}
+              subst (λ a. Reads Public (its (suc i)) (bytes a)) {x = address + suc i}
                 {y = address + 1 + i} omega (stand (suc i) (omega only less)))
             is_high in
         omega only (here, rest, small address, some-injective (low + 256 * high) n last)
@@ -179,10 +177,9 @@ mod _ (declarations : Declarations) (is_little : declarations.target.endianness 
         number_is size its n address bytes small stand
           (sym (ap (λ order. read_number order size its) is_little) ∙ found)
 
-    provenance_of :
-        (it : Byte) (actual : ℕ) → Encodes Describes memory it actual → Public (byte_provenance it)
+    provenance_of : (it : Byte) (actual : ℕ) → Reads Public it actual → Public (byte_provenance it)
     provenance_of (byte _ _) _ is = is.1
-    provenance_of uninit _ _ = tt
+    provenance_of uninit _ _ = none_is
 
     provenance_is : (size : ℕ) (its : Bytes) (address : ℕ) (bytes : ℕ → ℕ)
         → 0 < size
@@ -194,7 +191,7 @@ mod _ (declarations : Declarations) (is_little : declarations.target.endianness 
       where
         either : (test : Bool) → Public (cond test (byte_provenance (its 0)) no_provenance)
         either true = provenance_of (its 0) (bytes (address + 0)) (stand 0 some_)
-        either false = tt
+        either false = none_is
 
     widened_by_load : (ty : IntTy) (n : ℕ)
         → is_short ty ≡ true
@@ -284,7 +281,7 @@ mod _ (declarations : Declarations) (is_little : declarations.target.endianness 
             address
             (stored count address word bytes)
     number_stands count {word} {n} {address} {bytes} into is_public same i less =
-        subst (λ it. Encodes Describes memory it (stored count address word bytes (address + i)))
+        subst (λ it. Reads Public it (stored count address word bytes (address + i)))
           (sym (ap (λ order. number_bytes order count n into i) is_little ∙ digits_are n into i))
           (stored_byte count address word bytes i less ∙ bytes_from_low count word n same i less,
             is_public)
@@ -297,7 +294,7 @@ mod _ (declarations : Declarations) (is_little : declarations.target.endianness 
     encodes a_bool _ _ its address bytes _ (is_bool b) found =
         let made = number_bytes declarations.target.endianness 1 (cond b 1 0) no_provenance in
         subst (λ it. Stand 1 it address (stored_word a_bool (cond b 1 0) address bytes))
-          (some-injective made its found) (number_stands 1 no_provenance tt (low b))
+          (some-injective made its found) (number_stands 1 no_provenance none_is (low b))
       where
         low : (b : Bool) → cond b 1 0 % 2 ^ 8 % 256 ^ 1 ≡ cond b 1 0 % 256 ^ 1
         low true = refl
@@ -323,7 +320,7 @@ mod _ (declarations : Declarations) (is_little : declarations.target.endianness 
             same
             (subst
               (λ m. Stand m made address (stored m address (truncate (m * 8) (wide ty bits)) bytes))
-              (int_size ty short) (number_stands count no_provenance tt low)))
+              (int_size ty short) (number_stands count no_provenance none_is low)))
       where
         cut : (ty : IntTy) (word : ℕ)
             → is_short ty ≡ true
@@ -380,7 +377,7 @@ is_moved context has_words shapes ty kind sound found =
     subst (IsMoved context ty) same
       let (is_type, can) = carried context has_words ty own is_own (grind_qf only passes) in
         let is_layout = layout_is context.declarations own can in
-        let (layout, is_there, has_align) = sound ty align is_align in
+        let (layout, is_there, has_align) = sound.aligns ty align is_align in
         let same_layout : layout ≡ layout_for context.declarations own =
           some-injective layout (layout_for context.declarations own) (
             sym is_there
@@ -423,11 +420,11 @@ natural_align declarations (an_int ty) short aligns =
     most Bits32 = omega
     most Bits64 = omega
 
-pub natural_is_sound :
-    (context : Context) (has_words : context.declarations.target.pointer_size ≡ bits64)
+natural_aligns : (context : Context) (has_words : context.declarations.target.pointer_size ≡ bits64)
     → AlignsNaturally context.declarations.target
-    → AreSound natural context
-natural_is_sound context has_words aligns ty align found =
+    → (ty : Ty) (align : ℕ) → natural.align ty ≡ some align
+    → (layout : Layout) × (type_layout context ty ≡ some layout) × (layout.align ≡ align)
+natural_aligns context has_words aligns ty align found =
     let (kind, is_kind, last) =
       bind_found (scalar_of ty) (λ kind. only_if (has_code (some kind)) (moved_bytes kind)) found in
     let (has, same) = only_if_found (has_code (some kind)) (moved_bytes kind) last in
@@ -436,3 +433,18 @@ natural_is_sound context has_words aligns ty align found =
       ap (λ found. bind found (layout_of context.declarations)) is_type
         ∙ layout_is context.declarations kind can,
       natural_align context.declarations kind can aligns ∙ same)
+
+pub natural_is_sound :
+    (context : Context) (has_words : context.declarations.target.pointer_size ≡ bits64)
+    → AlignsNaturally context.declarations.target
+    → AreSound natural context
+natural_is_sound context has_words aligns = record {
+  aligns = natural_aligns context has_words aligns;
+  structs = λ ty id never. absurd (no_struct (scalar_of ty) id never);
+}
+  where
+    no_struct : (found : Option Scalar) (id : ShapeId)
+        → elim found as (λ _. Option ShapeId) [ some _ ↦ none | none ↦ none ] ≡ some id
+        → ⊥
+    no_struct (some _) id never = none-ne-some id never
+    no_struct none id never = none-ne-some id never

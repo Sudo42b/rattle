@@ -16,5 +16,6 @@ mod carryless;
 mod packing;
 mod reversing;
 mod statement;
+mod structs;
 
 pub use function::compile;

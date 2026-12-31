@@ -5,14 +5,16 @@ ghost { from Rattle.mir.specs.Meaning use int_ty_of, operand_of, ty_of };
 ghost { from Rattle.riscv_backend.specs.Emits use Emits, OnSome };
 ghost { from Rattle.riscv_backend.specs.Frames use IsFrame };
 ghost { from Rattle.riscv_backend.specs.Puts use Puts, before };
+ghost { from Rattle.riscv_backend.specs.Shapes use shapes_in };
 ghost { use Rattle.riscv_refinement.specs.Code };
 ghost { from RattleLanguage.Syntax use skip };
 ghost { from std.List use map };
 
-use crate::emit::{emit, load_constant, store_home};
+use crate::emit::{emit, load_constant};
 use crate::ending::{Ending, emit_jump, emit_jump_back};
 use crate::frame::Frame;
-use crate::statement::{Scalar, compute, load_operand, scalar_of, store_to, widen};
+use crate::statement::{Scalar, load_operand, operand_scalar, store_to, widen};
+use crate::structs::assign;
 use mir::{Arm, Body, Element, IntTy, List, Operand, Statement, Ty};
 use riscv_assembler::Instruction::{Branch, Jalr, OpImm};
 use riscv_assembler::Register::{A0, Ra, Sp, T0, T1, Zero};
@@ -22,13 +24,13 @@ use riscv_assembler::{BranchOp, ImmOp};
 pub(crate) fn compile_body(
     out: &mut Vec<u8>,
     types: &[Ty],
-    frame: &Frame,
+    frame: &Frame<'_>,
     body: Body<'_>,
 ) -> Option<()>
     requires { IsFrame (map ty_of types.now) frame.now }
     ensures {
         OnSome result (
-            Emits out.old (Code.code_body Code.natural (map ty_of types.now) frame.now.size 0 [] (body_of body)) out.new)
+            Emits out.old (Code.code_body (shapes_in frame.now) (map ty_of types.now) frame.now.size 0 [] (body_of body)) out.new)
     }
 {
     let mut ending = Ending::new();
@@ -37,13 +39,13 @@ pub(crate) fn compile_body(
     Some(())
 }
 
-fn put_body(ending: &mut Ending, types: &[Ty], frame: &Frame, body: Body<'_>) -> Option<()>
+fn put_body(ending: &mut Ending, types: &[Ty], frame: &Frame<'_>, body: Body<'_>) -> Option<()>
     requires { IsFrame (map ty_of types.now) frame.now }
     ensures {
         OnSome result (
             Puts ending.old
               (λ below targets.
-                Code.code_body Code.natural (map ty_of types.now) frame.now.size below targets (body_of body))
+                Code.code_body (shapes_in frame.now) (map ty_of types.now) frame.now.size below targets (body_of body))
               ending.new)
     }
 {
@@ -57,7 +59,7 @@ fn put_body(ending: &mut Ending, types: &[Ty], frame: &Frame, body: Body<'_>) ->
 fn put_statement(
     ending: &mut Ending,
     types: &[Ty],
-    frame: &Frame,
+    frame: &Frame<'_>,
     statement: Statement<'_>,
 ) -> Option<()>
     requires { IsFrame (map ty_of types.now) frame.now }
@@ -65,7 +67,7 @@ fn put_statement(
         OnSome result (
             Puts ending.old
               (λ below targets.
-                Code.code_statement Code.natural (map ty_of types.now) frame.now.size below targets
+                Code.code_statement (shapes_in frame.now) (map ty_of types.now) frame.now.size below targets
                   (statement_of statement))
               ending.new)
     }
@@ -75,8 +77,7 @@ fn put_statement(
     match statement {
         Statement::Assign(target, value) => {
             let home = *homes.get(target as usize)?;
-            compute(&mut piece, homes, value)?;
-            store_home(&mut piece, T0, home);
+            assign(&mut piece, types, frame, target, home, value)?;
         }
         Statement::Cond(condition, on_true, on_false) => {
             let end = ending.count();
@@ -84,14 +85,14 @@ fn put_statement(
             let middle = ending.count();
             ending.put_jump(end)?;
             put_body(ending, types, frame, on_true)?;
-            load_operand(&mut piece, homes, T0, condition)?;
+            load_operand(&mut piece, types, homes, T0, condition)?;
             emit(&mut piece, Branch(BranchOp::Bne, T0, Zero, 8));
             emit_jump(&mut piece, ending.count().saturating_sub(middle))?;
         }
         Statement::Switch(source, arms, otherwise) => {
             let own = integer_of(types, source)?;
             put_arms(ending, types, frame, own, arms, otherwise)?;
-            load_operand(&mut piece, homes, T0, source)?;
+            load_operand(&mut piece, types, homes, T0, source)?;
         }
         Statement::Block(body) => {
             ending.open_block();
@@ -111,11 +112,11 @@ fn put_statement(
             emit_jump(&mut piece, ending.left_to(depth as usize)?)?;
         }
         Statement::Return(source) => {
-            load_operand(&mut piece, homes, A0, source)?;
+            load_operand(&mut piece, types, homes, A0, source)?;
             emit(&mut piece, OpImm(ImmOp::Addi, Sp, Sp, frame.size));
             emit(&mut piece, Jalr(Zero, Ra, 0));
         }
-        Statement::Store(place, source) => store_to(&mut piece, homes, place, source)?,
+        Statement::Store(place, source) => store_to(&mut piece, types, homes, place, source)?,
         Statement::Unreachable => return Some(()),
         _ => return None,
     }
@@ -126,7 +127,7 @@ fn put_statement(
 fn put_arms(
     ending: &mut Ending,
     types: &[Ty],
-    frame: &Frame,
+    frame: &Frame<'_>,
     own: IntTy,
     arms: List<'_, Arm<'_>>,
     otherwise: Body<'_>,
@@ -136,7 +137,7 @@ fn put_arms(
         OnSome result (
             Puts ending.old
               (λ below targets.
-                Code.code_arms Code.natural (map ty_of types.now) frame.now.size (int_ty_of own) below targets
+                Code.code_arms (shapes_in frame.now) (map ty_of types.now) frame.now.size (int_ty_of own) below targets
                   (arms_with body_of arms otherwise))
               ending.new)
     }
@@ -183,17 +184,11 @@ fn integer_of(types: &[Ty], source: Operand) -> Option<IntTy>
     ensures {
         (own : _)
         → result ≡ Some own
-        → (size : ℕ)
-        → Code.operand_scalar Code.natural (map ty_of types.now) size (operand_of source)
+        → Code.operand_scalar (map ty_of types.now) (operand_of source)
           ≡ Some (Code.an_int (int_ty_of own))
     }
 {
-    let ty = match source {
-        Operand::Copy(local) => *types.get(local as usize)?,
-        Operand::Constant(ty, _) => ty,
-        Operand::WideConstant(..) => return None,
-    };
-    match scalar_of(ty)? {
+    match operand_scalar(types, source)? {
         Scalar::Int(own) => Some(own),
         Scalar::Bool | Scalar::Pointer(_) => None,
     }

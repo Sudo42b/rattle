@@ -7,27 +7,32 @@
 
 from Prim use cc, grind_qf, omega, rw
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
 from Rattle.riscv_assembler.specs.Instructions use
-    A0, Bne, Branch, Instruction, Load, Register, Store, T0, T1, Zero
+    A0, Bne, Branch, Instruction, Load, Register, Sp, Store, T0, T1, Zero
 from Rattle.riscv_assembler.specs.Machine use Core, read
 from Rattle.riscv_refinement.specs.Code use
-    AreSound, Scalar, Shapes, a_bool, a_float, a_pointer, an_int, back_by, code_arms, code_body,
-    code_load, code_rvalue, code_statement, code_store, code_tests, code_value, has_code, has_zeros,
-    homes_of, jump, leave, load_constant, load_operand, moved_bytes, moved_whole, operand_scalar,
-    scalar_of, store_home, width_of
+    AreSound, IsStruct, Scalar, Shapes, a_bool, a_float, a_pointer, an_int, back_by, bytes_of,
+    code_arms, code_assign, code_body, code_extract, code_fields, code_load, code_rvalue,
+    code_statement, code_store, code_tests, code_value, field_kind, has_code, has_zeros, homes_of,
+    jump, leave, load_constant, load_operand, moved_bytes, moved_whole, operand_scalar, scalar_of,
+    store_home, struct_at, struct_of, width_of
 from Rattle.riscv_refinement.specs.Convention use widened
 from Rattle.riscv_refinement.specs.Lemmas.Bodies use
-    AreKnown, IsComputed, IsLoaded, computes_rvalue, keeps, keeps_after, kept_word, loads_operand,
-    run_covered
+    AreWords, IsComputed, IsLoaded, computes_rvalue, keeps, keeps_after, kept_of, kept_word,
+    loads_operand, run_covered
 from Rattle.riscv_refinement.specs.Lemmas.Contents use IsMoved, is_moved, layout_for
+from Rattle.riscv_refinement.specs.Lemmas.Fields use good_fields, taken_apart
 from Rattle.riscv_refinement.specs.Lemmas.Jumps use drop-past, goes_back, jumps, passes_unless
 from Rattle.riscv_refinement.specs.Lemmas.Places use
     AreBelow, AreTyped, At, IsHead, IsLoad, Waits, are_below, at_end, in_block, in_loop, iteration,
     opened, round, still_below, then_body, then_jump
 from Rattle.riscv_refinement.specs.Lemmas.Runs use
-    HasRest, HasRoom, InFrame, Runs, RunsOn, a_word, ends, loads_constant, starts, stores_home,
-    with_kept
-from Rattle.riscv_refinement.specs.Lemmas.Trees use HaveCode, is_a
+    HasRest, HasRoom, InFrame, Runs, RunsOn, a_word, ends, loads_constant, next_of, some_bytes,
+    starts, stores_home, with_kept
+from Rattle.riscv_refinement.specs.Lemmas.Structs use
+    all_public, emptied, fills, not_scalar, struct_bytes, takes, value_public
+from Rattle.riscv_refinement.specs.Lemmas.Trees use is_a
 from Rattle.riscv_refinement.specs.Lemmas.Values use
     HasPublic, IsA, carried, constant_word, is_bool, is_int, is_ptr, public_of, typed, word_fits
 from Rattle.riscv_refinement.specs.Lemmas.Words use is_short, wide, wide-lt, wide-mod, word_of
@@ -41,15 +46,22 @@ from RattleDenotation.Operations use Call, Op, for_tables, on_memory
 from RattleDenotation.Tables use late_method
 from RattleFunction.Processor use Image
 from RattleLanguage.Bytes use Bytes, range
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Layout.Shapes use tag_of_variant
 use RattleLanguage.MemoryOp as Mir
-from RattleLanguage.Options use bind, find, is_some, only_if
+from RattleLanguage.Options use bind, find, is_some, only_if, traverse
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLanguage.Proofs.Value use to_bits-lt
 from RattleLanguage.Syntax use
-    Arms, Body, IntTy, Local, Operand, Rvalue, Statement, Ty, arm, assign, block, constant, copy,
-    deref, exit, i128, load, loop, otherwise, return, skip, store, switch, u128, unreachable, ◌⨾◌
-from RattleLanguage.Target use Target, bits64
-from RattleLanguage.Value use Pointer, Provenance, Value, no_provenance, ptr, to_bits, unit, width
+    Arms, Body, IntTy, Local, Operand, Rvalue, Statement, Ty, arm, assign, block, constant,
+    construct, copy, deref, exit, extract, i128, load, loop, otherwise, return, skip, store, switch,
+    u128, unreachable, ◌⨾◌
+from RattleLanguage.Target use Target, bits64, little_endian
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use
+    Pointer, Provenance, Value, aggregate, from_values, no_provenance, ptr, to_bits, to_values,
+    unit, width
 from RattleTrees.Node use fault, op, ◌⊕◌
 from RattleTrees.Proofs.Tree use
     again, bind_assoc, fault-bind, iterate_unfold, node-bind, pure-bind, step-bind
@@ -57,23 +69,13 @@ from RattleTrees.Tree use Tree, iterate, node, pure, step, ◌>>=◌
 from native.Bool use eqb, ltb
 from native.List use drop, drop_left, get_elem?, length, length-append
 use native.Nat
-from std.Bool use Bool, cond, false, true
+from std.Bool use Bool, cond, false, true, ◌&&◌
 from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ## Types
-
-type_has_code : (types : List Ty) (local : ℕ) (ty : Ty)
-    → HaveCode types
-    → get_elem? types local ≡ some ty
-    → has_code (scalar_of ty) ≡ true
-type_has_code [] _ ty _ never = absurd (none-ne-some ty never)
-type_has_code (first ∷ _) zero ty have is =
-    subst (λ t. has_code (scalar_of t) ≡ true) (some-injective first ty is) (grind_qf only have)
-type_has_code (_ ∷ rest) (suc local) ty have is =
-    type_has_code rest local ty (grind_qf only have) is
 
 bits_fit : (own : IntTy) → is_short own ≡ true → {m : ℕ} → m < 2 ^ width own → m < 2 ^ 64
 bits_fit u128 never _ = absurd (cc only never)
@@ -141,21 +143,20 @@ no_table :
 no_table machine shapes types size below targets (assign target rvalue) code is =
     let (home, _, more) =
       bind_found (get_elem? (homes_of shapes types) target)
-        (λ home.
-          bind (code_value shapes (homes_of shapes types) rvalue)
-            λ first. some (first ++ [ store_home T0 home ]))
-        is in
-    let (first, is_first, _) =
-      bind_found (code_value shapes (homes_of shapes types) rvalue)
-        (λ first. some (first ++ [ store_home T0 home ])) more in
-    by_rvalue rvalue first is_first
+        (λ home. code_assign shapes types (homes_of shapes types) target home rvalue) is in
+    by_rvalue rvalue home more
   where
-    by_rvalue : (rvalue : Rvalue) (first : List Instruction)
-        → code_value shapes (homes_of shapes types) rvalue ≡ some first
+    by_rvalue : (rvalue : Rvalue) (home : ℕ)
+        → code_assign shapes types (homes_of shapes types) target home rvalue ≡ some code
         → late_method (assign target rvalue) ≡ none
     by_rvalue (load _) _ _ = refl
-    by_rvalue rvalue first is_first =
-        (run_covered (homes_of shapes types) machine rvalue target first is_first).0
+    by_rvalue (construct _ _ _) _ _ = refl
+    by_rvalue (extract _ _ _) _ _ = refl
+    by_rvalue rvalue home is =
+        let (first, is_first, _) =
+          bind_found (code_value shapes types (homes_of shapes types) rvalue)
+            (λ first. some (first ++ [ store_home T0 home ])) is in
+        (run_covered types (homes_of shapes types) machine rvalue target first is_first).0
 no_table _ _ _ _ _ _ (store _ _) _ _ = refl
 no_table _ _ _ _ _ _ (Statement.cond _ _ _) _ _ = refl
 no_table _ _ _ _ _ _ (switch _ _) _ _ = refl
@@ -166,9 +167,14 @@ no_table _ _ _ _ _ _ (return _) _ _ = refl
 no_table _ _ _ _ _ _ unreachable _ _ = refl
 no_table _ _ _ _ _ _ _ code never = absurd (none-ne-some code never)
 
-mod _ (context : Context) (has_words : context.declarations.target.pointer_size ≡ bits64)
-    {Public : Provenance → Type 0} (none_is : Public no_provenance) (types : List Ty)
-    (have : HaveCode types) (shapes : Shapes) (sound : AreSound shapes context) (size : ℕ)
+mod _ (context : Context) (is_little : context.declarations.target.endianness ≡ little_endian)
+    (has_words : context.declarations.target.pointer_size ≡ bits64) {Public : Provenance → Type 0}
+    (none_is : Public no_provenance) (types : List Ty) (shapes : Shapes)
+    (sound : AreSound shapes context) (size : ℕ)
+    (rooms : (local home : ℕ) (ty : Ty)
+      → get_elem? types local ≡ some ty
+      → get_elem? (homes_of shapes types) local ≡ some home
+      → home + bytes_of shapes ty ≤ next_of (homes_of shapes types) size local)
     {image : Image} {over : ℕ}
     (is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47)
     {Goal : Tree (Op ⊕ Call) Value → ℕ → Core → Type 0}
@@ -211,11 +217,12 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
         → read A0 s ≡ word_of value
         → Works (next (returning value)) there s
 
-  known : (locals : Locals) → AreTyped Public context types locals → AreKnown Public locals
-  known locals are local value found =
+  known : (locals : Locals) → AreTyped Public context types locals → AreWords Public types locals
+  known locals are local value found is_word =
       let (ty, is_there, right, is_public) = are local value found in
       let (kind, _, is) =
-        is_a context has_words ty value (type_has_code types local ty have is_there) right
+        is_a context has_words ty value
+          (ap (λ found. has_code (bind found scalar_of)) (sym is_there) ∙ is_word) right
           is_public in
       (kind, is)
 
@@ -425,7 +432,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
   -- What the operand of a switch is
   operand_is : (source : Operand) (locals : Locals) (own : IntTy) (value : Value)
       → AreTyped Public context types locals
-      → operand_scalar shapes types size source ≡ some (an_int own)
+      → operand_scalar types source ≡ some (an_int own)
       → value_of context locals source ≡ some value
       → IsA Public (an_int own) value
   operand_is (copy local) locals own value are is found =
@@ -603,7 +610,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       (first rest : List Instruction) (next : Flow → Tree (Op ⊕ Call) Value) {here : ℕ} {s : Core}
       → AreTyped Public context types locals
       → get_elem? homes target ≡ some home
-      → code_load shapes homes (deref source ty) ≡ some first
+      → code_load shapes types homes (deref source ty) ≡ some first
       → At context types shapes size image over last next targets rest
       → HasRest image over here (first ++ (store_home T0 home ∷ rest))
       → In locals s
@@ -613,7 +620,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
   runs_load target home source ty targets locals first rest next {here} {s} are in_range is_first
         place has frame =
       let (loads, is_loads, more) =
-        bind_found (load_operand homes T0 source)
+        bind_found (load_operand types homes T0 source)
           (λ first. bind (moved_whole shapes ty) λ kind. some (first ++ [ access kind ]))
           is_first in
       let (kind, is_kind, last_) =
@@ -654,7 +661,9 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
           → (value_of context locals source ≡ none)
             ⊎ IsLoaded context has_words {Public = Public} none_is {image = image} {over = over}
                 {is_low = is_low} {Goal = Goal whole} {start = start} {low = low} {top = top} room
-                T0 locals loads
+                T0
+                (keeps context.declarations locals)
+                loads
                 (value_of context locals source)
           → Works whole here s
       by_pointer _ _ _ _ (inl undefined) = nowhere (ap (λ v. bind v as_pointer) undefined)
@@ -720,7 +729,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       (pointer_in source : Operand) (ty : Ty) (targets : List ℕ) (locals : Locals)
       (code rest : List Instruction) (next : Flow → Tree (Op ⊕ Call) Value) {here : ℕ} {s : Core}
       → AreTyped Public context types locals
-      → code_store shapes homes (deref pointer_in ty) source ≡ some code
+      → code_store shapes types homes (deref pointer_in ty) source ≡ some code
       → At context types shapes size image over last next targets rest
       → HasRest image over here (code ++ rest)
       → In locals s
@@ -730,12 +739,12 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
   runs_store pointer_in source ty targets locals code rest next {here} {s} are is_code place has
         frame =
       let (first, is_first, a) =
-        bind_found (load_operand homes T0 pointer_in)
-          (λ first. bind (load_operand homes T1 source) λ second.
+        bind_found (load_operand types homes T0 pointer_in)
+          (λ first. bind (load_operand types homes T1 source) λ second.
             bind (moved_whole shapes ty) λ kind. some (first ++ second ++ [ access kind ]))
           is_code in
       let (second, is_second, b) =
-        bind_found (load_operand homes T1 source)
+        bind_found (load_operand types homes T1 source)
           (λ second. bind (moved_whole shapes ty) λ kind. some (first ++ second ++ [ access kind ]))
           a in
       let (kind, is_kind, c) =
@@ -764,7 +773,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
           (value_of context locals operand ≡ none)
           ⊎ IsLoaded context has_words {Public = Public} none_is {image = image} {over = over}
               {is_low = is_low} {Goal = Goal whole} {start = start} {low = low} {top = top} room d
-              locals loads (value_of context locals operand)
+              (keeps context.declarations locals) loads (value_of context locals operand)
 
       storing : (found : Option Pointer) (value : Option Value) (nans : ℕ) → Option Action
       storing found value nans = bind found λ pointer. bind (concrete context ty) λ own.
@@ -876,7 +885,9 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
               by_value :
                   (it : IsLoaded context has_words {Public = Public} none_is {image = image}
                     {over = over} {is_low = is_low} {Goal = Goal whole} {start = start} {low = low}
-                    {top = top} room T0 locals first
+                    {top = top} room T0
+                    (keeps context.declarations locals)
+                    first
                     (value_of context locals pointer_in))
                   (own : Scalar) (found : Value)
                   → IsA Public own found
@@ -968,7 +979,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       (first rest : List Instruction) (next : Flow → Tree (Op ⊕ Call) Value) {here : ℕ} {s : Core}
       → AreTyped Public context types locals
       → get_elem? homes target ≡ some home
-      → code_rvalue homes rvalue ≡ some first
+      → code_rvalue types homes rvalue ≡ some first
       → ((there : ℕ) (now : Core) (last : Locals)
           → AreTyped Public context types last
           → HasRest image over there rest
@@ -992,7 +1003,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       is_plain : whole ≡ from (evaluate context locals rvalue)
       is_plain =
           ap (λ tree. tree >>= finish_with context types locals target >>= next)
-            ((run_covered homes context.declarations.target rvalue target first is_first).1
+            ((run_covered types homes context.declarations.target rvalue target first is_first).1
               (evaluate context locals rvalue))
 
       by_value :
@@ -1018,6 +1029,344 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
                       (pure-bind it.value (finish_with context types locals target))))
                 (keeps_result target home it.value it.kind locals rest next are in_range it.is after
                   has_store kept in_t0)
+
+  -- A struct from its fields
+  runs_construct :
+      (target : Local) (home : ℕ) (ty : Ty) (variant : ℕ) (sources : List Operand) (locals : Locals)
+      (code rest : List Instruction) (next : Flow → Tree (Op ⊕ Call) Value) {here : ℕ} {s : Core}
+      → AreTyped Public context types locals
+      → get_elem? homes target ≡ some home
+      → code_assign shapes types homes target home (construct ty variant sources) ≡ some code
+      → ((there : ℕ) (now : Core) (last : Locals)
+          → AreTyped Public context types last
+          → HasRest image over there rest
+          → In last now
+          → Works (next (normally last)) there now)
+      → HasRest image over here (code ++ rest)
+      → In locals s
+      → Works
+          (run_statement context types (assign target (construct ty variant sources)) locals
+            >>= next)
+          here s
+  runs_construct target home ty variant sources locals code rest next {here} {s} are in_range
+        is_code after has frame =
+      let (id, is_id, more) =
+        bind_found (struct_at shapes types homes target)
+          (λ id.
+            cond (eqb variant 0)
+              (code_fields shapes types homes home (shapes.offset id 0) 0 sources) none)
+          is_code in
+      let (own, is_there, is_struct) =
+        bind_found (get_elem? types target) (struct_of shapes) is_id in
+      by_variant own id is_there is_struct (eqb variant 0) refl more
+    where
+      from : Option Action → Tree (Op ⊕ Call) Value
+      from action = run_action action >>= finish_with context types locals target >>= next
+
+      undefined : {action : Option Action} → action ≡ none → Works (from action) here s
+      undefined is = fails (
+          ap from is
+          ∙ ap (λ tree. tree >>= next) (fault-bind (finish_with context types locals target))
+          ∙ fault-bind next)
+
+      by_variant : (own : Ty) (id : ShapeId)
+          → get_elem? types target ≡ some own
+          → struct_of shapes own ≡ some id
+          → (test : Bool) → eqb variant 0 ≡ test
+          → cond test (code_fields shapes types homes home (shapes.offset id 0) 0 sources) none
+            ≡ some code
+          → Works (from (evaluate context locals (construct ty variant sources))) here s
+      by_variant _ _ _ _ false _ never = absurd (none-ne-some code never)
+      by_variant own id is_there is_struct true same is_code = by_type (concrete context ty) refl
+        where
+          struct : IsStruct shapes context own id
+          struct = sound.structs own id is_struct
+
+          by_write : (made : Concrete) (values : List Value) (found : Option Locals)
+              → traverse (value_of context locals) sources ≡ some values
+              → write context types locals target (aggregate made variant (to_values values))
+                ≡ found
+              → Works
+                  (or_fault (
+                      bind
+                        (write context types locals target
+                          (aggregate made variant (to_values values)))
+                        λ changed. some (normally changed))
+                    >>= next)
+                  here s
+          by_write _ _ none _ is = fails (
+              ap (λ it. or_fault (bind it λ changed. some (normally changed)) >>= next) is
+              ∙ fault-bind next)
+          by_write made values (some last) are_values is =
+              let value = aggregate made variant (to_values values) in
+              let changed = update locals target value in
+              let (other, is_other, checked) =
+                bind_found (get_elem? types target)
+                  (λ ty. only_if (has_type context value ty) changed) is in
+              let same_type : other ≡ own = some-injective other own (sym is_other ∙ is_there) in
+              let (right, same_last) =
+                only_if_found (has_type context value other) changed checked in
+              let typed_right : has_type context value own ≡ true =
+                subst (λ ty. has_type context value ty ≡ true) same_type right in
+              let (its, encodes) = struct_bytes context shapes own id struct value typed_right in
+              let is_first : variant ≡ 0 = grind_qf only same in
+              let apart =
+                taken_apart context.declarations made struct.own struct.layout struct.shape 0
+                  variant (to_values values) its struct.has_layout struct.has_shape
+                  (ap (tag_of_variant struct.shape) {x = variant} {y = 0} is_first ∙ struct.no_tag)
+                  encodes in
+              let has_fields : get_elem? struct.shape.variants 0 ≡ some apart.fields =
+                ap (get_elem? struct.shape.variants) {x = 0} {y = variant} (sym is_first)
+                ∙ apart.has_fields in
+              let (_, inside, each) =
+                good_fields context.declarations struct.own struct.shape 0 apart.fields
+                  struct.has_shape has_fields in
+              let (no_scalar, is_bytes) = not_scalar shapes own id is_struct in
+              let count = struct.layout.size in
+              let no_word : bind (get_elem? types target) scalar_of ≡ none =
+                ap (λ found. bind found scalar_of) is_there ∙ no_scalar in
+              let enough : home + bytes_of shapes own ≤ next_of homes size target =
+                rooms target home own is_there in_range in
+              let is_count : count ≡ bytes_of shapes own =
+                apart.has_size ∙ struct.has_size ∙ sym is_bytes in
+              let kept : kept_of context.declarations value ≡ some (some_bytes count its) =
+                ap
+                  (λ found. bind found λ (layout : Layout).
+                    bind (layout.encode 0 value) λ its. some (some_bytes layout.size its))
+                  (ap (layout_of context.declarations) apart.is_own ∙ struct.has_layout)
+                ∙ ap (λ found. bind found λ its. some (some_bytes count its)) encodes in
+              let goes : next (normally changed) ≡ (
+                  or_fault (
+                    bind (write context types locals target value)
+                      λ changed. some (normally changed))
+                  >>= next) =
+                sym (
+                  ap (λ it. or_fault (bind it λ changed. some (normally changed)) >>= next)
+                    (is ∙ ap some (sym same_last))
+                  ∙ pure-bind (normally changed) next) in
+              fills context is_little has_words none_is types {is_low = is_low} {Goal = Goal _} room
+                locals are shapes target home in_range no_word count (shapes.offset id 0) sources 0
+                apart.fields values its code rest
+                (λ i at field is_field is_at.
+                  struct.offsets apart.fields i field at has_fields is_field
+                    (ap (shapes.offset id 0) {x = i} {y = 0 + i} omega ∙ is_at))
+                each (λ i covered. omega only (inside i covered, apart.has_size)) are_values
+                apart.encodes is_code has
+                (emptied context is_little has_words none_is types {image = image} {over = over}
+                  {is_low = is_low} {Goal = Goal (node fault)} room locals are shapes target home
+                  in_range no_word count (shapes.offset id 0) (omega only (enough, is_count)) frame)
+                λ there now has_rest filled.
+                  subst (λ t. Works t there now) goes
+                    (after there now changed
+                      (typed_after context types locals target own value are is_there typed_right (
+                        all_public context is_little has_words none_is types {image = image}
+                          {over = over} {is_low = is_low} {Goal = Goal (node fault)} {start = start}
+                          {low = low} {top = top} room locals are shapes target home in_range
+                          no_word count (shapes.offset id 0) sources 0 values code are_values
+                          is_code))
+                      has_rest
+                      (subst (λ them. InFrame homes start low top them now)
+                        (λ i local.
+                          sym
+                            (keeps_after context.declarations locals target value
+                              (some_bytes count its) local kept)
+                            i)
+                        filled))
+
+          by_values : (made : Concrete) (found : Option (List Value))
+              → concrete context ty ≡ some made
+              → traverse (value_of context locals) sources ≡ found
+              → Works (from (evaluate context locals (construct ty variant sources))) here s
+          by_values made none is_made none_found = undefined (
+              ap
+                (λ it. bind it λ own.
+                  bind (traverse (value_of context locals) sources)
+                    λ fields. gives (aggregate own variant (to_values fields)))
+                is_made
+              ∙ ap (λ it. bind it λ fields. gives (aggregate made variant (to_values fields)))
+                  none_found)
+          by_values made (some values) is_made are_values =
+              let value = aggregate made variant (to_values values) in
+              subst (λ t. Works t here s)
+                (sym (
+                  ap from (
+                    ap
+                      (λ it. bind it λ own.
+                        bind (traverse (value_of context locals) sources)
+                          λ fields. gives (aggregate own variant (to_values fields)))
+                      is_made
+                    ∙ ap (λ it. bind it λ fields. gives (aggregate made variant (to_values fields)))
+                        are_values)
+                  ∙ ap (λ tree. tree >>= next)
+                      (pure-bind value (finish_with context types locals target))))
+                (by_write made values (write context types locals target value) are_values refl)
+
+          by_type : (found : Option Concrete)
+              → concrete context ty ≡ found
+              → Works (from (evaluate context locals (construct ty variant sources))) here s
+          by_type none is = undefined (
+              ap
+                (λ it. bind it λ own.
+                  bind (traverse (value_of context locals) sources)
+                    λ fields. gives (aggregate own variant (to_values fields)))
+                is)
+          by_type (some made) is =
+              by_values made (traverse (value_of context locals) sources) is refl
+
+  -- A field of a struct
+  runs_extract :
+      (target : Local) (home : ℕ) (source : Local) (variant index : ℕ) (locals : Locals)
+      (code rest : List Instruction) (next : Flow → Tree (Op ⊕ Call) Value) {here : ℕ} {s : Core}
+      → AreTyped Public context types locals
+      → get_elem? homes target ≡ some home
+      → code_assign shapes types homes target home (extract (copy source) variant index) ≡ some code
+      → ((there : ℕ) (now : Core) (last : Locals)
+          → AreTyped Public context types last
+          → HasRest image over there rest
+          → In last now
+          → Works (next (normally last)) there now)
+      → HasRest image over here (code ++ rest)
+      → In locals s
+      → Works
+          (run_statement context types (assign target (extract (copy source) variant index)) locals
+            >>= next)
+          here s
+  runs_extract target home source variant index locals code rest next {here} {s} are in_range
+        is_code after has frame =
+      by_variant (eqb variant 0) refl is_code
+    where
+      from : Option Action → Tree (Op ⊕ Call) Value
+      from action = run_action action >>= finish_with context types locals target >>= next
+
+      undefined : {action : Option Action} → action ≡ none → Works (from action) here s
+      undefined is = fails (
+          ap from is
+          ∙ ap (λ tree. tree >>= next) (fault-bind (finish_with context types locals target))
+          ∙ fault-bind next)
+
+      evaluated : Option Value → Option Action
+      evaluated found = bind found (elim [
+        | aggregate _ own fields ↦
+            cond (eqb own variant) (bind (get_elem? (from_values fields) index) gives) none
+        | _ ↦ none
+      ])
+
+      by_variant : (test : Bool)
+          → eqb variant 0 ≡ test
+          → cond test (code_extract shapes types homes source target home index) none ≡ some code
+          → Works (from (evaluated (locals source))) here s
+      by_variant false _ never = absurd (none-ne-some code never)
+      by_variant true same is_code =
+          let (id, is_id, a) = bind_found (struct_at shapes types homes source) _ is_code in
+          let (home_from, is_from, b) = bind_found (get_elem? homes source) _ a in
+          let (at, is_at, c) = bind_found (shapes.offset id 0 index) _ b in
+          let (kind, is_kind, last) =
+            bind_found (field_kind shapes types homes at (bind (get_elem? types target) scalar_of))
+              (λ kind. some [ Load T0 (has_zeros kind) (width_of kind) Sp (home_from + at),
+                store_home T0 home ])
+              c in
+          let (ty, is_ty, is_struct) =
+            bind_found (get_elem? types source) (struct_of shapes) is_id in
+          let (own, is_own, d) =
+            bind_found (bind (get_elem? types target) scalar_of)
+              (λ kind. only_if (has_code (some kind) && eqb (at % moved_bytes kind) 0) kind)
+              is_kind in
+          let (passes, same_kind) =
+            only_if_found (has_code (some own) && eqb (at % moved_bytes own) 0) own d in
+          let (into, is_into, is_scalar) = bind_found (get_elem? types target) scalar_of is_own in
+          by_value id home_from at kind ty into is_from is_at is_ty is_struct is_into
+            (is_scalar ∙ ap some same_kind)
+            (subst (λ kind. has_code (some kind) && eqb (at % moved_bytes kind) 0 ≡ true) same_kind
+              passes)
+            (subst (λ them. HasRest image over here (them ++ rest))
+              (sym (
+                some-injective [ Load T0 (has_zeros kind) (width_of kind) Sp (home_from + at),
+                    store_home T0 home ]
+                  code last))
+              has)
+            (locals source) refl
+        where
+          by_value : (id : ShapeId) (home_from at : ℕ) (kind : Scalar) (ty into : Ty)
+              → get_elem? homes source ≡ some home_from
+              → shapes.offset id 0 index ≡ some at
+              → get_elem? types source ≡ some ty
+              → struct_of shapes ty ≡ some id
+              → get_elem? types target ≡ some into
+              → scalar_of into ≡ some kind
+              → has_code (some kind) && eqb (at % moved_bytes kind) 0 ≡ true
+              → HasRest image over here (
+                  Load T0 (has_zeros kind) (width_of kind) Sp (home_from + at)
+                  ∷ store_home T0 home
+                  ∷ rest)
+              → (found : Option Value) → locals source ≡ found
+              → Works (from (evaluated (locals source))) here s
+          by_value _ _ _ _ _ _ _ _ _ _ _ _ _ _ none is = undefined (ap evaluated is)
+          by_value id home_from at kind ty into is_from is_at is_ty is_struct is_into is_kind passes
+                has (some (aggregate own number fields)) is =
+              by_field (eqb number variant) (get_elem? (from_values fields) index) refl refl
+            where
+              holds_it : Value → Tree (Op ⊕ Call) Value
+              holds_it value = finish_with context types locals target value >>= next
+
+              by_type : (value : Value) (test : Bool)
+                  → number ≡ 0
+                  → get_elem? (from_values fields) index ≡ some value
+                  → has_type context value into ≡ test
+                  → Works (holds_it value) here s
+              by_type value false _ _ wrong = fails (
+                  ap (λ it. or_fault (bind it λ changed. some (normally changed)) >>= next)
+                    (ap
+                        (λ it.
+                          bind it
+                            λ ty. only_if (has_type context value ty) (update locals target value))
+                        is_into
+                      ∙ ap (λ test. only_if test (update locals target value)) wrong)
+                  ∙ fault-bind next)
+              by_type value true is_first is_field right =
+                  let is_struct_value : locals source ≡ some (aggregate own 0 fields) =
+                    is ∙ ap (λ number. some (aggregate own number fields)) is_first in
+                  let (_, _, _, are_public) = are source (aggregate own number fields) is in
+                  let (is_type, can) =
+                    carried context has_words into kind is_kind (grind_qf only passes) in
+                  let is_a : IsA Public kind value =
+                    typed context has_words kind into value is_type can right
+                      (value_public fields index value are_public is_field) in
+                  takes context is_little has_words none_is types {is_low = is_low} {Goal = Goal _}
+                    room locals are shapes source ty id own fields value kind home_from at index
+                    (store_home T0 home ∷ rest) (sound.structs ty id is_struct) is_ty
+                    is_struct_value is_field is_from is_at can (grind_qf only passes) is_a has frame
+                    λ now has_store still in_t0.
+                      keeps_result target home value kind locals rest next are in_range is_a after
+                        has_store still in_t0
+
+              by_field : (test : Bool) (found : Option Value)
+                  → eqb number variant ≡ test
+                  → get_elem? (from_values fields) index ≡ found
+                  → Works (from (evaluated (locals source))) here s
+              by_field false _ differs _ = undefined (
+                  ap evaluated is
+                  ∙ ap (λ test. cond test (bind (get_elem? (from_values fields) index) gives) none)
+                      differs)
+              by_field true none same_variant no_field = undefined (
+                  ap evaluated is
+                  ∙ ap (λ test. cond test (bind (get_elem? (from_values fields) index) gives) none)
+                      same_variant
+                  ∙ ap (λ it. bind it gives) no_field)
+              by_field true (some value) same_variant is_field =
+                  subst (λ t. Works t here s)
+                    (sym (
+                      ap from (
+                        ap evaluated is
+                        ∙ ap
+                            (λ test.
+                              cond test (bind (get_elem? (from_values fields) index) gives) none)
+                            same_variant
+                        ∙ ap (λ it. bind it gives) is_field)
+                      ∙ ap (λ tree. tree >>= next)
+                          (pure-bind value (finish_with context types locals target))))
+                    (by_type value (has_type context value into)
+                      (grind_qf only (same, same_variant)) is_field refl)
+          by_value _ _ _ _ _ _ _ _ _ _ _ _ _ _ (some _) is = undefined (ap evaluated is)
 
   -- The branch of a `cond`, once `t0` has the condition
   chosen_by :
@@ -1086,16 +1435,15 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       → Works (run_statement context types (switch source arms) locals >>= next) here s
   runs_switch source arms targets locals code rest next {here} {s} are is_code has frame go =
       let (test, is_test, more) =
-        bind_found (load_operand homes T0 source)
-          (λ test.
-            elim (operand_scalar shapes types size source) as (λ _. Option (List Instruction)) [
-              | some (an_int own) ↦
-                  bind (code_arms shapes types size own (length rest) targets arms)
-                    λ others. some (test ++ others)
-              | _ ↦ none
-            ])
+        bind_found (load_operand types homes T0 source)
+          (λ test. elim (operand_scalar types source) as (λ _. Option (List Instruction)) [
+            | some (an_int own) ↦
+                bind (code_arms shapes types size own (length rest) targets arms)
+                  λ others. some (test ++ others)
+            | _ ↦ none
+          ])
           is_code in
-      by_kind (operand_scalar shapes types size source) refl test is_test more
+      by_kind (operand_scalar types source) refl test is_test more
     where
       whole : Tree (Op ⊕ Call) Value
       whole = run_statement context types (switch source arms) locals >>= next
@@ -1118,8 +1466,8 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
               in_t0)
 
       by_kind : (found : Option Scalar)
-          → operand_scalar shapes types size source ≡ found
-          → (test : List Instruction) → load_operand homes T0 source ≡ some test
+          → operand_scalar types source ≡ found
+          → (test : List Instruction) → load_operand types homes T0 source ≡ some test
           → (elim found as (λ _. Option (List Instruction)) [
             | some (an_int own) ↦
                 bind
@@ -1231,32 +1579,43 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
           below is_code after has frame =
         let (home, in_range, more) =
           bind_found (get_elem? homes target)
-            (λ home.
-              bind (code_value shapes homes rvalue) λ first. some (first ++ [ store_home T0 home ]))
-            is_code in
-        let (first, is_first, last) =
-          bind_found (code_value shapes homes rvalue)
-            (λ first. some (first ++ [ store_home T0 home ])) more in
-        by_rvalue rvalue home first is_first in_range (
-          subst (λ them. HasRest image over here them)
-            (sym (
-                ap (λ them. them ++ rest)
-                  (some-injective (first ++ [ store_home T0 home ]) code last))
-              ∙ append_assoc first [ store_home T0 home ] rest)
-            has)
+            (λ home. code_assign shapes types homes target home rvalue) is_code in
+        by_rvalue rvalue home in_range more
       where
-        by_rvalue : (rvalue : Rvalue) (home : ℕ) (first : List Instruction)
-            → code_value shapes homes rvalue ≡ some first
-            → get_elem? homes target ≡ some home
+        placed : (home : ℕ) (first : List Instruction)
+            → some (first ++ [ store_home T0 home ]) ≡ some code
             → HasRest image over here (first ++ (store_home T0 home ∷ rest))
+        placed home first last =
+            subst (λ them. HasRest image over here them)
+              (sym (
+                  ap (λ them. them ++ rest)
+                    (some-injective (first ++ [ store_home T0 home ]) code last))
+                ∙ append_assoc first [ store_home T0 home ] rest)
+              has
+
+        by_rvalue : (rvalue : Rvalue) (home : ℕ)
+            → get_elem? homes target ≡ some home
+            → code_assign shapes types homes target home rvalue ≡ some code
             → Works (run_statement context types (assign target rvalue) locals >>= next) here s
-        by_rvalue (load (deref source ty)) home first is_first in_range has =
-            runs_load target home source ty targets locals first rest next are in_range is_first
-              after.place has frame
-        by_rvalue (load _) _ first never _ _ = absurd (none-ne-some first never)
-        by_rvalue rvalue home first is_first in_range has =
-            runs_assign target home rvalue locals first rest next are in_range is_first
+        by_rvalue (construct ty variant sources) home in_range is_code =
+            runs_construct target home ty variant sources locals code rest next are in_range is_code
               after.goes_on has frame
+        by_rvalue (extract (copy source) variant index) home in_range is_code =
+            runs_extract target home source variant index locals code rest next are in_range is_code
+              after.goes_on has frame
+        by_rvalue (load (deref source ty)) home in_range is_code =
+            let (first, is_first, last) =
+              bind_found (code_load shapes types homes (deref source ty))
+                (λ first. some (first ++ [ store_home T0 home ])) is_code in
+            runs_load target home source ty targets locals first rest next are in_range is_first
+              after.place (placed home first last) frame
+        by_rvalue (load _) _ _ never = absurd (none-ne-some code never)
+        by_rvalue rvalue home in_range is_code =
+            let (first, is_first, last) =
+              bind_found (code_rvalue types homes rvalue)
+                (λ first. some (first ++ [ store_home T0 home ])) is_code in
+            runs_assign target home rvalue locals first rest next are in_range is_first
+              after.goes_on (placed home first last) frame
     runs_statement (store (deref pointer ty) source) targets locals code rest next are _ is_code
           after has frame =
         runs_store pointer source ty targets locals code rest next are is_code after.place has frame
@@ -1264,7 +1623,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
     runs_statement (Statement.cond condition on_true on_false) targets locals code rest next
           {here = here} {s = s} are below is_code after has frame =
         let (test, is_test, a) =
-          bind_found (load_operand homes T0 condition)
+          bind_found (load_operand types homes T0 condition)
             (λ test. bind (code_body shapes types size (length rest) targets on_false) λ other.
               bind (jump (length other)) λ finish.
                 bind
@@ -1405,7 +1764,8 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
     runs_statement (return source) targets locals code rest next {here = here} {s = s} are below
           is_code after has frame =
         let (first, is_first, last) =
-          bind_found (load_operand homes A0 source) (λ code. some (code ++ leave size)) is_code in
+          bind_found (load_operand types homes A0 source) (λ code. some (code ++ leave size))
+            is_code in
         let whole : Tree (Op ⊕ Call) Value =
           run_statement context types (return source) locals >>= next in
         elim (loads_operand context has_words none_is {is_low = is_low} {Goal = Goal whole} room A0

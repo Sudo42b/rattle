@@ -6,6 +6,7 @@ ghost { from Rattle.mir.specs.Meaning use ty_of };
 ghost { from Rattle.riscv_backend.specs.Compiled use IsCompiled };
 ghost { from Rattle.riscv_backend.specs.Emits use Emits };
 ghost { from Rattle.riscv_backend.specs.Frames use AreNear };
+ghost { from Rattle.riscv_backend.specs.Shapes use shapes_from };
 ghost { use Rattle.riscv_refinement.specs.Code };
 ghost { from RattleLanguage.Options use all };
 ghost { from std.List use map };
@@ -15,6 +16,7 @@ use crate::body::{collect, compile_body};
 use crate::emit::{emit, store_home};
 use crate::frame::lay_out;
 use crate::statement::scalar_of;
+use crate::structs::struct_of;
 use layout::Layouts;
 use mir::{Entry, Function, List, Ty};
 use riscv_assembler::Instruction::OpImm;
@@ -34,11 +36,11 @@ const ARGUMENTS: [Register; 8] = [
 
 /// Gives the bytes of a function's code, or `None` if it has a part that this doesn't cover yet.
 /// `layouts` are those of the function's generics.
-pub fn compile(function: &Function<'_>, layouts: &Layouts<'_>) -> Option<Vec<u8>>
+pub fn compile<'a>(function: &Function<'_>, layouts: &'a Layouts<'a>) -> Option<Vec<u8>>
     ensures {
         (bytes : _)
         → result ≡ Some bytes
-        → IsCompiled (function_of function.now) (answers_of layouts.now).terms_have_values bytes
+        → IsCompiled (function_of function.now) (answers_of layouts.now) bytes
     }
 {
     let Entry::Start = function.entry else {
@@ -47,14 +49,15 @@ pub fn compile(function: &Function<'_>, layouts: &Layouts<'_>) -> Option<Vec<u8>
     if function.generics.parameter_count > 0 || function.parameters.len() > 8 {
         return None;
     }
+    let has_terms = function.generics.terms.len() > 0;
     // MIR stops if a term has no value.
-    if function.generics.terms.len() > 0 && !layouts.terms_have_values() {
+    if has_terms && !layouts.terms_have_values() {
         return None;
     }
     let parameters = function.parameters.len() as u32;
     if scalar_of(function.result).is_none()
         || !have_code(function.parameters.clone())
-        || !have_code(function.variables.clone())
+        || !have_places(layouts, has_terms, function.variables.clone())
     {
         return None;
     }
@@ -62,7 +65,7 @@ pub fn compile(function: &Function<'_>, layouts: &Layouts<'_>) -> Option<Vec<u8>
     let mut types = collect(function.parameters.clone());
     types.append(&mut collect(function.variables.clone()));
 
-    let frame = lay_out(&types)?;
+    let frame = lay_out(&types, layouts, has_terms)?;
     let mut out = Vec::new();
     emit(&mut out, OpImm(ImmOp::Addi, Sp, Sp, (1 << 12) - frame.size));
     store_parameters(&mut out, &frame.homes, parameters);
@@ -77,6 +80,22 @@ fn have_code(types: List<'_, Ty>) -> bool
 {
     for ty in types {
         if scalar_of(ty).is_none() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether each is a scalar with code or a struct.
+fn have_places(layouts: &Layouts<'_>, has_terms: bool, types: List<'_, Ty>) -> bool
+    ensures {
+        result ≡ true
+        → all (Code.has_place (shapes_from has_terms (answers_of layouts.now))) (map ty_of types)
+          ≡ true
+    }
+{
+    for ty in types {
+        if scalar_of(ty).is_none() && struct_of(layouts, has_terms, ty).is_none() {
             return false;
         }
     }

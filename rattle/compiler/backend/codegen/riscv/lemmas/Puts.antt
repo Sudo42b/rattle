@@ -14,8 +14,8 @@ from Rattle.riscv_backend.specs.Lemmas.Emits use both_supported, bytes_of-append
 from Rattle.riscv_backend.specs.Puts use Puts, before, joined
 from Rattle.riscv_backend.types use ending-Ending as Ending
 from Rattle.riscv_refinement.specs.Code use
-    Code, an_int, back_by, code_arms, code_body, code_statement, code_tests, homes_of, jump,
-    load_constant, load_operand, natural, operand_scalar
+    Code, Shapes, an_int, back_by, code_arms, code_body, code_statement, code_tests, homes_of, jump,
+    load_constant, load_operand, operand_scalar
 from Rattle.riscv_refinement.specs.Convention use widened
 from RattleLanguage.Syntax use
     Arms, Body, IntTy, Operand, Statement, Ty, arm, block, int, loop, otherwise, switch, ◌⨾◌
@@ -148,12 +148,12 @@ mod _ {a b c d : Ending} {others chooses : Wanted} (other : Puts a others b)
       in_front ends chosen (λ _ _. some ((chosen.code ++ finish.code) ++ other.code))
         (ap some (append_assoc chosen.code finish.code other.code))
 
-mod _ (types : List Ty) (size : ℕ) where
+mod _ (shapes : Shapes) (types : List Ty) (size : ℕ) where
   abbrev Body_ : Body → Wanted
-  Body_ body = λ below targets. code_body natural types size below targets body
+  Body_ body = λ below targets. code_body shapes types size below targets body
 
   abbrev Statement_ : Statement → Wanted
-  Statement_ statement = λ below targets. code_statement natural types size below targets statement
+  Statement_ statement = λ below targets. code_statement shapes types size below targets statement
 
   pub puts_both : (first : Statement) (rest : Body) {a b c : Ending}
       → Puts a (Body_ rest) b
@@ -170,10 +170,10 @@ mod _ (types : List Ty) (size : ℕ) where
   puts_block body {a} {b} {c} {d} is_b it is_d = record {
     code = it.code;
     is_code =
-        ap (λ them. code_body natural types size a.count them body)
+        ap (λ them. code_body shapes types size a.count them body)
           (sym (reverse-append a.targets [ a.count ]))
-        ∙ sym (
-            ap (λ (e : Ending). code_body natural types size e.count (reverse e.targets) body) is_b)
+        ∙ sym
+            (ap (λ (e : Ending). code_body shapes types size e.count (reverse e.targets) body) is_b)
         ∙ it.is_code;
     is_new =
         ap (λ (e : Ending). joined e.pieces) is_d
@@ -197,15 +197,15 @@ mod _ (types : List Ty) (size : ℕ) where
   puts_loop body {a} {b} {count = count} is_b it is_length near all =
       let same : count ≡ length it.code = is_length ∙ passed it in
       let within : ltb (length it.code) (2 ^ 18) ≡ true = grind_qf only (near, same) in
-      let is_inside : code_body natural types size (suc a.count) (suc a.count ∷ reverse a.targets)
+      let is_inside : code_body shapes types size (suc a.count) (suc a.count ∷ reverse a.targets)
             body
           ≡ some it.code =
-        subst (λ n. code_body natural types size n (n ∷ reverse a.targets) body ≡ some it.code)
+        subst (λ n. code_body shapes types size n (n ∷ reverse a.targets) body ≡ some it.code)
           {x = a.count + 1} {y = suc a.count} omega
-          (ap (λ them. code_body natural types size (a.count + 1) them body)
+          (ap (λ them. code_body shapes types size (a.count + 1) them body)
               (sym (reverse-append a.targets [ a.count + 1 ]))
             ∙ sym (
-                ap (λ (e : Ending). code_body natural types size e.count (reverse e.targets) body)
+                ap (λ (e : Ending). code_body shapes types size e.count (reverse e.targets) body)
                   is_b)
             ∙ it.is_code) in
       wants (Statement_ (loop body)) all
@@ -215,7 +215,7 @@ mod _ (types : List Ty) (size : ℕ) where
       (condition : Operand) (on_true on_false : Body) {a b c d e : Ending}
       (other : Puts a (Body_ on_false) b) (finish : Puts b (λ below _. jump (below - a.count)) c)
       (chosen : Puts c (Body_ on_true) d) {test pass : List Instruction}
-      → load_operand (homes_of natural types) T0 condition ≡ some test
+      → load_operand types (homes_of shapes types) T0 condition ≡ some test
       → jump (d.count - b.count) ≡ some pass
       → Puts d (λ _ _. some (test ++ (Branch Bne T0 Zero 8 ∷ pass))) e
       → Puts a (Statement_ (Statement.cond condition on_true on_false)) e
@@ -233,9 +233,9 @@ mod _ (types : List Ty) (size : ℕ) where
 
   pub puts_switch :
       (source : Operand) (arms : Arms) (own : IntTy) {a b c : Ending} {test : List Instruction}
-      → operand_scalar natural types size source ≡ some (an_int own)
-      → load_operand (homes_of natural types) T0 source ≡ some test
-      → (rest : Puts a (λ below targets. code_arms natural types size own below targets arms) b)
+      → operand_scalar types source ≡ some (an_int own)
+      → load_operand types (homes_of shapes types) T0 source ≡ some test
+      → (rest : Puts a (λ below targets. code_arms shapes types size own below targets arms) b)
       → Puts b (λ _ _. some test) c
       → Puts a (Statement_ (switch source arms)) c
   puts_switch source arms own is is_test rest it =
@@ -244,16 +244,16 @@ mod _ (types : List Ty) (size : ℕ) where
           (ap (λ code. some (code ++ rest.code)) (some-same it.is_code)))
 
   pub puts_arm : (own : IntTy) (keys : List ℕ) (body : Body) (rest : Arms) {a b c d e : Ending}
-      → Puts a (λ below targets. code_arms natural types size own below targets rest) b
+      → Puts a (λ below targets. code_arms shapes types size own below targets rest) b
       → Puts b (λ below _. jump (below - a.count)) c
       → Puts c (Body_ body) d
       → Puts d (λ below _. code_tests own (below - b.count) keys) e
       → Puts a
-          (λ below targets. code_arms natural types size own below targets (arm keys body rest))
+          (λ below targets. code_arms shapes types size own below targets (arm keys body rest))
           e
   puts_arm own keys body rest {a} {b} {c} {d} other finish chosen tests =
       in_front (most other finish chosen) tests
-        (λ below targets. code_arms natural types size own below targets (arm keys body rest))
+        (λ below targets. code_arms shapes types size own below targets (arm keys body rest))
         (rw (other.is_code, finishes other finish chosen, chooses_so other finish chosen,
             subst (λ n. code_tests own n keys ≡ some tests.code) (passes other finish chosen)
               tests.is_code)

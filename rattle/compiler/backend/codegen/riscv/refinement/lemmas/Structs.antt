@@ -1,0 +1,557 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Structs in their homes: filling one from operands, and taking a field out of one. Each field here
+-- is a scalar that one load or store moves.
+
+from Prim use cc, grind_qf, omega, rw
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.riscv_assembler.specs.Instructions use Instruction, Load, Sp, Store, T0
+from Rattle.riscv_assembler.specs.Machine use Core, read, stored
+from Rattle.riscv_refinement.specs.Code use
+    IsStruct, Scalar, Shapes, bytes_of, code_fields, field_kind, has_code, has_zeros, load_home,
+    load_operand, moved_bytes, operand_scalar, scalar_of, struct_of, width_of
+from Rattle.riscv_refinement.specs.Lemmas.Bodies use
+    HoldsSource, IsLoaded, keeps, kept_of, loads_source
+from Rattle.riscv_refinement.specs.Lemmas.Contents use
+    Reads, decodes, encodes, has_size, layout_for, layout_is, moved_positive
+from Rattle.riscv_refinement.specs.Lemmas.Fields use
+    Fits, field_bytes, first_encoded, good_fields, taken_apart
+from Rattle.riscv_refinement.specs.Lemmas.Places use AreTyped
+from Rattle.riscv_refinement.specs.Lemmas.Runs use
+    HasHome, HasRest, HasRoom, InFrame, IsByte, Kept, Runs, loads_part, next_of, some_bytes,
+    stores_part, with_kept
+from Rattle.riscv_refinement.specs.Lemmas.Trees use is_a
+from Rattle.riscv_refinement.specs.Lemmas.Values use
+    AnyProvenance, CanCarry, HasPublic, HavePublic, IsA, carried, constant_word, is_bool, is_int,
+    is_ptr, public_of, type_of_scalar, typed
+from Rattle.riscv_refinement.specs.Lemmas.Words use word_of
+from RattleDenotation.Context use Context, has_type, type_layout
+from RattleDenotation.Expressions use Locals, read as value_of
+from RattleFunction.Processor use Image
+from RattleLanguage.Bytes use Bytes, in_range, overwrite, range
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Layout.Shapes use Field, encode_fields, field_range
+from RattleLanguage.Options use bind, is_some, only_if, traverse
+from RattleLanguage.Proofs.Layout use Covered, OfFields, layout_sound
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Local, Operand, Ty, constant, copy
+from RattleLanguage.Target use bits64, little_endian
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use
+    Byte, Provenance, Value, Values, aggregate, byte, from_values, next_value, no_provenance,
+    no_values, to_values, uninit
+from SailRV64.Bits use truncate
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+is_there : {A : Type 0} (found : Option A) → is_some found ≡ true → (a : A) × (found ≡ some a)
+is_there (some a) _ = (a, refl)
+is_there none never = absurd (cc only never)
+
+as_any : {Public : Provenance → Type 0} {kind : Scalar} {value : Value}
+    → IsA Public kind value
+    → IsA AnyProvenance kind value
+as_any (is_bool b) = is_bool b
+as_any (is_int n short is_in) = is_int n short is_in
+as_any (is_ptr pointer above less _) = is_ptr pointer above less tt
+
+is_byte : (it : Byte) (actual : ℕ) → Reads AnyProvenance it actual → IsByte it actual
+is_byte (byte _ _) _ is = is.0
+is_byte uninit _ _ = tt
+
+reads_byte : (it : Byte) (actual : ℕ) → IsByte it actual → Reads AnyProvenance it actual
+reads_byte (byte _ _) _ is = (is, tt)
+reads_byte uninit _ _ = tt
+
+pub value_public : {Public : Provenance → Type 0} (values : Values) (index : ℕ) (value : Value)
+    → HavePublic Public values
+    → get_elem? (from_values values) index ≡ some value
+    → HasPublic Public value
+value_public no_values _ value _ never = absurd (none-ne-some value never)
+value_public {Public} (next_value first _) zero value are is =
+    subst (HasPublic Public) (some-injective first value is) are.0
+value_public (next_value _ rest) (suc index) value are is = value_public rest index value are.1 is
+
+-- A second value takes the first one's place.
+kept_twice : (kept : ℕ → Option Kept) (local : ℕ) (one two : Kept)
+    → with_kept (with_kept kept local one) local two ≡ with_kept kept local two
+kept_twice kept local one two = λ i other. either other (eqb other local) i
+  where
+    either : (other : ℕ) (test : Bool)
+        → cond test (some two) (cond test (some one) (kept other))
+          ≡ cond test (some two) (kept other)
+    either _ true = refl
+    either _ false = refl
+
+-- What `struct_of` checked
+pub not_scalar : (shapes : Shapes) (ty : Ty) (id : ShapeId)
+    → struct_of shapes ty ≡ some id
+    → (scalar_of ty ≡ none) × (bytes_of shapes ty ≡ shapes.size id)
+not_scalar shapes ty id is =
+    let no_scalar =
+      by_kind (scalar_of ty)
+        (bind (shapes.shape ty) λ id.
+          only_if
+            (shapes.is_instance id
+              && eqb (shapes.variant_count id) 1
+              && not (is_some (shapes.tag_of_variant id 0)))
+            id)
+        is in
+    (no_scalar,
+      ap
+          (λ (found : Option Scalar). elim found as (λ _. ℕ) [
+            | some kind ↦ moved_bytes kind
+            | none ↦ elim (struct_of shapes ty) as (λ _. ℕ) [ some id ↦ shapes.size id | none ↦ 0 ]
+          ])
+          no_scalar
+        ∙ ap
+            (λ (found : Option ShapeId). elim found as (λ _. ℕ) [
+              | some id ↦ shapes.size id
+              | none ↦ 0
+            ])
+            is)
+  where
+    by_kind : (found : Option Scalar) (inner : Option ShapeId)
+        → elim found as (λ _. Option ShapeId) [ some _ ↦ none | none ↦ inner ] ≡ some id
+        → found ≡ none
+    by_kind (some _) _ never = absurd (none-ne-some id never)
+    by_kind none _ _ = refl
+
+pub struct_bytes :
+    (context : Context) (shapes : Shapes) (ty : Ty) (id : ShapeId)
+    (struct : IsStruct shapes context ty id) (value : Value)
+    → has_type context value ty ≡ true
+    → (its : Bytes) × (struct.layout.encode 0 value ≡ some its)
+struct_bytes context shapes ty id struct value right =
+    let is_layout : type_layout context ty ≡ some struct.layout =
+      ap (λ it. bind it (layout_of context.declarations)) struct.is_type ∙ struct.has_layout in
+    is_there (struct.layout.encode 0 value) (
+      ap (λ found. is_some (bind found λ (layout : Layout). layout.encode 0 value)) (sym is_layout)
+      ∙ right)
+
+nothing_left : (fields : List Field) (bytes : Bytes)
+    → encode_fields 0 fields no_values ≡ some bytes
+    → (λ _. uninit) ≡ bytes
+nothing_left [] bytes is = some-injective {A = Bytes} (λ _. uninit) bytes is
+nothing_left (_ ∷ _) bytes never = absurd (none-ne-some bytes never)
+
+mod _ (context : Context) (is_little : context.declarations.target.endianness ≡ little_endian)
+    (has_words : context.declarations.target.pointer_size ≡ bits64) {Public : Provenance → Type 0}
+    (none_is : Public no_provenance) (types : List Ty) where
+  operand_is : (locals : Locals) (source : Operand) (kind : Scalar) (value : Value)
+      → AreTyped Public context types locals
+      → operand_scalar types source ≡ some kind
+      → has_code (some kind) ≡ true
+      → value_of context locals source ≡ some value
+      → IsA Public kind value × CanCarry kind
+  operand_is locals (copy local) kind value are is_kind has is =
+      let (ty, is_ty, right, is_public) = are local value is in
+      let (is_type, can) =
+        carried context has_words ty kind (ap (λ it. bind it scalar_of) (sym is_ty) ∙ is_kind)
+          has in
+      (typed context has_words kind ty value is_type can right is_public, can)
+  operand_is _ (constant ty bits) kind value _ is_kind has is =
+      let (is_type, can) = carried context has_words ty kind is_kind has in
+      ((constant_word context has_words none_is kind ty bits value is_type can is).0, can)
+
+  mod _ {image : Image} {over : ℕ}
+      {is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47}
+      {Goal : ℕ → Core → Type 0} {start : Core} {homes : List ℕ} {size low top : ℕ}
+      (room : HasRoom homes size low top) (locals : Locals)
+      (are : AreTyped Public context types locals) where
+    abbrev Goes : ℕ → Core → Type 0
+    Goes = Runs image (range low (top - low)) Goal
+
+    abbrev pub Frame : (ℕ → Option Kept) → Core → Type 0
+    Frame = InFrame homes start low top
+
+    mod _ (shapes : Shapes) (target : Local) (home : ℕ)
+        (is_home : get_elem? homes target ≡ some home)
+        (no_word : bind (get_elem? types target) scalar_of ≡ none) (count : ℕ)
+        (offset : ℕ → Option ℕ) where
+      -- The target has these bytes, whatever it had.
+      abbrev pub Filled : Bytes → ℕ → Option Kept
+      Filled bytes = with_kept (keeps context.declarations locals) target (some_bytes count bytes)
+
+      -- No operand is the target, which is no scalar.
+      holds : (source : Operand) (code : List Instruction) (bytes : Bytes)
+          → load_operand types homes T0 source ≡ some code
+          → HoldsSource context.declarations (Filled bytes) locals source
+      holds (constant _ _) _ _ _ = tt
+      holds (copy local) code bytes is_code = λ value is. by_test value is (eqb local target) refl
+        where
+          is_word : has_code (bind (get_elem? types local) scalar_of) ≡ true
+          is_word =
+              let (home, _, made) =
+                bind_found (get_elem? homes local)
+                  (λ home.
+                    only_if (has_code (operand_scalar types (copy local))) [ load_home T0 home ])
+                  is_code in
+              (only_if_found (has_code (operand_scalar types (copy local))) [ load_home T0 home ]
+                made).0
+
+          by_test : (value : Value)
+              → locals local ≡ some value
+              → (test : Bool) → eqb local target ≡ test
+              → cond test (some (some_bytes count bytes)) (keeps context.declarations locals local)
+                ≡ kept_of context.declarations value
+          by_test _ _ true same =
+              let itself : local ≡ target = grind_qf only same in
+              let never : false ≡ true =
+                sym (ap has_code (ap (λ it. bind (get_elem? types it) scalar_of) itself ∙ no_word))
+                ∙ is_word in
+              absurd (cc only never)
+          by_test _ is false _ = ap (λ it. bind it (kept_of context.declarations)) is
+
+      -- Loads an operand and stores it in its field.
+      fills_one :
+          (source : Operand) (field : Field) (value : Value) (at : ℕ) (kind : Scalar)
+          (first tail bytes : Bytes) (load rest : List Instruction) {here : ℕ} {s : Core}
+          → Fits context.declarations field.layout
+          → ((i : ℕ) → in_range (field_range field) i ≡ true → i < count)
+          → field.offset ≡ at
+          → value_of context locals source ≡ some value
+          → operand_scalar types source ≡ some kind
+          → has_code (some kind) && eqb (at % moved_bytes kind) 0 ≡ true
+          → field.layout.encode (0 / 256 ^ field.offset) value ≡ some first
+          → overwrite (field_range field) first tail ≡ bytes
+          → load_operand types homes T0 source ≡ some load
+          → HasRest image over here (load ++ (Store (width_of kind) T0 Sp (home + at) ∷ rest))
+          → Frame (Filled tail) s
+          → ((there : ℕ) (after : Core)
+              → HasRest image over there rest
+              → Frame (Filled bytes) after
+              → Goes there after)
+          → Goes here s
+      fills_one source field value at kind first tail bytes load rest {here} {s} fit inside
+            is_offset is_value is_kind passes is_first joined is_load has frame next =
+          by_source (
+            loads_source context has_words none_is {is_low = is_low} {Goal = Goal} room T0 source
+              locals load refl
+              (λ local value is is_word.
+                let (ty, is_ty, right, is_public) = are local value is in
+                let (kind, _, it) =
+                  is_a context has_words ty value
+                    (ap (λ it. has_code (bind it scalar_of)) (sym is_ty) ∙ is_word) right
+                    is_public in
+                (kind, it))
+              (holds source load tail is_load) is_load)
+        where
+          has_kind : IsA Public kind value × CanCarry kind
+          has_kind = operand_is locals source kind value are is_kind (grind_qf only passes) is_value
+
+          fits :
+              (field.layout.size ≡ (layout_for context.declarations kind).size)
+              × ((layout_for context.declarations kind).encode 0 value ≡ some first)
+          fits = fit (0 / 256 ^ field.offset) kind value first (as_any has_kind.0) is_first
+
+          is_size : field.layout.size ≡ moved_bytes kind
+          is_size = fits.0 ∙ has_size context.declarations kind has_words has_kind.1
+
+          ends_inside : at + moved_bytes kind < count + 1
+          ends_inside =
+              let positive = moved_positive kind in
+              let last =
+                inside (field.offset + (moved_bytes kind - 1))
+                  (grind_qf only (is_size, positive)) in
+              omega only (last, is_offset, positive)
+
+          together :
+              with_kept
+                (Filled tail)
+                target
+                (some_bytes count (overwrite (range at (moved_bytes kind)) first tail))
+              ≡ Filled bytes
+          together =
+              kept_twice (keeps context.declarations locals) target (some_bytes count tail)
+                (some_bytes count (overwrite (range at (moved_bytes kind)) first tail))
+              ∙ ap Filled (
+                  ap₂ (λ start size. overwrite (range start size) first tail) (sym is_offset)
+                    (sym is_size)
+                  ∙ joined)
+
+          itself : Filled tail target ≡ some (some_bytes count tail)
+          itself =
+              let same : eqb target target ≡ true = grind_qf in
+              ap
+                (λ test.
+                  cond test (some (some_bytes count tail))
+                    (keeps context.declarations locals target))
+                same
+
+          by_source :
+              (value_of context locals source ≡ none)
+                ⊎ IsLoaded context has_words {Public = Public} none_is {image = image} {over = over}
+                    {is_low = is_low} {Goal = Goal} {start = start} {low = low} {top = top} room T0
+                    (Filled tail)
+                    load
+                    (value_of context locals source)
+              → Goes here s
+          by_source (inl undefined) = absurd (none-ne-some value (sym undefined ∙ is_value))
+          by_source (inr it) =
+              it.loads (Store (width_of kind) T0 Sp (home + at) ∷ rest) here s has frame
+                λ there loaded has_store still in_t0 _.
+                  stores_part {is_low = is_low} {Goal = Goal} room T0 (width_of kind) target home at
+                    count tail first is_home itself (omega only ends_inside) (grind_qf only passes)
+                    (moved_positive kind)
+                    (λ i less. is_byte (first i) _ (
+                      subst
+                        (λ word. Reads AnyProvenance (first i) (
+                          stored (moved_bytes kind) (low + (home + at))
+                            (truncate (moved_bytes kind * 8) word) loaded.bytes
+                            (low + (home + at) + i)))
+                        (ap word_of (some-injective value it.value (sym is_value ∙ it.is_found))
+                          ∙ sym in_t0)
+                        (encodes context.declarations is_little has_words AnyProvenance tt kind kind
+                          value first (low + (home + at)) loaded.bytes has_kind.1
+                          (as_any has_kind.0) fits.1 i less)))
+                    has_store still
+                    λ after more kept.
+                      next (there + 4) after more (subst (λ them. Frame them after) together kept)
+
+      pub fills :
+          (sources : List Operand) (index : ℕ) (fields : List Field) (values : List Value)
+          (bytes : Bytes) (code rest : List Instruction) {here : ℕ} {s : Core}
+          → ((i at : ℕ) (field : Field)
+              → get_elem? fields i ≡ some field
+              → offset (index + i) ≡ some at
+              → field.offset ≡ at)
+          → OfFields (Fits context.declarations) fields
+          → ((i : ℕ) → Covered context.declarations.target fields i → i < count)
+          → traverse (value_of context locals) sources ≡ some values
+          → encode_fields 0 fields (to_values values) ≡ some bytes
+          → code_fields shapes types homes home offset index sources ≡ some code
+          → HasRest image over here (code ++ rest)
+          → Frame (Filled λ _. uninit) s
+          → ((there : ℕ) (after : Core)
+              → HasRest image over there rest
+              → Frame (Filled bytes) after
+              → Goes there after)
+          → Goes here s
+      fills [] _ fields values bytes code rest {here} {s} _ _ _ are_values encodes is_code has frame
+            next =
+          let none_left = nothing_left fields bytes (
+            ap (λ them. encode_fields 0 fields (to_values them))
+              (some-injective {A = List Value} [] values are_values)
+            ∙ encodes) in
+          next here s
+            (subst (λ them. HasRest image over here (them ++ rest))
+              (sym (some-injective {A = List Instruction} [] code is_code)) has)
+            (subst (λ them. Frame (Filled them) s) none_left frame)
+      fills (source ∷ sources) index [] values bytes _ _ _ _ _ are_values encodes _ _ _ _ =
+          let (value, _, more) = bind_found (value_of context locals source) _ are_values in
+          let (others, _, last) =
+            bind_found (traverse (value_of context locals) sources)
+              (λ others. some (value ∷ others)) more in
+          absurd (
+            none-ne-some bytes (
+              ap (λ them. encode_fields 0 [] (to_values them))
+                (some-injective (value ∷ others) values last)
+              ∙ encodes))
+      fills (source ∷ sources) index (field ∷ fields) values bytes code rest {here} {s} offsets each
+            inside are_values encodes is_code has frame next =
+          let (value, is_value, more) = bind_found (value_of context locals source) _ are_values in
+          let (others, are_others, end) =
+            bind_found (traverse (value_of context locals) sources)
+              (λ others. some (value ∷ others)) more in
+          let (first, tail, is_first, is_tail, joined) =
+            first_encoded context.declarations 0 field fields value (to_values others) bytes (
+              ap (λ them. encode_fields 0 (field ∷ fields) (to_values them))
+                (some-injective (value ∷ others) values end)
+              ∙ encodes) in
+          let (later, is_later, a) =
+            bind_found (code_fields shapes types homes home offset (index + 1) sources) _ is_code in
+          let (at, is_at, b) = bind_found (offset index) _ a in
+          let (kind, is_kind, c) =
+            bind_found (field_kind shapes types homes at (operand_scalar types source)) _ b in
+          let (load, is_load, last) =
+            bind_found (load_operand types homes T0 source)
+              (λ first. some (later ++ (first ++ [ Store (width_of kind) T0 Sp (home + at) ]))) c in
+          let (own, is_own, d) =
+            bind_found (operand_scalar types source)
+              (λ kind. only_if (has_code (some kind) && eqb (at % moved_bytes kind) 0) kind)
+              is_kind in
+          let (passes, same_kind) =
+            only_if_found (has_code (some own) && eqb (at % moved_bytes own) 0) own d in
+          let store = Store (width_of kind) T0 Sp (home + at) in
+          fills sources (index + 1) fields others tail later (load ++ (store ∷ rest))
+            (λ i at field is is_at.
+              offsets (suc i) at field is
+                (ap offset {x = index + suc i} {y = index + 1 + i} omega ∙ is_at))
+            each.1 (λ i covered. inside i (inr covered)) are_others is_tail is_later
+            (subst (λ them. HasRest image over here them)
+              (ap (λ them. them ++ rest)
+                  (sym (some-injective (later ++ (load ++ [ store ])) code last))
+                ∙ append_assoc later (load ++ [ store ]) rest
+                ∙ ap (λ them. later ++ them) (append_assoc load [ store ] rest))
+              has)
+            frame
+            λ there now has_load filled.
+              fills_one source field value at kind first tail bytes load rest each.0
+                (λ i within. inside i (inl within))
+                (offsets 0 at field refl (ap offset {x = index + 0} {y = index} omega ∙ is_at))
+                is_value (is_own ∙ ap some same_kind)
+                (subst (λ kind. has_code (some kind) && eqb (at % moved_bytes kind) 0 ≡ true)
+                  same_kind passes)
+                is_first joined is_load has_load filled next
+
+      -- The fields' values are as public as the operands were.
+      pub all_public :
+          (sources : List Operand) (index : ℕ) (values : List Value) (code : List Instruction)
+          → traverse (value_of context locals) sources ≡ some values
+          → code_fields shapes types homes home offset index sources ≡ some code
+          → HavePublic Public (to_values values)
+      all_public [] _ values _ are_values _ =
+          subst (λ them. HavePublic Public (to_values them))
+            (some-injective {A = List Value} [] values are_values) tt
+      all_public (source ∷ sources) index values code are_values is_code =
+          let (value, is_value, more) = bind_found (value_of context locals source) _ are_values in
+          let (others, are_others, end) =
+            bind_found (traverse (value_of context locals) sources)
+              (λ others. some (value ∷ others)) more in
+          let (later, is_later, a) =
+            bind_found (code_fields shapes types homes home offset (index + 1) sources) _ is_code in
+          let (at, _, b) = bind_found (offset index) _ a in
+          let (kind, is_kind, _) =
+            bind_found (field_kind shapes types homes at (operand_scalar types source)) _ b in
+          let (own, is_own, d) =
+            bind_found (operand_scalar types source)
+              (λ kind. only_if (has_code (some kind) && eqb (at % moved_bytes kind) 0) kind)
+              is_kind in
+          let (passes, _) =
+            only_if_found (has_code (some own) && eqb (at % moved_bytes own) 0) own d in
+          subst (λ them. HavePublic Public (to_values them))
+            (some-injective (value ∷ others) values end)
+            (public_of
+                (operand_is locals source own value are is_own (grind_qf only passes) is_value).0,
+              all_public sources (index + 1) others later are_others is_later)
+
+      -- Before the first field, nothing is known of the target's bytes.
+      pub emptied : {s : Core}
+          → home + count ≤ next_of homes size target
+          → Frame (keeps context.declarations locals) s
+          → Frame (Filled λ _. uninit) s
+      emptied {s} fits frame = record {
+        has_sp = frame.has_sp;
+        has_homes = λ local it is. either local it (eqb local target) refl is;
+        keeps_bytes = frame.keeps_bytes;
+        keeps_registers = frame.keeps_registers;
+        are_bytes = frame.are_bytes;
+      }
+        where
+          either : (local : ℕ) (it : Kept) (test : Bool)
+              → eqb local target ≡ test
+              → cond test
+                  (some (some_bytes count λ _. uninit))
+                  (keeps context.declarations locals local)
+                ≡ some it
+              → HasHome homes low top local it s.bytes
+          either local it false _ is = frame.has_homes local it is
+          either local it true same is =
+              let itself : local ≡ target = grind_qf only same in
+              let long : top - low ≡ size = omega only room.is_size in
+              subst (λ it. HasHome homes low top local it s.bytes)
+                (some-injective (some_bytes count λ _. uninit) it is)
+                (record {
+                  home = home;
+                  is_home = ap (get_elem? homes) {x = local} {y = target} itself ∙ is_home;
+                  fits = rw (itself, long) fits;
+                  is_there = λ _ _. tt;
+                })
+
+    -- Takes a field out of a local.
+    pub takes :
+        (shapes : Shapes) (source : Local) (ty : Ty) (id : ShapeId) (own : Concrete)
+        (values : Values) (value : Value) (kind : Scalar) (from at index : ℕ)
+        (rest : List Instruction) {here : ℕ} {s : Core}
+        → IsStruct shapes context ty id
+        → get_elem? types source ≡ some ty
+        → locals source ≡ some (aggregate own 0 values)
+        → get_elem? (from_values values) index ≡ some value
+        → get_elem? homes source ≡ some from
+        → shapes.offset id 0 index ≡ some at
+        → CanCarry kind
+        → at % moved_bytes kind ≡ 0
+        → IsA Public kind value
+        → HasRest image over here (Load T0 (has_zeros kind) (width_of kind) Sp (from + at) ∷ rest)
+        → Frame (keeps context.declarations locals) s
+        → ((after : Core)
+            → HasRest image over (here + 4) rest
+            → Frame (keeps context.declarations locals) after
+            → read T0 after ≡ word_of value
+            → Goes (here + 4) after)
+        → Goes here s
+    takes shapes source ty id own values value kind from at index rest {here} {s} struct is_ty
+          is_value is_field is_from is_at can aligned is has frame next =
+        let (other, is_other, right, _) = are source (aggregate own 0 values) is_value in
+        let (its, encoded) = struct_bytes context shapes ty id struct (aggregate own 0 values) (
+          subst (λ ty. has_type context (aggregate own 0 values) ty ≡ true)
+            (some-injective other ty (sym is_other ∙ is_ty)) right) in
+        let apart =
+          taken_apart context.declarations own struct.own struct.layout struct.shape 0 0 values its
+            struct.has_layout struct.has_shape struct.no_tag encoded in
+        let (clear, inside, each) =
+          good_fields context.declarations struct.own struct.shape 0 apart.fields struct.has_shape
+            apart.has_fields in
+        let part =
+          field_bytes context.declarations 0 apart.fields values its index value clear each
+            apart.encodes is_field in
+        let is_offset : part.field.offset ≡ at =
+          struct.offsets apart.fields index part.field at apart.has_fields part.has_field is_at in
+        let (same_size, plain) =
+          part.fits (0 / 256 ^ part.field.offset) kind value part.own (as_any is) part.encodes in
+        let is_size : part.field.layout.size ≡ moved_bytes kind =
+          same_size ∙ has_size context.declarations kind has_words can in
+        let kept : keeps context.declarations locals source
+            ≡ some (some_bytes struct.layout.size its) =
+          ap (λ it. bind it (kept_of context.declarations)) is_value
+          ∙ ap
+              (λ found. bind found λ (layout : Layout).
+                bind (layout.encode 0 (aggregate own 0 values))
+                  λ its. some (some_bytes layout.size its))
+              (ap (layout_of context.declarations) apart.is_own ∙ struct.has_layout)
+          ∙ ap (λ found. bind found λ its. some (some_bytes struct.layout.size its)) encoded in
+        let held = frame.has_homes source (some_bytes struct.layout.size its) kept in
+        let same_home : held.home ≡ from =
+          some-injective held.home from (sym held.is_home ∙ is_from) in
+        let positive = moved_positive kind in
+        let last =
+          inside (part.field.offset + (moved_bytes kind - 1))
+            (part.covers (moved_bytes kind - 1) (omega only (is_size, positive))) in
+        let long : top - low ≡ size = omega only room.is_size in
+        let fits : held.home + struct.layout.size ≤ next_of homes size source =
+          subst (λ size. held.home + struct.layout.size ≤ next_of homes size source) long
+            held.fits in
+        let same_whole = apart.has_size in
+        let address = low + (from + at) in
+        let within : (i : ℕ) → i < moved_bytes kind → part.field.offset + i < struct.layout.size =
+          λ i less.
+            let covered =
+              inside (part.field.offset + i) (part.covers i (omega only (less, is_size))) in
+            omega only (covered, same_whole) in
+        let stands = λ (i : ℕ) (less : i < moved_bytes kind).
+          reads_byte (part.own i) (s.bytes (address + i)) (
+            subst (λ it. IsByte it (s.bytes (address + i)))
+              (part.is_part i (omega only (less, is_size)))
+              (subst (λ a. IsByte (its (part.field.offset + i)) (s.bytes a))
+                {x = low + held.home + (part.field.offset + i)} {y = address + i}
+                (omega only (same_home, is_offset))
+                (held.is_there (part.field.offset + i) (within i less)))) in
+        let sound =
+          layout_sound context.declarations (type_of_scalar kind)
+            (layout_for context.declarations kind) (layout_is context.declarations kind can) in
+        let decoded = (sound.round_trip value 0 part.own part.own plain λ _ _. refl).0 in
+        loads_part {is_low = is_low} {Goal = Goal} room T0 (has_zeros kind) (width_of kind) source
+          from at (word_of value) refl is_from
+          (omega only (fits, same_home, last, is_offset, same_whole, positive)) aligned positive
+          (decodes context.declarations is_little has_words AnyProvenance tt kind part.own value
+            address s.bytes can frame.are_bytes stands decoded).1
+          has frame next

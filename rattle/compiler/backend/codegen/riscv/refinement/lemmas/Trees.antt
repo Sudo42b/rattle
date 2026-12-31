@@ -4,15 +4,17 @@
 -- The tree of a covered function, after it has reserved its frame: it faults, or it runs its body
 -- with well-typed arguments in its first locals.
 
-from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
-from Rattle.riscv_refinement.specs.Code use Scalar, has_code, scalar_of
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.riscv_refinement.specs.Code use
+    AreSound, Scalar, Shapes, has_code, has_place, scalar_of, struct_of
 from Rattle.riscv_refinement.specs.Lemmas.Bodies use AreKnown
 from Rattle.riscv_refinement.specs.Lemmas.Values use
     CanCarry, HasPublic, IsA, carried, type_of_scalar, typed
 from RattleDenotation.Context use Context, concrete, has_type, have_types, type_layout
 from RattleDenotation.Denotation use
-    aborting, can_start, check_result, context_of, denotation, goes_on, or_fault, prologue,
-    returned_value, returning, run_body, run_function
+    aborting, can_start, check_result, context_of, denotation, goes_on, or_fault, returned_value,
+    run_body, run_function
 from RattleDenotation.Expressions use holds_of
 from RattleDenotation.Operations use Call, Op
 from RattleLanguage.Layout use layout_of
@@ -24,11 +26,11 @@ from RattleLanguage.Types use
 from RattleLanguage.Value use Provenance, Value
 from RattleTrees.Node use fault, ◌⊕◌
 from RattleTrees.Proofs.Tree use fault-bind, pure-bind
-from RattleTrees.Tree use Tree, node, pure, ◌>>=◌
+from RattleTrees.Tree use Tree, node, ◌>>=◌
 from native.Bool use eqb
 from native.List use get_elem?, length
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
-from std.List use List, [], ◌∷◌
+from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, none, none-ne-some, some, some-injective
 from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
@@ -44,6 +46,15 @@ eq_of_same_type a b = by_decision (compare_concrete a b)
 
 abbrev pub HaveCode : List Ty → Type 0
 HaveCode types = all (λ ty. has_code (scalar_of ty)) types ≡ true
+
+all_places : (shapes : Shapes) (parameters variables : List Ty)
+    → HaveCode parameters
+    → all (has_place shapes) variables ≡ true
+    → all (has_place shapes) (parameters ++ variables) ≡ true
+all_places _ [] _ _ places = places
+all_places shapes (ty ∷ rest) variables have places =
+    let more = all_places shapes rest variables (grind_qf only have) places in
+    grind_qf only (have, more)
 
 -- The scalar of a type that has code
 pub scalar_for : (ty : Ty)
@@ -85,12 +96,30 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       by_kind (Scalar.a_pointer true) _ = refl
       by_kind (Scalar.a_float _) never = absurd (cc only never)
 
-  have_layouts :
-      (types : List Ty) → HaveCode types → all (λ ty. is_some (type_layout context ty)) types ≡ true
-  have_layouts [] _ = refl
-  have_layouts (ty ∷ rest) have =
-      let here = has_layout ty (grind_qf only have) in
-      let others = have_layouts rest (grind_qf only have) in grind_qf only (here, others)
+  mod _ (shapes : Shapes) (sound : AreSound shapes context) where
+    place_has_layout :
+        (ty : Ty) → has_place shapes ty ≡ true → is_some (type_layout context ty) ≡ true
+    place_has_layout ty has = by_code (has_code (scalar_of ty)) (struct_of shapes ty) refl refl has
+      where
+        by_code : (test : Bool) (found : Option ShapeId)
+            → has_code (scalar_of ty) ≡ test
+            → struct_of shapes ty ≡ found
+            → test || is_some found ≡ true
+            → is_some (type_layout context ty) ≡ true
+        by_code true _ code _ _ = has_layout ty code
+        by_code false (some id) _ is _ =
+            let it = sound.structs ty id is in
+            ap is_some
+              (ap (λ found. bind found (layout_of context.declarations)) it.is_type ∙ it.has_layout)
+        by_code false none _ _ never = absurd (cc only never)
+
+    have_layouts : (types : List Ty)
+        → all (has_place shapes) types ≡ true
+        → all (λ ty. is_some (type_layout context ty)) types ≡ true
+    have_layouts [] _ = refl
+    have_layouts (ty ∷ rest) have =
+        let here = place_has_layout ty (grind_qf only have) in
+        let others = have_layouts rest (grind_qf only have) in grind_qf only (here, others)
 
   -- Each argument is of its parameter's type.
   pub known_arguments : {Public : Provenance → Type 0} (arguments : List Value) (types : List Ty)
@@ -129,6 +158,10 @@ own_context declarations generics = record {
 abbrev pub HaveValues : Declarations → Generics → Type 0
 HaveValues declarations generics = all is_some (own_environment declarations generics) ≡ true
 
+-- Each term could be looked up, so a call gets past them.
+abbrev pub Starts : Declarations → Generics → Type 0
+Starts declarations generics = is_some (instantiate declarations generics []) ≡ true
+
 -- What is left of `denotation` once the frame is there
 abbrev pub entered :
     Declarations → Function → List Concrete → List Value → Concrete → Tree (Op ⊕ Call) Value
@@ -141,7 +174,9 @@ entered declarations f generic_args arguments result =
 mod _ (declarations : Declarations) (has_words : declarations.target.pointer_size ≡ bits64)
     (f : Function) (is_plain : f.generics.parameter_count ≡ 0)
     (have_values : HaveValues declarations f.generics)
-    (has_result : has_code (scalar_of f.result) ≡ true) (have : HaveCode (local_types f)) where
+    (has_result : has_code (scalar_of f.result) ≡ true) (shapes : Shapes)
+    (sound : Starts declarations f.generics → AreSound shapes (own_context declarations f.generics))
+    (have : HaveCode f.parameters) (places : all (has_place shapes) f.variables ≡ true) where
   abbrev context : Context
   context = own_context declarations f.generics
 
@@ -152,20 +187,26 @@ mod _ (declarations : Declarations) (has_words : declarations.target.pointer_siz
   pub record IsEntered (generic_args : List Concrete) (arguments : List Value) (result : Concrete)
       : Type 0 where
     pub has_none : generic_args ≡ []
+    pub starts : Starts declarations f.generics
     pub are_typed : have_types context arguments f.parameters ≡ true
     pub kind : Scalar
     pub can : CanCarry kind
     pub is_result : result ≡ type_of_scalar kind
     pub is_tree : entered declarations f generic_args arguments result ≡ body_tree arguments
 
-  starts : can_start context f ≡ true
-  starts =
+  abbrev HasNone : List Concrete → Type 0
+  HasNone generic_args = (generic_args ≡ []) × Starts declarations f.generics
+
+  can_go : Starts declarations f.generics → can_start context f ≡ true
+  can_go starts =
       let here = has_layout context has_words f.result has_result in
-      let others = have_layouts context has_words (local_types f) have in
+      let others =
+        have_layouts context has_words shapes (sound starts) (local_types f)
+          (all_places shapes f.parameters f.variables have places) in
       grind_qf only (have_values, here, others)
 
   no_context : (generic_args : List Concrete)
-      → (generic_args ≡ []) × (context_of declarations f generic_args ≡ some context)
+      → HasNone generic_args × (context_of declarations f generic_args ≡ some context)
         ⊎ (context_of declarations f generic_args ≡ none)
   no_context [] = by_values (instantiate declarations f.generics []) refl
     where
@@ -174,9 +215,9 @@ mod _ (declarations : Declarations) (has_words : declarations.target.pointer_siz
 
       by_values : (found : Option Environment)
           → instantiate declarations f.generics [] ≡ found
-          → (◌≡◌ {A = List Concrete} [] []) × (context_of declarations f [] ≡ some context)
+          → HasNone [] × (context_of declarations f [] ≡ some context)
             ⊎ (context_of declarations f [] ≡ none)
-      by_values (some environment) is = inl (refl,
+      by_values (some environment) is = inl ((refl, ap is_some is),
           ap (λ it. bind it λ environment. some (with_values environment)) is
             ∙ ap
                 (λ (it : Option Environment).
@@ -210,7 +251,7 @@ mod _ (declarations : Declarations) (has_words : declarations.target.pointer_siz
 
       by_types : (kind : Scalar) (test : Bool)
           → CanCarry kind
-          → generic_args ≡ []
+          → HasNone generic_args
           → result ≡ type_of_scalar kind
           → entered declarations f generic_args arguments result ≡ run_function context f arguments
           → have_types context arguments f.parameters ≡ test
@@ -220,7 +261,8 @@ mod _ (declarations : Declarations) (has_words : declarations.target.pointer_siz
           ∙ ap (λ t. or_fault (only_if t (get_elem? arguments)) >>= with_locals) wrong
           ∙ fault-bind with_locals)
       by_types kind true can has_none is_result goes right = inr (record {
-        has_none = has_none;
+        has_none = has_none.0;
+        starts = has_none.1;
         are_typed = right;
         kind = kind;
         can = can;
@@ -236,7 +278,7 @@ mod _ (declarations : Declarations) (has_words : declarations.target.pointer_siz
 
       by_result : (kind : Scalar) (test : Bool)
           → CanCarry kind
-          → generic_args ≡ []
+          → HasNone generic_args
           → concrete context f.result ≡ some (type_of_scalar kind)
           → entered declarations f generic_args arguments result
             ≡ (or_fault (check_result context f result) >>= onward)
@@ -264,7 +306,7 @@ mod _ (declarations : Declarations) (has_words : declarations.target.pointer_siz
                 (checked true same ∙ pure-bind tt onward) refl
 
       by_context :
-          (generic_args ≡ []) × (context_of declarations f generic_args ≡ some context)
+          HasNone generic_args × (context_of declarations f generic_args ≡ some context)
             ⊎ (context_of declarations f generic_args ≡ none)
           → Result
       by_context (inr missing) =
@@ -285,5 +327,5 @@ mod _ (declarations : Declarations) (has_words : declarations.target.pointer_siz
                               && have_types context arguments f.parameters))
                       (or_fault (check_result context f result) >>= onward)
                       (aborting type_overflow))
-                  starts)
+                  (can_go has_none.1))
             refl

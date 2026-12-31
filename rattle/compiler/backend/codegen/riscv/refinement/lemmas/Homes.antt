@@ -5,7 +5,7 @@
 
 from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
 from Rattle.riscv_refinement.specs.Code use
-    Shapes, end_from, frame_size, home_bytes, homes_from, homes_of
+    Shapes, bytes_of, end_from, frame_size, home_bytes, homes_from, homes_of
 from Rattle.riscv_refinement.specs.Lemmas.Runs use AreHomes, next_of
 from RattleLanguage.Syntax use Ty
 from native.Bool use leb
@@ -13,7 +13,7 @@ from native.List use get_elem?, get_or, length
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], map, ◌∷◌
 from std.Option use none-ne-some, some, some-injective
-from std.Path use refl, ◌≡◌
+from std.Path use ap, refl, subst, ◌≡◌
 
 is_room : (bytes : ℕ) → (home_bytes bytes % 8 ≡ 0) × (8 ≤ home_bytes bytes)
 is_room bytes = by_test (leb bytes 8) refl
@@ -88,7 +88,7 @@ are_apart at size (bytes ∷ rest) is_word enough (suc local) (suc other) home t
 pub are_homes :
     (shapes : Shapes) (types : List Ty) → AreHomes (homes_of shapes types) (frame_size shapes types)
 are_homes shapes types =
-    let sizes = map shapes.bytes types in
+    let sizes = map (bytes_of shapes) types in
     let enough : end_from 0 sizes ≤ frame_size shapes types = omega in
     record {
       each = λ local home is.
@@ -97,6 +97,38 @@ are_homes shapes types =
       apart = are_apart 0 (frame_size shapes types) sizes refl enough;
     }
 
+-- A home has all the room that its local's type needs.
+pub has_room : (shapes : Shapes) (types : List Ty) (local home : ℕ) (ty : Ty)
+    → get_elem? types local ≡ some ty
+    → get_elem? (homes_of shapes types) local ≡ some home
+    → home + bytes_of shapes ty ≤ next_of (homes_of shapes types) (frame_size shapes types) local
+has_room shapes types local home ty is_type is_home =
+    let sizes = map (bytes_of shapes) types in
+    let enough : end_from 0 sizes ≤ frame_size shapes types = omega in
+    let it = within 0 (frame_size shapes types) sizes refl enough local home is_home in
+    let same : get_or sizes local 0 ≡ bytes_of shapes ty = at types local is_type in
+    let enough : home + home_bytes (bytes_of shapes ty)
+        ≤ next_of (homes_of shapes types) (frame_size shapes types) local =
+      subst
+        (λ bytes.
+          home + home_bytes bytes ≤ next_of (homes_of shapes types) (frame_size shapes types) local)
+        same it.has_room in
+    omega only (enough, holds (bytes_of shapes ty))
+  where
+    holds : (bytes : ℕ) → bytes ≤ home_bytes bytes
+    holds bytes = by_test (leb bytes 8) refl
+      where
+        by_test : (test : Bool) → leb bytes 8 ≡ test → bytes ≤ cond test 8 ((bytes + 7) / 8 * 8)
+        by_test true small = grind_qf only small
+        by_test false _ = omega
+
+    at : (types : List Ty) (local : ℕ)
+        → get_elem? types local ≡ some ty
+        → get_or (map (bytes_of shapes) types) local 0 ≡ bytes_of shapes ty
+    at [] _ never = absurd (none-ne-some ty never)
+    at (first ∷ _) zero is = ap (bytes_of shapes) (some-injective first ty is)
+    at (_ ∷ rest) (suc local) is = at rest local is
+
 pub has_home : (shapes : Shapes) (types : List Ty) (local : ℕ)
     → local < length types
     → (home : ℕ) × (get_elem? (homes_of shapes types) local ≡ some home)
@@ -104,8 +136,8 @@ has_home shapes types = from 0 types
   where
     from : (at : ℕ) (types : List Ty) (local : ℕ)
         → local < length types
-        → (home : ℕ) × (get_elem? (homes_from at (map shapes.bytes types)) local ≡ some home)
+        → (home : ℕ) × (get_elem? (homes_from at (map (bytes_of shapes) types)) local ≡ some home)
     from _ [] _ never = absurd (omega only never)
     from at (_ ∷ _) zero _ = (at, refl)
     from at (ty ∷ rest) (suc local) less =
-        from (at + home_bytes (shapes.bytes ty)) rest local (omega only less)
+        from (at + home_bytes (bytes_of shapes ty)) rest local (omega only less)

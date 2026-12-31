@@ -2,4 +2,6 @@ pub mod Correct
 pub mod Emits
 pub mod Frames
 pub mod Puts
+pub mod Shapes
+pub mod Structs
 pub mod Unread

@@ -1,32 +1,36 @@
 -- What the bytes of a whole function are.
 
 from Rattle.base.specs.Text use Bytes
+from Rattle.layout.specs.Soundness use Answers
 from Rattle.riscv_backend.specs.Emits use Emits
-from Rattle.riscv_refinement.specs.Code use Nest, Plan, code_of, natural
+from Rattle.riscv_backend.specs.Shapes use shapes_from
+from Rattle.riscv_refinement.specs.Code use Nest, Plan, code_of
 from RattleLanguage.Syntax use
     Arms, Body, Function, Statement, arm, assign, block, load, loop, otherwise, skip, store, switch,
     ◌⨾◌
 from RattleTables.Requests use Needs
+from native.Bool use ltb
+from native.List use length
 from std.Bool use Bool, false, true, ◌||◌
 from std.List use []
 
--- Its table isn't in its frame, and its scalars are aligned as LP64 has them. Nothing else in a plan but the function matters yet.
-abbrev pub plan_of : Function → (terms_have_values : Bool) → Needs → (is_plain : Bool) → Nest → Plan
-plan_of f terms_have_values needs is_plain nest = record {
+-- Its scalars are aligned as LP64 has them, and its structs are as the layouts of its generics say, if
+-- it has any. Nothing else in a plan matters yet.
+abbrev pub plan_of : Function → Answers → Needs → (is_plain : Bool) → Nest → Plan
+plan_of f answers needs is_plain nest = record {
   f = f;
-  shapes = natural;
-  terms_have_values = terms_have_values;
+  shapes = shapes_from (ltb 0 (length f.generics.terms)) answers;
+  terms_have_values = answers.terms_have_values;
   instantiates = false;
   needs = needs;
   is_plain = is_plain;
   nest = nest;
 }
 
--- What `Layouts::terms_have_values` says is all that the code depends on of the layouts.
-abbrev pub IsCompiled : Function → (terms_have_values : Bool) → Bytes → Type 0
-IsCompiled f terms_have_values bytes =
+abbrev pub IsCompiled : Function → Answers → Bytes → Type 0
+IsCompiled f answers bytes =
     (needs : Needs) (is_plain : Bool) (nest : Nest)
-    → Emits [] (code_of (plan_of f terms_have_values needs is_plain nest)) bytes
+    → Emits [] (code_of (plan_of f answers needs is_plain nest)) bytes
 
 -- Whether some code goes through a pointer. Only then does it matter how the target aligns scalars.
 abbrev mutual

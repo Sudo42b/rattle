@@ -1,7 +1,6 @@
 //! Tests the generator against the interpreter, on random functions over integers and pointers. Some
 //! parameters point into 16 bytes of memory, which the function loads from and stores to. It only
-//! passes on the other pointers. Some functions have terms, as one that uses a struct has. That
-//! changes none of their code.
+//! passes on the other pointers. Some functions have terms, and locals of random struct types.
 //!
 //! This prints an assembly file with each function's code, the arguments of its call, and the result
 //! and the memory that the interpreter gives. `check.c` makes the calls on RV64, and `compare.sh` runs it all.
@@ -11,8 +10,8 @@ use interpreter::{Fault, Options, Outcome, Program};
 use layout::{ItemMap, Layouts};
 use mir::{
     ArmBuf, BinaryOp, BodyBuf, Declaration, Entry, Format, Function, FunctionRef, Generics, IntTy,
-    List, Mode, Operand, PackedDeclaration, PackedFunction, Place, Projection, Repr, Rvalue,
-    Statement, Term, TermBuf, Ty, TypeDefinition, UnaryOp, VariantBuf,
+    List, Mode, Operand, OrderBuf, PackedDeclaration, PackedFunction, Place, Projection, Repr,
+    Rvalue, Statement, Term, TermBuf, Ty, TypeDefinition, UnaryOp, VariantBuf,
 };
 
 const USAGE: &str = "usage: riscv_fuzz SEED COUNT";
@@ -67,11 +66,19 @@ fn main() {
     let (mut code, mut calls) = (String::new(), String::new());
     let (mut made, mut faulted) = (0u32, 0u32);
     while made < count {
-        let (packed, cells) = random_function(&mut random);
-        let packed = if made % 4 == 3 {
-            with_terms(&packed, some_terms().as_list())
+        let structs = if made % 4 == 3 {
+            random_structs(&mut random)
         } else {
+            Structs {
+                fields: Vec::new(),
+                types: Vec::new(),
+            }
+        };
+        let (packed, cells) = random_function(&mut random, &structs);
+        let packed = if structs.fields.is_empty() {
             packed
+        } else {
+            with_terms(&packed, structs.terms().as_list())
         };
         let function = packed.get();
         let before = [random.word(), random.word()];
@@ -80,14 +87,14 @@ fn main() {
             .clone()
             .map(|ty| random.bits(ty))
             .collect();
-        let run = |wanted: Wanted| interpret(&packed, &cells, &arguments, before, wanted);
+        let run = |wanted: Wanted| interpret(&packed, &structs, &cells, &arguments, before, wanted);
         let Some(result) = run(Wanted::Result) else {
             faulted += 1;
             continue;
         };
         let after = [0, 1].map(|word| run(Wanted::Word(word)).expect("it returned before"));
 
-        let bytes = compiled(&function).expect("the generator covers it");
+        let bytes = compiled(&function, &structs.types).expect("the generator covers it");
         code.push_str(&format!("f{made}:\n"));
         for word in bytes.chunks_exact(4) {
             let word = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
@@ -165,42 +172,98 @@ fn is_signed(ty: Ty) -> bool {
     }
 }
 
-fn compiled(function: &Function<'_>) -> Option<Vec<u8>> {
+fn compiled(function: &Function<'_>, types: &[(ItemId, PackedDeclaration)]) -> Option<Vec<u8>> {
     let mut items = ItemMap::new(limits::CompilationConfig::default());
-    items.insert(ItemId::root("Pair"), &pair().get());
+    for (id, declaration) in types {
+        items.insert(*id, &declaration.get());
+    }
     let mut source = &items;
     let layouts = Layouts::new(&function.generics, &mut source).ok()?;
     riscv_backend::compile(function, &layouts)
 }
 
-/// `struct Pair<T> { first: u8, second: T }`
-fn pair() -> PackedDeclaration {
-    let mut variants = VariantBuf::new();
-    variants.push(&List::new(&[Ty::Int(IntTy::U8), Ty::Term(0)]));
-    PackedDeclaration::new(&Declaration::Type(TypeDefinition {
-        generics: Generics {
-            parameter_count: 1,
-            terms: List::empty(),
-        },
-        variants: variants.as_list(),
-        repr: Repr {
-            orders: List::empty(),
-            discriminants: List::empty(),
-            tag: None,
-            align: 1,
-            valid: None,
-        },
-        hides_niche: false,
-    }))
+/// The struct types that a function may use.
+#[derive(Drop)]
+struct Structs {
+    fields: Vec<Vec<Ty>>,
+    types: Vec<(ItemId, PackedDeclaration)>,
 }
 
-/// `u32`, `Pair<u32>` and `[Pair<u32>; 3]`
-fn some_terms() -> TermBuf {
-    let mut terms = TermBuf::new();
-    terms.push(&Term::Type(Ty::Int(IntTy::U32)));
-    terms.push(&Term::Named(ItemId::root("Pair"), List::new(&[0])));
-    terms.push(&Term::FixedArray(Ty::Term(1), 3));
-    terms
+impl Structs {
+    /// The fields of a local's type, if it is one of these. The term of each has its number.
+    fn fields_of(&self, ty: Ty) -> Option<&[Ty]> {
+        let Ty::Term(index) = ty else {
+            return None;
+        };
+        Some(self.fields.get(index as usize)?.as_slice())
+    }
+
+    fn terms(&self) -> TermBuf {
+        let mut terms = TermBuf::new();
+        for (id, _) in &self.types {
+            terms.push(&Term::Named(*id, List::empty()));
+        }
+        terms
+    }
+}
+
+fn random_structs(random: &mut Random) -> Structs {
+    let mut structs = Structs {
+        fields: Vec::new(),
+        types: Vec::new(),
+    };
+    for index in 0..random.below(3) + 1 {
+        let fields: Vec<Ty> = (0..random.below(7)).map(|_| random_type(random)).collect();
+        let mut order: Vec<u32> = (0..fields.len() as u32).collect();
+        for last in (1..order.len()).rev() {
+            order.swap(last, random.below(last as u32 + 1) as usize);
+        }
+        let mut orders = OrderBuf::new();
+        if random.one_in(2) {
+            orders.push(&List::new(order.as_slice()));
+        }
+        let repr = Repr {
+            orders: orders.as_list(),
+            align: random.pick(&[1, 1, 1, 2, 4, 8, 16, 32]),
+            ..plain_repr()
+        };
+        let id = ItemId::root(&format!("S{index}"));
+        structs
+            .types
+            .push((id, declare(no_generics(), &[fields.as_slice()], repr)));
+        structs.fields.push(fields);
+    }
+    structs
+}
+
+fn plain_repr() -> Repr<'static> {
+    Repr {
+        orders: List::empty(),
+        discriminants: List::empty(),
+        tag: None,
+        align: 1,
+        valid: None,
+    }
+}
+
+fn no_generics() -> Generics<'static> {
+    Generics {
+        parameter_count: 0,
+        terms: List::empty(),
+    }
+}
+
+fn declare(generics: Generics<'_>, variants: &[&[Ty]], repr: Repr<'_>) -> PackedDeclaration {
+    let mut all = VariantBuf::new();
+    for fields in variants {
+        all.push(&List::new(*fields));
+    }
+    PackedDeclaration::new(&Declaration::Type(TypeDefinition {
+        generics,
+        variants: all.as_list(),
+        repr,
+        hides_niche: false,
+    }))
 }
 
 fn with_terms(function: &PackedFunction, terms: List<'_, Term<'_>>) -> PackedFunction {
@@ -216,6 +279,7 @@ fn with_terms(function: &PackedFunction, terms: List<'_, Term<'_>>) -> PackedFun
 /// The bits of what is wanted, unless the run has undefined behavior.
 fn interpret(
     function: &PackedFunction,
+    structs: &Structs,
     cells: &Cells,
     arguments: &[u64],
     before: [u64; 2],
@@ -223,7 +287,9 @@ fn interpret(
 ) -> Option<u64> {
     let mut program = Program::new(limits::CompilationConfig::default());
     let id = ItemId::root("start");
-    program.add_declaration(ItemId::root("Pair"), pair());
+    for (id, declaration) in &structs.types {
+        program.add_declaration(*id, declaration.clone());
+    }
     program.add_function(ItemId::root("f"), "f", function.clone());
     program.add_function(id, "start", caller(&function.get(), cells, wanted));
     let arguments: Vec<u128> = arguments
@@ -341,7 +407,7 @@ fn random_type(random: &mut Random) -> Ty {
     }
 }
 
-fn random_function(random: &mut Random) -> (PackedFunction, Cells) {
+fn random_function(random: &mut Random, structs: &Structs) -> (PackedFunction, Cells) {
     let parameter_count = random.below(9);
     let count = if random.one_in(50) {
         253 - MOST_DEPTH
@@ -349,6 +415,14 @@ fn random_function(random: &mut Random) -> (PackedFunction, Cells) {
         parameter_count + random.below(8) + 1
     };
     let mut types: Vec<Ty> = (0..count).map(|_| random_type(random)).collect();
+    // A frame with room for so many locals has none for structs.
+    if !structs.fields.is_empty() && count < 50 {
+        for ty in types[parameter_count as usize..].iter_mut() {
+            if random.one_in(2) {
+                *ty = Ty::Term(random.below(structs.fields.len() as u32));
+            }
+        }
+    }
     let cell_count = random.below(4).min(parameter_count);
     let first = parameter_count - cell_count;
     let cells = Cells {
@@ -373,6 +447,11 @@ fn random_function(random: &mut Random) -> (PackedFunction, Cells) {
     let mut ready: Vec<u32> = (0..first).collect();
 
     let result = random.pick(&types);
+    let result = if structs.fields_of(result).is_some() {
+        random_type(random)
+    } else {
+        result
+    };
     let result = if ready.iter().any(|local| types[*local as usize] == result) {
         result
     } else {
@@ -380,6 +459,7 @@ fn random_function(random: &mut Random) -> (PackedFunction, Cells) {
     };
     let scope = Scope {
         types: &types,
+        structs,
         cells: &cells,
         counter,
         result,
@@ -397,6 +477,7 @@ fn random_function(random: &mut Random) -> (PackedFunction, Cells) {
 #[derive(Clone, Copy)]
 struct Scope<'a> {
     types: &'a [Ty],
+    structs: &'a Structs,
     /// These locals only go to loads and stores, since addresses here differ from the interpreter's.
     cells: &'a Cells,
     /// The type of the loops' counters, which are the locals after those. No other statement has them.
@@ -438,14 +519,55 @@ fn push_statements(
             continue;
         }
         let ty = types[target as usize];
-        let value = random_load(random, ty, scope.cells).unwrap_or_else(|| random_value(
-            random, ty, types, ready,
-        ));
-        body.push(&Statement::Assign(target, value));
+        if let Some(fields) = scope.structs.fields_of(ty) {
+            let has_value = |ty: Ty| {
+                ty != Ty::NonNull || ready.iter().any(|local| types[*local as usize] == ty)
+            };
+            if !fields.iter().all(|ty| has_value(*ty)) {
+                continue;
+            }
+            let sources: Vec<Operand> = fields
+                .iter()
+                .map(|ty| random_operand(random, *ty, types, ready))
+                .collect();
+            let value = Rvalue::Construct(ty, 0, List::new(sources.as_slice()));
+            body.push(&Statement::Assign(target, value));
+        } else {
+            let value = random_field(random, ty, scope, ready)
+                .or_else(|| random_load(random, ty, scope.cells))
+                .unwrap_or_else(|| random_value(random, ty, types, ready));
+            body.push(&Statement::Assign(target, value));
+        }
         if !ready.contains(&target) {
             ready.push(target);
         }
     }
+}
+
+/// A field of this type, if a struct with one has a value.
+fn random_field(
+    random: &mut Random,
+    wanted: Ty,
+    scope: &Scope<'_>,
+    ready: &[u32],
+) -> Option<Rvalue<'static>> {
+    let mut found: Vec<(u32, u32)> = Vec::new();
+    for local in ready {
+        let fields = scope
+            .structs
+            .fields_of(scope.types[*local as usize])
+            .unwrap_or(&[]);
+        for index in 0..fields.len() {
+            if fields[index] == wanted {
+                found.push((*local, index as u32));
+            }
+        }
+    }
+    if found.is_empty() || random.one_in(4) {
+        return None;
+    }
+    let (local, index) = random.pick(found.as_slice());
+    Some(Rvalue::Extract(Operand::Copy(local), 0, index))
 }
 
 /// Where a parameter points, as any type that is aligned there.
@@ -702,10 +824,7 @@ fn random_operand(random: &mut Random, ty: Ty, types: &[Ty], ready: &[u32]) -> O
 
 fn pack(parameters: &[Ty], result: Ty, variables: &[Ty], body: &BodyBuf) -> PackedFunction {
     PackedFunction::new(&Function {
-        generics: Generics {
-            parameter_count: 0,
-            terms: List::empty(),
-        },
+        generics: no_generics(),
         parameters: List::new(parameters),
         result,
         variables: List::new(variables),
@@ -730,7 +849,7 @@ fn check_refusals() {
         body.push(&Statement::Return(Operand::Copy(0)));
         body
     };
-    let is_refused = |function: PackedFunction| compiled(&function.get()).is_none();
+    let is_refused = |function: PackedFunction| compiled(&function.get(), &[]).is_none();
 
     let plain = returning(word, 0);
     assert!(!is_refused(pack(&[word; 8], word, &[word; 245], &plain)));
@@ -846,17 +965,108 @@ fn check_refusals() {
     });
     assert!(is_refused(generic));
 
-    assert!(!is_refused(with_terms(&function, some_terms().as_list())));
     // A type isn't a length, so the second term has no value.
     let mut wrong = TermBuf::new();
     wrong.push(&Term::Type(word));
     wrong.push(&Term::Array(0, 0));
     assert!(is_refused(with_terms(&function, wrong.as_list())));
-    // Neither a scalar nor a struct may come from a term yet.
-    for term in 0..3 {
-        let local = pack(&[], word, &[Ty::Term(term)], &plain);
-        assert!(is_refused(with_terms(&local, some_terms().as_list())));
+    check_type_refusals();
+}
+
+/// Of the types that come from a term, only structs have code.
+fn check_type_refusals() {
+    let (byte, word) = (Ty::Int(IntTy::U8), Ty::Int(IntTy::U64));
+    let tagged = Repr {
+        tag: Some(IntTy::U8),
+        ..plain_repr()
+    };
+    let of_one = Generics {
+        parameter_count: 1,
+        ..no_generics()
+    };
+    let mut itself = TermBuf::new();
+    itself.push(&Term::Named(ItemId::root("Deep"), List::empty()));
+    let in_itself = Generics {
+        terms: itself.as_list(),
+        ..no_generics()
+    };
+    let types = [
+        (
+            ItemId::root("Pair"),
+            declare(no_generics(), &[&[byte, word]], plain_repr()),
+        ),
+        (
+            ItemId::root("Either"),
+            declare(no_generics(), &[&[byte], &[word]], plain_repr()),
+        ),
+        (
+            ItemId::root("Tagged"),
+            declare(no_generics(), &[&[byte]], tagged),
+        ),
+        (
+            ItemId::root("Deep"),
+            declare(in_itself, &[&[Ty::Term(0)]], plain_repr()),
+        ),
+        (
+            ItemId::root("Of"),
+            declare(of_one, &[&[Ty::Term(0)]], plain_repr()),
+        ),
+    ];
+    let mut terms = TermBuf::new();
+    terms.push(&Term::Named(ItemId::root("Pair"), List::empty()));
+    terms.push(&Term::Named(ItemId::root("Either"), List::empty()));
+    terms.push(&Term::Named(ItemId::root("Tagged"), List::empty()));
+    terms.push(&Term::Named(ItemId::root("Deep"), List::empty()));
+    terms.push(&Term::Type(word));
+    terms.push(&Term::FixedArray(byte, 8));
+    terms.push(&Term::FixedArray(byte, 2024));
+    terms.push(&Term::FixedArray(byte, 2025));
+    terms.push(&Term::FixedArray(word, 1 << 60));
+    for array in 6..9 {
+        terms.push(&Term::Named(ItemId::root("Of"), List::new(&[array])));
     }
+    terms.push(&Term::Named(ItemId::root("Of"), List::new(&[0])));
+    let is_refused = |parameters: &[Ty], result: Ty, variables: &[Ty], body: &BodyBuf| {
+        let function = pack(parameters, result, variables, body);
+        compiled(&with_terms(&function, terms.as_list()).get(), &types).is_none()
+    };
+    let zero = Operand::Constant(word, 0);
+    let mut plain = BodyBuf::new();
+    plain.push(&Statement::Return(zero));
+    let (pair, outer) = (Ty::Term(0), Ty::Term(12));
+
+    // The structs around arrays have 2024 bytes, 2025 bytes, and too many for a layout.
+    let covered = [0, 9, 12];
+    for term in 0..13 {
+        let local = [Ty::Term(term)];
+        assert!(is_refused(&[], word, &local, &plain) != covered.contains(&term));
+    }
+    assert!(is_refused(&[pair], word, &[], &plain));
+    let mut returning = BodyBuf::new();
+    returning.push(&Statement::Return(Operand::Copy(0)));
+    assert!(is_refused(&[], pair, &[pair], &returning));
+
+    let assigning = |target: u32, value: Rvalue<'_>| {
+        let mut body = BodyBuf::new();
+        body.push(&Statement::Assign(target, value));
+        body.push(&Statement::Return(zero));
+        is_refused(&[], word, &[pair, word, pair, outer], &body)
+    };
+    let small = Operand::Constant(byte, 0);
+    let fields = [small, zero];
+    let (first, second) = (Operand::Copy(0), Operand::Copy(1));
+    assert!(!assigning(0, Rvalue::Construct(pair, 0, List::new(&fields))));
+    assert!(assigning(0, Rvalue::Construct(pair, 1, List::new(&fields))));
+    assert!(assigning(0, Rvalue::Construct(pair, 0, List::new(&[small, zero, zero]))));
+    assert!(assigning(1, Rvalue::Construct(pair, 0, List::new(&fields))));
+    assert!(!assigning(1, Rvalue::Extract(first, 0, 1)));
+    assert!(assigning(1, Rvalue::Extract(first, 1, 1)));
+    assert!(assigning(1, Rvalue::Extract(first, 0, 2)));
+    assert!(assigning(1, Rvalue::Extract(second, 0, 0)));
+    // Nothing copies a whole struct yet.
+    assert!(assigning(2, Rvalue::Operand(first)));
+    assert!(assigning(3, Rvalue::Construct(outer, 0, List::new(&[first]))));
+    assert!(assigning(0, Rvalue::Extract(Operand::Copy(3), 0, 0)));
 }
 
 /// SplitMix64.

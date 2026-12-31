@@ -2,36 +2,26 @@
 
 from Prim.Native.Nat use suc, ℕ, ◌+◌
 from Rattle.riscv_backend.specs.Frames use AreNear, IsFrame
-from Rattle.riscv_backend.types use frame-Frame as Frame
-from Rattle.riscv_refinement.specs.Code use
-    Scalar, Shapes, home_bytes, homes_from, homes_of, moved_bytes, natural, scalar_of
+from Rattle.riscv_backend.specs.Shapes use Frame, shapes_in
+from Rattle.riscv_refinement.specs.Code use Shapes, bytes_of, home_bytes, homes_from, homes_of
 from Rattle.riscv_refinement.specs.Lemmas.Homes use are_homes
 from RattleLanguage.Syntax use Ty
 from native.List use get_elem?, length
 from std.List use List, [], map, ◌∷◌
-from std.Option use Option, none, some
+from std.Option use some
 from std.Path use ap, refl, subst, ◌≡◌
 
 pub are_near : (types : List Ty) (frame : Frame) → IsFrame types frame → AreNear frame.homes
 are_near types frame is local home found =
     let each =
-      (are_homes natural types).each local home
+      (are_homes (shapes_in frame) types).each local home
         (subst (λ them. get_elem? them local ≡ some home) is.are_homes found) in
     omega only (each.1, each.2, is.is_size, is.is_small)
-
--- Every scalar's home is one word.
-pub one_word : (ty : Ty) → home_bytes (natural.bytes ty) ≡ 8
-one_word ty = by_kind (scalar_of ty)
-  where
-    by_kind : (kind : Option Scalar)
-        → home_bytes (elim kind as (λ _. ℕ) [ some it ↦ moved_bytes it | none ↦ 0 ]) ≡ 8
-    by_kind none = refl
-    by_kind (some it) = grind_qf
 
 pub as_many : (shapes : Shapes) (types : List Ty) → length (homes_of shapes types) ≡ length types
 as_many shapes = from 0
   where
-    from :
-        (at : ℕ) (types : List Ty) → length (homes_from at (map shapes.bytes types)) ≡ length types
+    from : (at : ℕ) (types : List Ty)
+        → length (homes_from at (map (bytes_of shapes) types)) ≡ length types
     from _ [] = refl
-    from at (ty ∷ rest) = ap suc (from (at + home_bytes (shapes.bytes ty)) rest)
+    from at (ty ∷ rest) = ap suc (from (at + home_bytes (bytes_of shapes ty)) rest)

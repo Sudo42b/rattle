@@ -1,8 +1,8 @@
 -- What the generator knows of the frame it has laid out.
 
 from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
-from Rattle.riscv_backend.types use frame-Frame as Frame
-from Rattle.riscv_refinement.specs.Code use frame_size, homes_of, natural
+from Rattle.riscv_backend.specs.Shapes use Frame, shapes_in
+from Rattle.riscv_refinement.specs.Code use frame_size, homes_of
 from RattleLanguage.Syntax use Ty
 from native.List use get_elem?
 from std.List use List
@@ -14,6 +14,6 @@ abbrev pub AreNear : (homes : List ℕ) → Type 0
 AreNear homes = (local home : ℕ) → get_elem? homes local ≡ some home → home < 2 ^ 11
 
 pub record IsFrame (types : List Ty) (frame : Frame) : Type 0 where
-  pub are_homes : frame.homes ≡ homes_of natural types
-  pub is_size : frame.size ≡ frame_size natural types
+  pub are_homes : frame.homes ≡ homes_of (shapes_in frame) types
+  pub is_size : frame.size ≡ frame_size (shapes_in frame) types
   pub is_small : frame.size < 2 ^ 11

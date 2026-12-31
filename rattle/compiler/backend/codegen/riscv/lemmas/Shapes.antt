@@ -1,0 +1,213 @@
+-- The answers of a function's layouts are sound shapes, in each call that gets as far as its body.
+
+from Prim use cc, grind_qf, rw, ⊥
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.layout.specs.Internal.Functions use StandsFor, answers_of
+from Rattle.layout.specs.Layouts use IsFor
+from Rattle.layout.specs.Shape use Matches, at_field, offsets_in
+use Rattle.layout.specs.Soundness
+from Rattle.layout.specs.Soundness use Answers, HasAllValues, HasKind
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.layout.specs.Types.Shape use Shape as Own
+from Rattle.layout.types use layouts-Kind as Kind
+from Rattle.mir.types use ty-Ty as Mir-Ty
+from Rattle.riscv_backend.specs.Shapes use is_struct_kind, shapes_from, term_shape
+from Rattle.riscv_refinement.specs.Code use
+    IsStruct, Scalar, Shapes, bytes_of, home_bytes, moved_bytes, scalar_of, struct_of
+from Rattle.riscv_refinement.specs.Lemmas.Fields use instance_size
+from Rattle.riscv_refinement.specs.Lemmas.Structs use not_scalar
+from Rattle.riscv_refinement.specs.Lemmas.Trees use HaveValues, Starts, own_context
+from RattleDenotation.Context use Context, concrete
+from RattleLanguage.Layout use shape_of
+from RattleLanguage.Layout.Rules use Extent
+from RattleLanguage.Layout.Shapes use Field, Shape
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Generics, Ty, generic
+from RattleLanguage.Types use
+    Concrete, Declarations, Environment, GenericArgs, instance_of, instantiate
+from RattleLemmas.Options use MatchOption
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- A local's home, by what the generator finds of its type
+pub home_of : (shapes : Shapes) (ty : Ty) (found : Option ShapeId)
+    → struct_of shapes ty ≡ found
+    → home_bytes (bytes_of shapes ty)
+      ≡ elim found [ some id ↦ home_bytes (shapes.size id) | none ↦ 8 ]
+home_of shapes ty (some id) is = ap home_bytes (not_scalar shapes ty id is).1
+home_of shapes ty none is = by_kind (scalar_of ty) (struct_of shapes ty) is
+  where
+    by_kind : (kind : Option Scalar) (found : Option ShapeId)
+        → found ≡ none
+        → home_bytes (elim kind as (λ _. ℕ) [
+          | some it ↦ moved_bytes it
+          | none ↦ elim found as (λ _. ℕ) [ some id ↦ shapes.size id | none ↦ 0 ]
+        ])
+          ≡ 8
+    by_kind (some it) _ _ = grind_qf
+    by_kind none _ is = rw is refl
+
+-- What the generator tests to find a struct
+abbrev pub passes : Shapes → ShapeId → Bool
+passes shapes id =
+    shapes.is_instance id
+    && eqb (shapes.variant_count id) 1
+    && not (is_some (shapes.tag_of_variant id 0))
+
+pub of_term : (answers : Answers) (index : ℕ) (id : ShapeId)
+    → answers.shape (Mir-Ty.Term index) ≡ some id
+    → struct_of (shapes_from true answers) (generic index)
+      ≡ only_if (passes (shapes_from true answers) id) id
+of_term _ _ _ is = rw is refl
+
+mapped_at : {A B : Type 0} (f : A → B) (xs : List A) (index : ℕ) (x : A)
+    → get_elem? xs index ≡ some x
+    → get_elem? (map f xs) index ≡ some (f x)
+mapped_at _ [] _ x never = absurd (none-ne-some x never)
+mapped_at f (first ∷ _) zero x is = ap (λ it. some (f it)) (some-injective first x is)
+mapped_at f (_ ∷ rest) (suc index) x is = mapped_at f rest index x is
+
+by_term : (answers : Answers) (ty : Ty) (id : ShapeId)
+    → term_shape answers ty ≡ some id
+    → (index : ℕ) × (ty ≡ generic index) × (answers.shape (Mir-Ty.Term index) ≡ some id)
+by_term _ (generic index) _ is = (index, refl, is)
+by_term _ _ id never = absurd (none-ne-some id never)
+
+an_instance : (ty : Concrete) (kind : Kind)
+    → HasKind ty kind
+    → is_struct_kind kind ≡ true
+    → (id : ℕ) × (arguments : GenericArgs) × (ty ≡ instance_of id arguments)
+an_instance _ Kind.Instance is _ = is
+an_instance _ _ _ never = absurd (cc only never)
+
+no_number : (found : Option ℕ) → not (is_some found) ≡ true → found ≡ none
+no_number none _ = refl
+no_number (some _) never = absurd (cc only never)
+
+mod _ (layouts : Layouts) (declarations : Declarations) (generics : Generics)
+    (is_for : IsFor layouts declarations generics) (have_values : HaveValues declarations generics)
+    (align : Ty → Option ℕ) where
+  abbrev answers : Answers
+  answers = answers_of layouts
+
+  abbrev shapes : Shapes
+  shapes = record (shapes_from true answers) { align = align }
+
+  mod _ (environment : Environment)
+      (is : instantiate declarations generics [] ≡ some environment) where
+    abbrev context : Context
+    context = record { declarations = declarations; environment = environment }
+
+    have_all : HasAllValues environment
+    have_all = rw is at have_values
+
+    described : (ty : Ty) (id : ShapeId) (own : Concrete)
+        → concrete context ty ≡ some own
+        → StandsFor layouts declarations id own
+        → passes shapes id ≡ true
+        → IsStruct shapes context ty id
+    described ty id own is_type describes fits =
+        by_get (answers.get id) refl (sound.get id own describes)
+      where
+        sound : Soundness.AreSound answers declarations environment (StandsFor layouts declarations)
+        sound = is_for.sound [] environment is have_all
+
+        by_get : (got : Option Own)
+            → answers.get id ≡ got
+            → MatchOption got (shape_of declarations own ≡ none) (λ it.
+              (shape : Shape) × (shape_of declarations own ≡ some shape) × Matches it shape)
+            → IsStruct shapes context ty id
+        by_get none has_none _ =
+            let one : eqb (shapes.variant_count id) 1 ≡ true = grind_qf only fits in
+            absurd (cc only (rw has_none at one))
+        by_get (some it) has (shape, has_shape, matches) =
+            let (layout, has_layout, extent) = sound.layout id own describes in
+            let untagged : shapes.tag_of_variant id 0 ≡ none =
+              no_number (shapes.tag_of_variant id 0) (grind_qf only fits) in
+            let (which, arguments, is_instance) =
+              an_instance own (answers.kind id) (sound.kind id own describes)
+                (grind_qf only fits) in
+            record {
+              own = own;
+              is_type = is_type;
+              layout = layout;
+              has_layout = has_layout;
+              shape = shape;
+              has_shape = has_shape;
+              has_size =
+                  instance_size declarations which arguments layout shape
+                    (rw is_instance at has_layout) (rw is_instance at has_shape)
+                  ∙ ap (λ (it : Extent). it.size) extent;
+              no_tag =
+                  ap (λ tags. bind (get_elem? tags 0) λ (tag : Option ℕ). tag) (sym matches.tags)
+                  ∙ rw has at untagged;
+              offsets = λ fields index field offset has_fields has_field is_offset.
+                  let at_first =
+                    mapped_at (map λ (field : Field). field.offset) shape.variants 0 fields
+                      has_fields in
+                  let at =
+                    mapped_at (λ (field : Field). field.offset) fields index field has_field in
+                  let theirs : at_field (offsets_in it.parts) 0 index ≡ some field.offset =
+                    ap (λ all. at_field all 0 index) matches.offsets
+                    ∙ ap (λ found. bind found λ (all : List ℕ). get_elem? all index) at_first
+                    ∙ at in
+                  some-injective field.offset offset (sym theirs ∙ rw has at is_offset);
+            }
+
+    is_struct :
+        (ty : Ty) (id : ShapeId) → struct_of shapes ty ≡ some id → IsStruct shapes context ty id
+    is_struct ty id found =
+        let (got, has_shape, more) =
+          bind_found (term_shape answers ty) (λ id. only_if (passes shapes id) id)
+            (rw (not_scalar shapes ty id found).0 at found) in
+        let (fits, same) = only_if_found (passes shapes got) got more in
+        let (index, is_term, has) = by_term answers ty got has_shape in
+        let (own, is_type, describes) =
+          (is_for.sound [] environment is have_all).shape (Mir-Ty.Term index) got has in
+        subst (IsStruct shapes context ty) same
+          (described ty got own (ap (concrete context) is_term ∙ is_type) describes fits)
+
+  pub are_structs :
+      Starts declarations generics
+      → (ty : Ty) (id : ShapeId) → struct_of shapes ty ≡ some id
+      → IsStruct shapes (own_context declarations generics) ty id
+  are_structs starts ty id found = by_values (instantiate declarations generics []) refl starts
+    where
+      by_values : (values : Option Environment)
+          → instantiate declarations generics [] ≡ values
+          → is_some values ≡ true
+          → IsStruct shapes (own_context declarations generics) ty id
+      by_values none _ never = absurd (cc only never)
+      by_values (some environment) is _ =
+          subst
+            (λ (values : Option Environment).
+              IsStruct shapes
+                (record {
+                  declarations = declarations;
+                  environment = elim values [ some environment ↦ environment | none ↦ [] ];
+                })
+                ty id)
+            (sym is) (is_struct environment is ty id found)
+
+pub no_structs : (answers : Answers) (align : Ty → Option ℕ) (ty : Ty) (id : ShapeId)
+    → struct_of (record (shapes_from false answers) { align = align }) ty ≡ some id
+    → ⊥
+no_structs _ _ ty id = by_kind (scalar_of ty)
+  where
+    by_kind : (kind : Option Scalar)
+        → elim kind as (λ _. Option ShapeId) [ some _ ↦ none | none ↦ none ] ≡ some id
+        → ⊥
+    by_kind (some _) never = none-ne-some id never
+    by_kind none never = none-ne-some id never
+
+pub offsets_are : (has_terms : Bool) (answers : Answers) (id : ShapeId) (own : Own)
+    → answers.get id ≡ some own
+    → (shapes_from has_terms answers).offset id 0 ≡ λ index. at_field (offsets_in own.parts) 0 index
+offsets_are _ _ _ _ is =
+    ap (λ got index. bind got λ (own : Own). at_field (offsets_in own.parts) 0 index) is

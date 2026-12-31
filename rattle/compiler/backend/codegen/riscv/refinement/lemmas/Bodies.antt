@@ -12,8 +12,8 @@ use Rattle.riscv_refinement.specs.Code
 from Rattle.riscv_refinement.specs.Code use
     Code, Scalar, a_bool, a_float, a_pointer, add_ones, an_int, clear, code_rvalue, convert,
     convert_saturating, count_leading, count_trailing, cross, extend, flip, has_code, load_constant,
-    load_home, load_operand, narrow, operate, operate_alone, operate_on, reverse_word, scalar_of,
-    swap_bytes_of_word, take_top, unextend
+    load_home, load_operand, narrow, operand_scalar, operate, operate_alone, operate_on,
+    reverse_word, scalar_of, swap_bytes_of_word, take_top, unextend
 from Rattle.riscv_refinement.specs.Convention use widened
 from Rattle.riscv_refinement.specs.Lemmas.Counting use
     count_fits, is_above, leading_is_plain, leading_result, ones_are_plain, ones_result,
@@ -50,7 +50,7 @@ from RattleLanguage.Operators use
     binary_mode, binary_value, bool_binary, cast_value, clamp, exact, int_binary, int_result,
     is_shift, saturated_value, truncated_value, unary_mode, unary_value, wrap
 from RattleLanguage.Options use bind, only_if
-from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLanguage.Proofs.Value use
     eq_of_eqb_IntTy, eqb_IntTy_refl, fits-from_bits, to_bits-from_bits, to_bits-lt
 from RattleLanguage.Syntax use
@@ -95,6 +95,14 @@ AreKnown Public locals =
     → locals local ≡ some value
     → (kind : Scalar) × IsA Public kind value
 
+-- Those that the code takes for words are.
+abbrev pub AreWords : (Public : Provenance → Type 0) (types : List Ty) → Locals → Type 0
+AreWords Public types locals =
+    (local : Local) (value : Value)
+    → locals local ≡ some value
+    → has_code (operand_scalar types (copy local)) ≡ true
+    → (kind : Scalar) × IsA Public kind value
+
 pub keeps_after :
     (declarations : Declarations) (locals : Locals) (target : Local) (value : Value) (it : Kept)
     (local : ℕ)
@@ -109,18 +117,25 @@ keeps_after declarations locals target value it local is = either (eqb local tar
     either true = is
     either false = refl
 
+-- What the frame has to hold for an operand
+abbrev pub HoldsSource : Declarations → (kept : ℕ → Option Kept) → Locals → Operand → Type 0
+HoldsSource declarations kept locals (copy local) =
+    (value : Value) → locals local ≡ some value → kept local ≡ kept_of declarations value
+HoldsSource _ _ _ _ = Unit
+
 pub run_covered :
-    (homes : List ℕ) (target : Target) (rvalue : Rvalue) (local : Local) (code : List Instruction)
-    → code_rvalue homes rvalue ≡ some code
+    (types : List Ty) (homes : List ℕ) (target : Target) (rvalue : Rvalue) (local : Local)
+    (code : List Instruction)
+    → code_rvalue types homes rvalue ≡ some code
     → (late_method (assign local rvalue) ≡ none)
       × ((action : Option Action) → run_rvalue target rvalue action ≡ run_action action)
-run_covered _ _ (operand _) _ _ _ = (refl, λ _. refl)
-run_covered _ _ (unary _ _ _) _ _ _ = (refl, λ _. refl)
-run_covered _ _ (binary _ _ _ _) _ _ _ = (refl, λ _. refl)
-run_covered _ _ (cast _ _ _) _ _ _ = (refl, λ _. refl)
-run_covered _ _ (truncating_cast _ _ _) _ _ _ = (refl, λ _. refl)
-run_covered _ _ (saturating_cast _ _ _) _ _ _ = (refl, λ _. refl)
-run_covered _ _ _ _ code never = absurd (none-ne-some code never)
+run_covered _ _ _ (operand _) _ _ _ = (refl, λ _. refl)
+run_covered _ _ _ (unary _ _ _) _ _ _ = (refl, λ _. refl)
+run_covered _ _ _ (binary _ _ _ _) _ _ _ = (refl, λ _. refl)
+run_covered _ _ _ (cast _ _ _) _ _ _ = (refl, λ _. refl)
+run_covered _ _ _ (truncating_cast _ _ _) _ _ _ = (refl, λ _. refl)
+run_covered _ _ _ (saturating_cast _ _ _) _ _ _ = (refl, λ _. refl)
+run_covered _ _ _ _ _ code never = absurd (none-ne-some code never)
 
 -- Only a type with code has operators.
 operated : (op : BinaryOp) (kind : Scalar) (code : List Instruction)
@@ -202,14 +217,14 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
   Goes = Runs image (range low (top - low)) Goal
 
   -- The code puts the value's word in the register, and changes no other but `t0`.
-  abbrev pub Loads : Register → Locals → List Instruction → Value → Type 0
-  Loads d locals code value =
+  abbrev pub Loads : Register → (kept : ℕ → Option Kept) → List Instruction → Value → Type 0
+  Loads d kept code value =
       (rest : List Instruction) (here : ℕ) (s : Core)
       → HasRest image over here (code ++ rest)
-      → InFrame homes start low top (keeps context.declarations locals) s
+      → InFrame homes start low top kept s
       → ((there : ℕ) (after : Core)
           → HasRest image over there rest
-          → InFrame homes start low top (keeps context.declarations locals) after
+          → InFrame homes start low top kept after
           → read d after ≡ word_of value
           → ((other : Register)
               → eqb (number other) (number d) ≡ false
@@ -218,30 +233,39 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       → Goes here s
 
   -- What an operand is, if it isn't undefined behavior
-  pub record IsLoaded (d : Register) (locals : Locals) (code : List Instruction)
+  pub record IsLoaded (d : Register) (kept : ℕ → Option Kept) (code : List Instruction)
       (found : Option Value) : Type 0 where
     pub value : Value
     pub kind : Scalar
     pub is_found : found ≡ some value
     pub is : IsA Public kind value
-    pub loads : Loads d locals code value
+    pub loads : Loads d kept code value
 
-  pub loads_operand : (d : Register) (source : Operand) (locals : Locals) (code : List Instruction)
+  pub loads_source :
+      {types : List Ty} {kept : ℕ → Option Kept} (d : Register) (source : Operand) (locals : Locals)
+      (code : List Instruction)
       → IsScratch d
-      → AreKnown Public locals
-      → load_operand homes d source ≡ some code
+      → AreWords Public types locals
+      → HoldsSource context.declarations kept locals source
+      → load_operand types homes d source ≡ some code
       → (value_of context locals source ≡ none)
-        ⊎ IsLoaded d locals code (value_of context locals source)
-  loads_operand d (copy local) locals code scratch known is_code = by_value (locals local) refl
+        ⊎ IsLoaded d kept code (value_of context locals source)
+  loads_source {types} {kept} d (copy local) locals code scratch known holds is_code =
+      by_value (locals local) refl
     where
       by_value : (found : Option Value)
           → locals local ≡ found
-          → (locals local ≡ none) ⊎ IsLoaded d locals code (locals local)
+          → (locals local ≡ none) ⊎ IsLoaded d kept code (locals local)
       by_value none is = inl is
       by_value (some value) is =
           let (home, is_home, made) =
-            bind_found (get_elem? homes local) (λ home. some [ load_home d home ]) is_code in
-          let has_kind = known local value is in
+            bind_found (get_elem? homes local)
+              (λ home. only_if (has_code (operand_scalar types (copy local))) [ load_home d home ])
+              is_code in
+          let (is_word, same) =
+            only_if_found (has_code (operand_scalar types (copy local))) [ load_home d home ]
+              made in
+          let has_kind = known local value is is_word in
           inr (record {
             value = value;
             kind = has_kind.0;
@@ -249,20 +273,18 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
             is = has_kind.1;
             loads = λ rest here s has frame next.
                 loads_home {is_low = is_low} room d local home (word_of value) scratch is_home
-                  (ap (λ found. bind found (kept_of context.declarations)) is
-                    ∙ kept_word context.declarations has_kind.1)
+                  (holds value is ∙ kept_word context.declarations has_kind.1)
                   (word_fits has_kind.0 value has_kind.1)
-                  (subst (λ them. HasRest image over here (them ++ rest))
-                    (sym (some-injective [ load_home d home ] code made)) has)
-                  frame (next (here + 4));
+                  (subst (λ them. HasRest image over here (them ++ rest)) (sym same) has) frame
+                  (next (here + 4));
           })
-  loads_operand d (constant ty bits) locals code scratch known is_code =
+  loads_source {kept = kept} d (constant ty bits) locals code scratch known _ is_code =
       by_kind (scalar_of ty) refl is_code
     where
       Result : Type 0
       Result =
           (scalar_value context ty bits ≡ none)
-          ⊎ IsLoaded d locals code (scalar_value context ty bits)
+          ⊎ IsLoaded d kept code (scalar_value context ty bits)
 
       by_value : (kind : Scalar) (found : Option Value)
           → scalar_of ty ≡ some kind
@@ -319,6 +341,23 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
           by_value (a_pointer is_non_null) (scalar_value context ty bits) is refl
             (either is_non_null same) refl
       by_kind none _ never = absurd (none-ne-some code never)
+
+  keeps_holds : (locals : Locals) (source : Operand)
+      → HoldsSource context.declarations (keeps context.declarations locals) locals source
+  keeps_holds locals (copy local) =
+      λ _ is. ap (λ found. bind found (kept_of context.declarations)) is
+  keeps_holds _ (constant _ _) = tt
+
+  pub loads_operand :
+      {types : List Ty} (d : Register) (source : Operand) (locals : Locals)
+      (code : List Instruction)
+      → IsScratch d
+      → AreWords Public types locals
+      → load_operand types homes d source ≡ some code
+      → (value_of context locals source ≡ none)
+        ⊎ IsLoaded d (keeps context.declarations locals) code (value_of context locals source)
+  loads_operand d source locals code scratch known is_code =
+      loads_source d source locals code scratch known (keeps_holds locals source) is_code
 
   -- What an expression is, if it isn't undefined behavior
   pub record IsComputed (locals : Locals) (code : List Instruction) (found : Option Action)
@@ -628,14 +667,14 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
   alone {locals = locals} _ _ _ code _ never = absurd (none-ne-some code never)
 
   one_operand :
-      (ty : Ty) (source : Operand) (kind : Scalar) (locals : Locals)
+      {types : List Ty} (ty : Ty) (source : Operand) (kind : Scalar) (locals : Locals)
       (first others code : List Instruction) (E : Option Value → Option Action)
       → E none ≡ none
       → scalar_of ty ≡ some kind
       → has_code (some kind) ≡ true
       → some (first ++ others) ≡ some code
-      → AreKnown Public locals
-      → load_operand homes T0 source ≡ some first
+      → AreWords Public types locals
+      → load_operand types homes T0 source ≡ some first
       → ((v : Value)
           → IsA Public kind v
           → (E (some v) ≡ none) ⊎ Becomes locals v (E (some v)) others)
@@ -653,7 +692,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
 
       by_source :
           (value_of context locals source ≡ none)
-            ⊎ IsLoaded T0 locals first (value_of context locals source)
+            ⊎ IsLoaded T0 (keeps context.declarations locals) first (value_of context locals source)
           → Result (checked (value_of context locals source))
       by_source (inl undefined) =
           subst (λ found. Result (checked found)) (sym undefined) (inl strict_in)
@@ -736,20 +775,22 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
         (is_int _ short (clamp_fits own a short)) (Saturated.cast_is_plain ty own) is_code
         λ s in_t0. cast_saturated ty short_from a fits_a s in_t0 own short)
 
-  casts_operand : (by : Option Scalar → Option Scalar → Code) (change : Ty → Value → Option Value)
+  casts_operand :
+      {types : List Ty} (by : Option Scalar → Option Scalar → Code)
+      (change : Ty → Value → Option Value)
       → Casts by
       → Converts by change
       → (from to : Ty) (source : Operand) (locals : Locals) (code : List Instruction)
-      → AreKnown Public locals
+      → AreWords Public types locals
       → bind
-          (load_operand homes T0 source)
+          (load_operand types homes T0 source)
           (λ first. bind (by (scalar_of from) (scalar_of to)) λ others. some (first ++ others))
         ≡ some code
       → let found = bind (cast_by context locals change from to source) gives in
         (found ≡ none) ⊎ IsComputed locals code found
-  casts_operand by change covers converts from to source locals code known is_code =
+  casts_operand {types} by change covers converts from to source locals code known is_code =
       let (first, is_first, more) =
-        bind_found (load_operand homes T0 source)
+        bind_found (load_operand types homes T0 source)
           (λ first. bind (by (scalar_of from) (scalar_of to)) λ others. some (first ++ others))
           is_code in
       let (others, is_others, last) =
@@ -776,12 +817,13 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
               λ v. bind (concrete context to) (elim [ scalar ty ↦ change ty v | _ ↦ none ]))
             gives
 
-  pub computes_rvalue : (rvalue : Rvalue) (locals : Locals) (code : List Instruction)
-      → AreKnown Public locals
-      → code_rvalue homes rvalue ≡ some code
+  pub computes_rvalue :
+      {types : List Ty} (rvalue : Rvalue) (locals : Locals) (code : List Instruction)
+      → AreWords Public types locals
+      → code_rvalue types homes rvalue ≡ some code
       → (evaluate context locals rvalue ≡ none)
         ⊎ IsComputed locals code (evaluate context locals rvalue)
-  computes_rvalue (operand source) locals code known is_code =
+  computes_rvalue {types} (operand source) locals code known is_code =
       elim (loads_operand T0 source locals code refl known is_code) [
         | inl undefined ↦ inl (ap (λ (it : Option Value). bind it gives) undefined)
         | inr it ↦ inr (record {
@@ -794,7 +836,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
                 λ there after more kept is_word _. next there after more kept is_word;
         })
       ]
-  computes_rvalue (binary op ty left right) locals code known is_code = by_parts
+  computes_rvalue {types} (binary op ty left right) locals code known is_code = by_parts
     where
       Result : Type 0
       Result =
@@ -812,9 +854,9 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
           → CanCarry own
           → operate_on op (some own) ≡ some others
           → some (first ++ second ++ others) ≡ some code
-          → IsLoaded T0 locals first (value_of context locals left)
+          → IsLoaded T0 (keeps context.declarations locals) first (value_of context locals left)
           → (value_of context locals right ≡ none)
-            ⊎ IsLoaded T1 locals second (value_of context locals right)
+            ⊎ IsLoaded T1 (keeps context.declarations locals) second (value_of context locals right)
           → Result
       by_values own first second others is_type short is_op same l right_is =
           by_type (has_type context l.value ty) refl
@@ -831,7 +873,10 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
               bind (only_if (has_type context l.value ty) l.value) after_left ≡ after_left l.value
               → IsA Public own l.value
               → (value_of context locals right ≡ none)
-                ⊎ IsLoaded T1 locals second (value_of context locals right)
+                ⊎ IsLoaded T1
+                    (keeps context.declarations locals)
+                    second
+                    (value_of context locals right)
               → Result
           by_right goes_on _ (inl undefined) = inl (
               with_left
@@ -903,8 +948,8 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       by_kind : (found : Option Scalar)
           → scalar_of ty ≡ found
           → (others : List Instruction) → operate_on op found ≡ some others
-          → (first second : List Instruction) → load_operand homes T0 left ≡ some first
-          → load_operand homes T1 right ≡ some second
+          → (first second : List Instruction) → load_operand types homes T0 left ≡ some first
+          → load_operand types homes T1 right ≡ some second
           → some (first ++ second ++ others) ≡ some code
           → Result
       by_kind none _ others never _ _ _ _ _ = absurd (never_none op others never)
@@ -925,12 +970,12 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
       by_parts : Result
       by_parts =
           let (first, is_first, more) =
-            bind_found (load_operand homes T0 left)
-              (λ first. bind (load_operand homes T1 right) λ second.
+            bind_found (load_operand types homes T0 left)
+              (λ first. bind (load_operand types homes T1 right) λ second.
                 bind (operate_on op (scalar_of ty)) λ others. some (first ++ second ++ others))
               is_code in
           let (second, is_second, most) =
-            bind_found (load_operand homes T1 right)
+            bind_found (load_operand types homes T1 right)
               (λ second.
                 bind (operate_on op (scalar_of ty)) λ others. some (first ++ second ++ others))
               more in
@@ -938,9 +983,9 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
             bind_found (operate_on op (scalar_of ty)) (λ others. some (first ++ second ++ others))
               most in
           by_kind (scalar_of ty) refl others is_others first second is_first is_second last
-  computes_rvalue (unary op ty source) locals code known is_code =
+  computes_rvalue {types} (unary op ty source) locals code known is_code =
       let (first, is_first, more) =
-        bind_found (load_operand homes T0 source)
+        bind_found (load_operand types homes T0 source)
           (λ first. bind (operate_alone op (scalar_of ty)) λ others. some (first ++ others))
           is_code in
       let (others, is_others, last) =
@@ -949,7 +994,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
     where
       by_kind : (found : Option Scalar)
           → scalar_of ty ≡ found
-          → (first others : List Instruction) → load_operand homes T0 source ≡ some first
+          → (first others : List Instruction) → load_operand types homes T0 source ≡ some first
           → operate_alone op found ≡ some others
           → some (first ++ others) ≡ some code
           → (evaluate context locals (unary op ty source) ≡ none)
@@ -960,13 +1005,13 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
             (λ found. bind (bind found (unary_value op)) (gives_in (unary_mode op))) refl is
             (operated_alone op kind others is_others) last known is_first
             λ v is_a. alone {locals = locals} op kind v others is_a is_others
-  computes_rvalue (cast from to source) locals code known is_code =
+  computes_rvalue {types} (cast from to source) locals code known is_code =
       casts_operand convert cast_value converts_ints exactly from to source locals code known
         is_code
-  computes_rvalue (truncating_cast from to source) locals code known is_code =
+  computes_rvalue {types} (truncating_cast from to source) locals code known is_code =
       casts_operand convert truncated_value converts_ints truncates from to source locals code known
         is_code
-  computes_rvalue (saturating_cast from to source) locals code known is_code =
+  computes_rvalue {types} (saturating_cast from to source) locals code known is_code =
       casts_operand convert_saturating saturated_value saturates_ints saturates from to source
         locals code known is_code
   computes_rvalue _ _ code _ never = absurd (none-ne-some code never)

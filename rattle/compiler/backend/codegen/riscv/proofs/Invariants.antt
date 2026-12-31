@@ -4,20 +4,24 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌
 from Rattle.base.specs.Text use Bytes
+from Rattle.layout.specs.Internal.Functions use answers_of
+from Rattle.layout.specs.Shape use at_field, offsets_in
 from Rattle.mir.contracts use bytes-Writer-read-Hidden
 from Rattle.mir.specs.Bodies use arms_with, body_of
-from Rattle.mir.specs.Meaning use int_ty_of, ty_of
-from Rattle.mir.types use ty-Ty as Mir-Ty
+from Rattle.mir.specs.Meaning use int_ty_of, operand_of, ty_of
+from Rattle.mir.types use rvalue-Operand as Mir-Operand, ty-Ty as Mir-Ty
 use Rattle.riscv_backend.crate.given {𝓁} as goal
 from Rattle.riscv_backend.specs.Emits use Emits
 from Rattle.riscv_backend.specs.Lemmas.Puts use arms_before
 from Rattle.riscv_backend.specs.Puts use Puts, before, joined
+from Rattle.riscv_backend.specs.Shapes use shapes_from, shapes_in
 from Rattle.riscv_refinement.specs.Code use
-    code_arms, code_body, code_tests, end_from, has_code, homes_from, natural, scalar_of,
-    store_parameters
+    bytes_of, code_arms, code_body, code_fields, code_tests, end_from, has_code, has_place,
+    homes_from, scalar_of, store_parameters
 from RattleLanguage.Options use all
 from RattleLanguage.Syntax use Arms, Body
-from std.Bool use true
+from native.List use length
+from std.Bool use Bool, true
 from std.List use List, map, ◌++◌
 from std.Option use some
 from std.Path use ◌≡◌
@@ -27,6 +31,15 @@ function-have_code = record {
   loop-ty = λ now.
       all (λ ty. has_code (scalar_of ty)) (map ty_of now.ty-iterator) ≡ true
       → all (λ ty. has_code (scalar_of ty)) (map ty_of now.args.types) ≡ true;
+}
+
+abbrev pub function-have_places : goal.function-have_places-given {0}
+function-have_places = record {
+  loop-ty = λ now.
+      let have : List Mir-Ty → Bool = λ types.
+        all (has_place (shapes_from now.args.has_terms (answers_of now.args.layouts.now)))
+          (map ty_of types) in
+      have now.ty-iterator ≡ true → have now.args.types ≡ true;
 }
 
 abbrev pub function-store_parameters : goal.function-store_parameters-given {0}
@@ -53,8 +66,8 @@ body-put_body = record {
       (done : Body) × (before now.statements done ≡ body_of now.args.body)
       × Puts now.args.ending.old
           (λ below targets.
-            code_body natural (map ty_of now.args.types.now) now.args.frame.now.size below targets
-              done)
+            code_body (shapes_in now.args.frame.now) (map ty_of now.args.types.now)
+              now.args.frame.now.size below targets done)
           now.ending.old;
 }
 
@@ -65,8 +78,8 @@ body-put_arms = record {
         ≡ arms_with body_of now.args.arms now.args.otherwise)
       × Puts now.args.ending.old
           (λ below targets.
-            code_arms natural (map ty_of now.args.types.now) now.args.frame.now.size
-              (int_ty_of now.args.own) below targets done)
+            code_arms (shapes_in now.args.frame.now) (map ty_of now.args.types.now)
+              now.args.frame.now.size (int_ty_of now.args.own) below targets done)
           now.ending.old;
 }
 
@@ -87,10 +100,23 @@ ending-impl-Ending-append_to = record {
 
 abbrev pub frame-lay_out : goal.frame-lay_out-given {0}
 frame-lay_out = record {
-  loop-end = λ now.
-      let sizes_of : List Mir-Ty → List ℕ = λ types. map natural.bytes (map ty_of types) in
+  loop-ty = λ now.
+      let sizes_of : List Mir-Ty → List ℕ = λ types.
+        map (bytes_of (shapes_from now.has_terms (answers_of now.layouts.now))) (map ty_of types) in
       (homes_from 0 (sizes_of now.args.types.now)
-        ≡ now.homes ++ homes_from now.end (sizes_of now.iterator))
-      × (end_from 0 (sizes_of now.args.types.now) ≡ end_from now.end (sizes_of now.iterator))
+        ≡ now.homes ++ homes_from now.end (sizes_of now.ty-iterator))
+      × (end_from 0 (sizes_of now.args.types.now) ≡ end_from now.end (sizes_of now.ty-iterator))
       × now.end < 2032;
+}
+
+abbrev pub structs-construct : goal.structs-construct-given {0}
+structs-construct = record {
+  loop-left = λ now.
+      (done : List Mir-Operand) × (now.left ++ done ≡ now.args.sources)
+      × Emits now.args.out.old
+          (code_fields (shapes_in now.args.frame.now) (map ty_of now.args.types.now)
+            now.args.frame.now.homes now.args.home
+            (λ index. at_field (offsets_in now.shape.now.parts) 0 index) (length now.left)
+            (map operand_of done))
+          now.out.old;
 }

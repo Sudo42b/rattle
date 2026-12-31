@@ -11,6 +11,7 @@ ghost { use Rattle.riscv_refinement.specs.Code };
 ghost { from Rattle.riscv_refinement.specs.Convention use widened };
 ghost { from RattleLanguage.Syntax use cast, int, saturating_cast };
 ghost { from RattleLanguage.Types use scalar };
+ghost { from std.List use map };
 ghost { from std.Option use some };
 
 use crate::bits::move_bits;
@@ -49,6 +50,22 @@ pub(crate) fn scalar_of(ty: Ty) -> Option<Scalar>
     }
 }
 
+/// The scalar that an operand is, if it has code.
+pub(crate) fn operand_scalar(types: &[Ty], source: Operand) -> Option<Scalar>
+    ensures {
+        (kind : _)
+        → result ≡ Some kind
+        → Code.operand_scalar (map ty_of types.now) (operand_of source) ≡ some (kind_of kind)
+    }
+{
+    let ty = match source {
+        Operand::Copy(local) => *types.get(local as usize)?,
+        Operand::Constant(ty, _) => ty,
+        Operand::WideConstant(..) => return None,
+    };
+    scalar_of(ty)
+}
+
 /// Extends the sign of the low bits, whose top one has the value `half`.
 fn extend(low: u64, half: u64) -> u64
     requires { (low < 2 * half) × (half ≤ 2 ^ 31) }
@@ -76,16 +93,18 @@ pub(crate) fn widen(own: IntTy, bits: u64) -> u64
 
 pub(crate) fn load_operand(
     out: &mut Vec<u8>,
+    types: &[Ty],
     homes: &[u32],
     d: Register,
     operand: Operand,
 ) -> Option<()>
     requires { AreNear homes.now }
-    ensures { OnSome result (Emits out.old (Code.load_operand homes.now d (operand_of operand)) out.new) }
+    ensures { OnSome result (Emits out.old (Code.load_operand (map ty_of types.now) homes.now d (operand_of operand)) out.new) }
 {
     match operand {
         Operand::Copy(local) => {
             let home = *homes.get(local as usize)?;
+            scalar_of(*types.get(local as usize)?)?;
             load_home(out, d, home);
         }
         Operand::Constant(ty, bits) => match scalar_of(ty)? {
@@ -352,11 +371,18 @@ fn cross(out: &mut Vec<u8>, from: IntTy, to: IntTy)
     }
 }
 
-fn convert(out: &mut Vec<u8>, homes: &[u32], from: Ty, to: Ty, source: Operand) -> Option<()>
+fn convert(
+    out: &mut Vec<u8>,
+    types: &[Ty],
+    homes: &[u32],
+    from: Ty,
+    to: Ty,
+    source: Operand,
+) -> Option<()>
     requires { AreNear homes.now }
     ensures {
         OnSome result
-          (Emits out.old (Code.code_rvalue homes.now (cast (ty_of from) (ty_of to) (operand_of source)))
+          (Emits out.old (Code.code_rvalue (map ty_of types.now) homes.now (cast (ty_of from) (ty_of to) (operand_of source)))
             out.new)
     }
 {
@@ -364,7 +390,7 @@ fn convert(out: &mut Vec<u8>, homes: &[u32], from: Ty, to: Ty, source: Operand) 
     let Scalar::Int(to) = scalar_of(to)? else {
         return None;
     };
-    load_operand(out, homes, T0, source)?;
+    load_operand(out, types, homes, T0, source)?;
     match from {
         Scalar::Int(from) => {
             cross(out, from, to);
@@ -378,6 +404,7 @@ fn convert(out: &mut Vec<u8>, homes: &[u32], from: Ty, to: Ty, source: Operand) 
 
 fn convert_saturating(
     out: &mut Vec<u8>,
+    types: &[Ty],
     homes: &[u32],
     from: Ty,
     to: Ty,
@@ -387,7 +414,7 @@ fn convert_saturating(
     ensures {
         OnSome result
           (Emits out.old
-            (Code.code_rvalue homes.now (saturating_cast (ty_of from) (ty_of to) (operand_of source)))
+            (Code.code_rvalue (map ty_of types.now) homes.now (saturating_cast (ty_of from) (ty_of to) (operand_of source)))
             out.new)
     }
 {
@@ -397,7 +424,7 @@ fn convert_saturating(
     let Scalar::Int(to) = scalar_of(to)? else {
         return None;
     };
-    load_operand(out, homes, T0, source)?;
+    load_operand(out, types, homes, T0, source)?;
     let signed = from.is_signed();
     unextend(out, from);
     extend_sign(out, signed, T2, T0);
@@ -406,7 +433,7 @@ fn convert_saturating(
 }
 
 /// How a load or store moves such a value, and whether a load widens it with zeros.
-fn width_of(kind: Scalar) -> (bool, Width)
+pub(crate) fn width_of(kind: Scalar) -> (bool, Width)
     ensures {
         (result.0 ≡ Code.has_zeros (kind_of kind)) × (result.1 ≡ Code.width_of (kind_of kind))
     }
@@ -422,17 +449,17 @@ fn width_of(kind: Scalar) -> (bool, Width)
 }
 
 /// Leaves the value there in `t0`.
-fn load_from(out: &mut Vec<u8>, homes: &[u32], place: Place<'_>) -> Option<()>
+fn load_from(out: &mut Vec<u8>, types: &[Ty], homes: &[u32], place: Place<'_>) -> Option<()>
     requires { AreNear homes.now }
     ensures {
-        OnSome result (Emits out.old (Code.code_load Code.natural homes.now (place_of place)) out.new)
+        OnSome result (Emits out.old (Code.code_load Code.natural (map ty_of types.now) homes.now (place_of place)) out.new)
     }
 {
     if place.projections.len() > 0 {
         return None;
     }
     let kind = scalar_of(place.ty)?;
-    load_operand(out, homes, T0, place.pointer)?;
+    load_operand(out, types, homes, T0, place.pointer)?;
     let (has_zeros, width) = width_of(kind);
     emit(out, Load(T0, has_zeros, width, T0, 0));
     Some(())
@@ -440,6 +467,7 @@ fn load_from(out: &mut Vec<u8>, homes: &[u32], place: Place<'_>) -> Option<()>
 
 pub(crate) fn store_to(
     out: &mut Vec<u8>,
+    types: &[Ty],
     homes: &[u32],
     place: Place<'_>,
     source: Operand,
@@ -448,7 +476,7 @@ pub(crate) fn store_to(
     ensures {
         OnSome result (
           Emits out.old
-            (Code.code_store Code.natural homes.now (place_of place) (operand_of source))
+            (Code.code_store Code.natural (map ty_of types.now) homes.now (place_of place) (operand_of source))
             out.new)
     }
 {
@@ -456,38 +484,43 @@ pub(crate) fn store_to(
         return None;
     }
     let kind = scalar_of(place.ty)?;
-    load_operand(out, homes, T0, place.pointer)?;
-    load_operand(out, homes, T1, source)?;
+    load_operand(out, types, homes, T0, place.pointer)?;
+    load_operand(out, types, homes, T1, source)?;
     let (_, width) = width_of(kind);
     emit(out, Store(width, T1, T0, 0));
     Some(())
 }
 
 /// Leaves the value in `t0`.
-pub(crate) fn compute(out: &mut Vec<u8>, homes: &[u32], value: Rvalue<'_>) -> Option<()>
+pub(crate) fn compute(
+    out: &mut Vec<u8>,
+    types: &[Ty],
+    homes: &[u32],
+    value: Rvalue<'_>,
+) -> Option<()>
     requires { AreNear homes.now }
-    ensures { OnSome result (Emits out.old (Code.code_value Code.natural homes.now (rvalue_of value)) out.new) }
+    ensures { OnSome result (Emits out.old (Code.code_value Code.natural (map ty_of types.now) homes.now (rvalue_of value)) out.new) }
 {
     match value {
-        Rvalue::Operand(source) => load_operand(out, homes, T0, source),
+        Rvalue::Operand(source) => load_operand(out, types, homes, T0, source),
         Rvalue::Binary(op, ty, left, right) => {
             let kind = scalar_of(ty)?;
-            load_operand(out, homes, T0, left)?;
-            load_operand(out, homes, T1, right)?;
+            load_operand(out, types, homes, T0, left)?;
+            load_operand(out, types, homes, T1, right)?;
             operate_on(out, op, kind)
         }
         Rvalue::Unary(op, ty, source) => {
             let kind = scalar_of(ty)?;
-            load_operand(out, homes, T0, source)?;
+            load_operand(out, types, homes, T0, source)?;
             operate_alone(out, op, kind)
         }
         Rvalue::Cast(from, to, source) | Rvalue::TruncatingCast(from, to, source) => {
-            convert(out, homes, from, to, source)
+            convert(out, types, homes, from, to, source)
         }
         Rvalue::SaturatingCast(from, to, source) => {
-            convert_saturating(out, homes, from, to, source)
+            convert_saturating(out, types, homes, from, to, source)
         }
-        Rvalue::Load(place) => load_from(out, homes, place),
+        Rvalue::Load(place) => load_from(out, types, homes, place),
         _ => None,
     }
 }

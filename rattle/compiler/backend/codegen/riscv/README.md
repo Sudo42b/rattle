@@ -10,6 +10,7 @@ Compiles MIR to RV64IM code, one function at a time, for the calling convention 
 | `refinement/specs/Processor.antt` | `Follows`, what is assumed of a chip |
 | `refinement/lemmas/Places.antt` | where code is in its function, and what holds where MIR goes first: at the head of a loop, a load or a store |
 | `refinement/lemmas/Contents.antt` | that a scalar's bytes in memory are those of its word |
+| `refinement/lemmas/Fields.antt`, `Structs.antt` | that a struct's bytes in its home are made of its fields' |
 | `refinement/lemmas/Theorem.antt` | that code does what its MIR does |
 | `refinement/lemmas/Sail.antt` | a chip made of the [model after Sail](../../../../rv64-model), which meets `Follows` |
 | `src/`, `proofs/` | the generator, and that it writes that code |
@@ -36,25 +37,29 @@ bazel build //compiler/backend/codegen/riscv/tests/fuzz:riscv_fuzz
 compiler/backend/codegen/riscv/tests/fuzz/compare.sh bazel-bin/compiler/backend/codegen/riscv/tests/fuzz/riscv_fuzz 1 8
 ```
 
-What it takes: functions with no generic parameters, up to 8 parameters and up to 253 locals, all of them `bool`s, pointers or integers of up to
-64 bits, whose body has assignments, stores, `cond`, `switch`, `block`, `loop`, `exit`, `return` and `unreachable`. A value is one of:
+What it takes: functions with no generic parameters, up to 8 parameters and a frame of less than 2 KiB. Their parameters and
+results are `bool`s, pointers or integers of up to 64 bits, and other locals may be structs too. The body has assignments, stores,
+`cond`, `switch`, `block`, `loop`, `exit`, `return` and `unreachable`. A value is one of:
 
 - an operand, or a load. These are all that a pointer can be so far
 - `+`, `-`, `*`, `/`, `%` or `abs` of integers, strict, wrapping or saturating, `<<` or `>>`, strict or wrapping, and rotations
 - `&`, `|`, `^`, NAND, NOT or a comparison, of integers or `bool`s, and `min`, `max`, `three_way` or a negation of integers
 - a count of the ones, the leading zeros or the trailing zeros of an integer, and its bytes or bits in reverse order
 - `bit_extract`, `bit_deposit` and `carryless_mul` of integers
+- a struct made of such fields, or one such field of a struct in a local
 - a cast from an integer or a `bool` to an integer, strict or truncating, and a saturating cast from an integer to an integer
 
 A load or store goes through a pointer to a scalar of such a type, with no projections.
 
-A function may have terms in its generics, as one that uses a struct has, if its `Layouts` says that each has a value. No local may
-have a term as its type yet, even one that stands for a scalar. For a function with terms, `bytes_implement` also asks that the
-`Layouts` is for the program (`IsFor`).
+A struct is a type with one variant and no tag. Its type is a term in the function's generics, and its `Layouts` gives the size and
+the offsets. `compile` refuses a function with a term that has no value, and one with a local whose type is any other term: one that
+stands for a scalar or an array, an enum with several variants or a tag, or a type that is too deep or too large for a layout. For a
+function with terms, `bytes_implement` also asks that the `Layouts` is for the program (`IsFor`).
 
 What is left out:
 
-- Everything else: arithmetic with two results, other places in memory, structs, calls, 128-bit integers, floats and atomics.
+- Everything else: arithmetic with two results, other places in memory, copies of whole structs, structs as arguments
+  or results, calls, 128-bit integers, floats and atomics.
 - A jump past more than 262,142 instructions, and a loop with more code than that. `compile` refuses both.
 - A proof that `compile` ends, as on x86.
 - A `Target` for RISC-V. The specs of functions still name x86-64's in places.

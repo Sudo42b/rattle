@@ -1,0 +1,68 @@
+-- What the code depends on of the function's layouts, as a `Layouts` answers.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.layout.specs.Internal.Functions use answers_of
+from Rattle.layout.specs.Shape use at_field, offsets_in, tags_in
+from Rattle.layout.specs.Soundness use Answers
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.layout.specs.Types.Shape use Shape
+from Rattle.layout.types use layouts-Kind as Kind
+from Rattle.mir.types use ty-Ty as Mir-Ty
+from Rattle.riscv_assembler.specs.Instructions use Sp, Store, T0
+from Rattle.riscv_backend.types use frame-Frame
+from Rattle.riscv_refinement.specs.Code use
+    Code, Shapes, field_kind, load_operand, natural, operand_scalar, struct_of, width_of
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use Operand, Ty, generic
+from RattleOwnership.References use RefValue
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- Only a term stands for a type with a shape.
+abbrev pub term_shape : Answers → Ty → Option ShapeId
+term_shape answers (generic index) = answers.shape (Mir-Ty.Term index)
+term_shape _ _ = none
+
+abbrev pub is_struct_kind : Kind → Bool
+is_struct_kind Kind.Instance = true
+is_struct_kind _ = false
+
+-- The layouts of a function without terms are never asked, so nothing need be known of them.
+abbrev pub shapes_from : (has_terms : Bool) → Answers → Shapes
+shapes_from has_terms answers = record {
+  align = natural.align;
+  shape = λ ty. cond has_terms (term_shape answers ty) none;
+  size = λ id. (answers.layout id).size;
+  is_instance = λ id. is_struct_kind (answers.kind id);
+  variant_count =
+      λ id. elim (answers.get id) [ some own ↦ length (offsets_in own.parts) | none ↦ 0 ];
+  offset = λ id variant index.
+      bind (answers.get id) λ own. at_field (offsets_in own.parts) variant index;
+  tag_of_variant = λ id variant.
+      bind (answers.get id) λ own. bind (get_elem? (tags_in own.parts) variant) λ tag. tag;
+}
+
+abbrev pub Frame : Type 0
+Frame = frame-Frame
+
+abbrev pub shapes_in : Frame → Shapes
+shapes_in frame = shapes_from frame.has_terms (answers_of frame.layouts.now)
+
+-- A struct's shape, as the semantics find it, or none.
+abbrev pub IsStructOf :
+    (has_terms : Bool) → Answers → Ty → Option (ShapeId × RefValue Shape) → Type 0
+IsStructOf has_terms answers ty none = struct_of (shapes_from has_terms answers) ty ≡ none
+IsStructOf has_terms answers ty (some found) =
+    (struct_of (shapes_from has_terms answers) ty ≡ some found.0)
+    × (answers.get found.0 ≡ some found.1.now)
+
+-- What `code_fields` has for one field
+abbrev pub code_field :
+    (types : List Ty) (homes : List ℕ) (home offset : ℕ) (source : Operand) → Code
+code_field types homes home offset source =
+    bind (field_kind natural types homes offset (operand_scalar types source)) λ kind.
+      bind (load_operand types homes T0 source)
+        λ first. some (first ++ [ Store (width_of kind) T0 Sp (home + offset) ])

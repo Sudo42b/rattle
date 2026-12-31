@@ -1,0 +1,194 @@
+//! The code of assignments, those of structs and their fields included.
+
+ghost { from Rattle.layout.specs.Internal.Functions use answers_of };
+ghost { from Rattle.mir.specs.Meaning use operand_of, rvalue_of, ty_of };
+ghost { from Rattle.riscv_assembler.specs.Machine use size as size_of };
+ghost { from Rattle.riscv_backend.specs.Emits use Emits, OnSome };
+ghost { from Rattle.riscv_backend.specs.Frames use AreNear, IsFrame };
+ghost { from Rattle.riscv_backend.specs.Shapes use IsStructOf, code_field, shapes_from, shapes_in };
+ghost { use Rattle.riscv_refinement.specs.Code };
+ghost { use RattleLanguage.Syntax };
+ghost { from std.List use map };
+
+use crate::body::collect;
+use crate::emit::{emit, store_home};
+use crate::frame::Frame;
+use crate::statement::{compute, load_operand, operand_scalar, scalar_of, width_of};
+use layout::{Kind, Layouts, Shape, ShapeId};
+use mir::{List, Operand, Rvalue, Ty};
+use riscv_assembler::Instruction::{Load, Store};
+use riscv_assembler::Register::{Sp, T0};
+use riscv_assembler::Width;
+
+/// The type's shape, if it has one variant and no tag.
+pub(crate) fn struct_of<'b>(
+    layouts: &'b Layouts<'_>,
+    has_terms: bool,
+    ty: Ty,
+) -> Option<(ShapeId, &'b Shape)>
+    ensures { IsStructOf has_terms (answers_of layouts.now) (ty_of ty) result }
+{
+    if !has_terms {
+        return None;
+    }
+    let Ty::Term(_) = ty else {
+        return None;
+    };
+    let id = layouts.shape(ty)?;
+    let Kind::Instance = layouts.kind(id) else {
+        return None;
+    };
+    let shape = layouts.find_shape(id)?;
+    if shape.variant_count() != 1 || shape.tag_of_variant(0).is_some() {
+        return None;
+    }
+    Some((id, shape))
+}
+
+/// Computes the value and leaves it in the target's home.
+pub(crate) fn assign(
+    out: &mut Vec<u8>,
+    types: &[Ty],
+    frame: &Frame<'_>,
+    target: u32,
+    home: u32,
+    value: Rvalue<'_>,
+) -> Option<()>
+    requires { IsFrame (map ty_of types.now) frame.now × (home < 2 ^ 11) }
+    ensures {
+        OnSome result (
+          Emits out.old
+            (Code.code_assign (shapes_in frame.now) (map ty_of types.now) frame.now.homes target home
+              (rvalue_of value))
+            out.new)
+    }
+{
+    match value {
+        Rvalue::Construct(_, variant, sources) => {
+            construct(out, types, frame, target, home, variant, sources)
+        }
+        Rvalue::Extract(Operand::Copy(source), variant, index) => {
+            extract(out, types, frame, target, home, source, variant, index)
+        }
+        _ => {
+            compute(out, types, &frame.homes, value)?;
+            store_home(out, T0, home);
+            Some(())
+        }
+    }
+}
+
+fn construct(
+    out: &mut Vec<u8>,
+    types: &[Ty],
+    frame: &Frame<'_>,
+    target: u32,
+    home: u32,
+    variant: u32,
+    sources: List<'_, Operand>,
+) -> Option<()>
+    requires { IsFrame (map ty_of types.now) frame.now × (home < 2 ^ 11) }
+    ensures {
+        (ty : _)
+        → OnSome result (
+          Emits out.old
+            (Code.code_assign (shapes_in frame.now) (map ty_of types.now) frame.now.homes target home
+              (Syntax.construct ty variant (map operand_of sources)))
+            out.new)
+    }
+{
+    let ty = *types.get(target as usize)?;
+    let (_, shape) = struct_of(frame.layouts, frame.has_terms, ty)?;
+    if variant != 0 {
+        return None;
+    }
+    let mut left = collect(sources);
+    // From the last to the first, so that each field's code comes after that of the later ones.
+    while let Some(source) = left.pop() {
+        let offset = shape.offset(0, left.len() as u64)?;
+        put_field(out, types, &frame.homes, home, offset, source)?;
+    }
+    Some(())
+}
+
+/// Stores an operand at this offset in the home.
+fn put_field(
+    out: &mut Vec<u8>,
+    types: &[Ty],
+    homes: &[u32],
+    home: u32,
+    offset: u64,
+    source: Operand,
+) -> Option<()>
+    requires { AreNear homes.now × (home < 2 ^ 11) }
+    ensures {
+        OnSome result (
+          Emits out.old
+            (code_field (map ty_of types.now) homes.now home offset (operand_of source)) out.new)
+    }
+{
+    let kind = operand_scalar(types, source)?;
+    let (_, width) = width_of(kind);
+    let at = reach(home, offset, width)?;
+    load_operand(out, types, homes, T0, source)?;
+    emit(out, Store(width, T0, Sp, at));
+    Some(())
+}
+
+fn extract(
+    out: &mut Vec<u8>,
+    types: &[Ty],
+    frame: &Frame<'_>,
+    target: u32,
+    home: u32,
+    source: u32,
+    variant: u32,
+    index: u32,
+) -> Option<()>
+    requires { IsFrame (map ty_of types.now) frame.now × (home < 2 ^ 11) }
+    ensures {
+        OnSome result (
+          Emits out.old
+            (Code.code_assign (shapes_in frame.now) (map ty_of types.now) frame.now.homes target home
+              (Syntax.extract (Syntax.copy source) variant index))
+            out.new)
+    }
+{
+    if variant != 0 {
+        return None;
+    }
+    let ty = *types.get(source as usize)?;
+    let (_, shape) = struct_of(frame.layouts, frame.has_terms, ty)?;
+    let from = *frame.homes.get(source as usize)?;
+    let offset = shape.offset(0, index as u64)?;
+    let kind = operand_scalar(types, Operand::Copy(target))?;
+    let (has_zeros, width) = width_of(kind);
+    if from >= 1 << 11 {
+        return None;
+    }
+    let at = reach(from, offset, width)?;
+    emit(out, Load(T0, has_zeros, width, Sp, at));
+    store_home(out, T0, home);
+    Some(())
+}
+
+/// How far above `sp` such a field is, if one instruction reaches it and it is aligned.
+fn reach(home: u32, offset: u64, width: Width) -> Option<u32>
+    requires { home < 2 ^ 11 }
+    ensures {
+        (at : _)
+        → result ≡ Some at
+        → (at ≡ home + offset) × (at < 2 ^ 11) × (offset % size_of width ≡ 0)
+    }
+{
+    let size = match width {
+        Width::Bits8 => 1,
+        Width::Bits16 => 2,
+        Width::Bits32 => 4,
+        Width::Bits64 => 8,
+    };
+    if offset >= 2048 - home as u64 || offset % size != 0 {
+        return None;
+    }
+    Some(home + offset as u32)
+}

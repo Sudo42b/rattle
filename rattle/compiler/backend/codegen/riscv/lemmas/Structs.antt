@@ -1,0 +1,93 @@
+-- The code of a struct's fields, and of the assignments that go through no struct.
+
+from Prim use rw, ⊥
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌
+from Rattle.base.specs.Text use Bytes
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.mir.specs.Meaning use rvalue_of
+from Rattle.mir.specs.Types.Rvalues.Rvalue use Rvalue as Mir-Rvalue
+from Rattle.mir.types use
+    rvalue-Operand as Mir-Operand, rvalue-Rvalue as Mir-Rvalue-variants, ty-Ty as Mir-Ty
+from Rattle.riscv_assembler.specs.Instructions use Load, Sp, Store, T0
+from Rattle.riscv_backend.specs.Emits use Emits
+from Rattle.riscv_backend.specs.Lemmas.Emits use both, known_code, some-same
+from Rattle.riscv_backend.specs.Shapes use code_field
+from Rattle.riscv_refinement.specs.Code use
+    Scalar, Shapes, code_assign, code_fields, code_value, field_kind, has_code, has_zeros,
+    load_operand, moved_bytes, operand_scalar, scalar_of, store_home, struct_at, width_of
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Local, Operand, Rvalue, Ty, construct, copy
+from native.List use get_elem?
+from std.Bool use true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, some
+from std.Path use refl, subst, sym, ◌≡◌
+
+-- The code of the later fields comes first.
+pub field_more :
+    (shapes : Shapes) (types : List Ty) (homes : List ℕ) (home : ℕ) (offset : ℕ → Option ℕ)
+    (index at : ℕ) (source : Operand) (rest : List Operand) {a b c : Bytes}
+    → offset index ≡ some at
+    → (others : Emits a (code_fields shapes types homes home offset (index + 1) rest) b)
+      (it : Emits b (code_field types homes home at source) c)
+    → Emits a (code_fields shapes types homes home offset index (source ∷ rest)) c
+field_more shapes types homes home offset index at source rest is others it =
+    let (kind, is_kind, more) =
+      bind_found (field_kind shapes types homes at (operand_scalar types source)) _ it.is_code in
+    let (first, is_first, same) = bind_found (load_operand types homes T0 source) _ more in
+    rw (others.is_code, is, is_kind, is_first)
+      (both (known_code others)
+        (subst (λ code. Emits _ (some code) _) (sym (some-same same)) (known_code it)))
+
+pub one_field :
+    (types : List Ty) (homes : List ℕ) (home offset : ℕ) (source : Operand) (kind : Scalar)
+    {a b c : Bytes}
+    → operand_scalar types source ≡ some kind
+    → has_code (some kind) ≡ true
+    → offset % moved_bytes kind ≡ 0
+    → Emits a (load_operand types homes T0 source) b
+    → Emits b (some [ Store (width_of kind) T0 Sp (home + offset) ]) c
+    → Emits a (code_field types homes home offset source) c
+one_field types homes home offset source kind is code aligned first second =
+    rw (is, code, aligned, first.is_code) (both (known_code first) second)
+
+mod _ (shapes : Shapes) (types : List Ty) (homes : List ℕ) (target : Local) (home : ℕ) where
+  pub filled : (ty : Ty) (sources : List Operand) (id : ShapeId) {a b : Bytes}
+      → struct_at shapes types homes target ≡ some id
+      → Emits a (code_fields shapes types homes home (shapes.offset id 0) 0 sources) b
+      → Emits a (code_assign shapes types homes target home (construct ty 0 sources)) b
+  filled ty sources id is it = rw is it
+
+  pub taken : (source index : ℕ) (id : ShapeId) (from at : ℕ) (kind : Scalar) {a b c : Bytes}
+      → struct_at shapes types homes source ≡ some id
+      → get_elem? homes source ≡ some from
+      → shapes.offset id 0 index ≡ some at
+      → bind (get_elem? types target) scalar_of ≡ some kind
+      → has_code (some kind) ≡ true
+      → at % moved_bytes kind ≡ 0
+      → Emits a (some [ Load T0 (has_zeros kind) (width_of kind) Sp (from + at) ]) b
+      → Emits b (some [ store_home T0 home ]) c
+      → Emits a
+          (code_assign shapes types homes target home (Rvalue.extract (copy source) 0 index))
+          c
+  taken source index id from at kind is is_from is_at is_kind code aligned first second =
+      rw (is, is_from, is_at, is_kind, code, aligned) (both first second)
+
+  -- No other value takes a struct apart or puts one together.
+  pub no_struct_in : (value : Mir-Rvalue)
+      → ((ty : Mir-Ty) (variant : ℕ) (sources : List Mir-Operand)
+          → value ≡ Mir-Rvalue-variants.Construct ty variant sources
+          → ⊥)
+      → ((source variant index : ℕ)
+          → value ≡ Mir-Rvalue-variants.Extract (Mir-Operand.Copy source) variant index
+          → ⊥)
+      → code_assign shapes types homes target home (rvalue_of value)
+        ≡ bind
+            (code_value shapes types homes (rvalue_of value))
+            λ first. some (first ++ [ store_home T0 home ])
+  no_struct_in (Mir-Rvalue-variants.Construct ty variant sources) never _ =
+      absurd (never ty variant sources refl)
+  no_struct_in (Mir-Rvalue-variants.Extract (Mir-Operand.Copy source) variant index) _ never =
+      absurd (never source variant index refl)
+  no_struct_in _ _ _ = refl

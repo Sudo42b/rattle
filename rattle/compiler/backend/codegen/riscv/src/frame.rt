@@ -2,32 +2,69 @@
 
 ghost { from Rattle.mir.specs.Meaning use ty_of };
 ghost { from Rattle.riscv_backend.specs.Frames use IsFrame };
+ghost { from Rattle.riscv_refinement.specs.Code use home_bytes };
 ghost { from std.List use map };
 
+use crate::structs::struct_of;
+use layout::Layouts;
 use mir::Ty;
 
 #[derive(Drop)]
-pub(crate) struct Frame {
+pub(crate) struct Frame<'a> {
     /// How far above `sp` each local's home starts.
     pub(crate) homes: Vec<u32>,
     pub(crate) size: u32,
+    pub(crate) layouts: &'a Layouts<'a>,
+    /// Whether the function's generics have any. Only then are its layouts asked.
+    pub(crate) has_terms: bool,
 }
 
 /// Gives each local a home, or `None` if the frame's size doesn't fit an immediate of either sign.
-/// A word holds a value of each type that has code.
-pub(crate) fn lay_out(types: &[Ty]) -> Option<Frame>
-    ensures { (frame : _) → result ≡ Some frame → IsFrame (map ty_of types.now) frame }
+/// Each has a whole number of words: one for a scalar, and at least the size of a struct.
+pub(crate) fn lay_out<'a>(
+    types: &[Ty],
+    layouts: &'a Layouts<'a>,
+    has_terms: bool,
+) -> Option<Frame<'a>>
+    ensures {
+        (frame : _)
+        → result ≡ Some frame
+        → IsFrame (map ty_of types.now) frame
+          × (frame.layouts ≡ layouts)
+          × (frame.has_terms ≡ has_terms)
+    }
 {
     let mut homes = Vec::new();
     let mut end = 0;
-    for _ in types {
-        if end >= 2024 {
+    for ty in types {
+        let room = match struct_of(layouts, has_terms, *ty) {
+            Some((id, _)) => room_for(layouts.layout(id).size())?,
+            None => 8,
+        };
+        if room >= 2032 - end {
             return None;
         }
         homes.push(end);
-        end += 8;
+        end += room;
     }
     // `sp` stays a multiple of 16, and the size is never 0.
     let size = (end / 16 + 1) * 16;
-    Some(Frame { homes, size })
+    Some(Frame {
+        homes,
+        size,
+        layouts,
+        has_terms,
+    })
+}
+
+fn room_for(size: u64) -> Option<u32>
+    ensures { (room : _) → result ≡ Some room → room ≡ home_bytes size }
+{
+    if size <= 8 {
+        return Some(8);
+    }
+    if size >= 2032 {
+        return None;
+    }
+    Some((size as u32 + 7) / 8 * 8)
 }

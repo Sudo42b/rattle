@@ -43,14 +43,14 @@ mod _ (align : Ty → Option ℕ) (those : Shapes) (types : List Ty) (size : ℕ
     in_statement below targets (Statement.cond condition on_true on_false) none_do =
         let (first, second) = neither (accesses on_true) (accesses on_false) none_do in
         rw (in_body below targets on_false second) (
-          then_alike (load_operand (homes_of those types) T0 condition) λ _.
+          then_alike (load_operand types (homes_of those types) T0 condition) λ _.
             then_alike (code_body those types size below targets on_false) λ other.
               then_alike (jump (length other)) λ finish.
                 rw (in_body (length finish + (length other + below)) targets on_true first) refl)
     in_statement below targets (switch source arms) none_do =
-        then_alike (load_operand (homes_of those types) T0 source) λ test.
+        then_alike (load_operand types (homes_of those types) T0 source) λ test.
           by_kind (λ (own : IntTy). in_arms own below targets arms none_do) test
-            (operand_scalar those types size source)
+            (operand_scalar types source)
       where
         by_kind :
             ((own : IntTy)

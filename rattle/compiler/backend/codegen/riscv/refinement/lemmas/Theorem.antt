@@ -13,8 +13,8 @@ from Rattle.riscv_assembler.specs.Instructions use
 from Rattle.riscv_assembler.specs.Machine use
     CanExecute, Core, access_of, destination, effective, execute, read, read_number, set, stored
 from Rattle.riscv_refinement.specs.Code use
-    AreSound, Plan, Scalar, code_body, code_of, frame_size, has_code, has_zeros, homes_of,
-    is_covered, moved_bytes, scalar_of, store_home, store_parameters, width_of
+    AreSound, Plan, Scalar, code_body, code_of, frame_size, has_code, has_place, has_zeros,
+    homes_of, is_covered, moved_bytes, scalar_of, store_home, store_parameters, width_of
 from Rattle.riscv_refinement.specs.Convention use
     HasReturned, Holds, IsStart, Passing, Signature, arguments_end, direct_passing, in_word,
     signature_by, signature_of, type_of, widened, word_bytes, word_passing, word_register
@@ -35,7 +35,8 @@ from Rattle.riscv_refinement.specs.Lemmas.Places use AreTyped, IsHead, IsLoad, I
 from Rattle.riscv_refinement.specs.Lemmas.Runs use
     HasRest, HasRoom, InFrame, Runs, RunsOn, is_scratch, next_is, sets, stored_elsewhere, with_end
 from Rattle.riscv_refinement.specs.Lemmas.Trees use
-    HaveCode, HaveValues, IsEntered, body_tree, entered, enters, known_arguments, own_context
+    HaveCode, HaveValues, IsEntered, Starts, body_tree, entered, enters, known_arguments,
+    own_context
 from Rattle.riscv_refinement.specs.Lemmas.Values use
     AnyProvenance, CanCarry, HasPublic, IsA, any_public, is_bool, is_int, is_ptr, type_of_scalar
 from Rattle.riscv_refinement.specs.Lemmas.Words use wide_from_low, word_low, word_of, word_small
@@ -68,7 +69,7 @@ from RattleFunction.Simulation use
 from RattleInstances.Thread use ThreadStep, chooses, reserves
 from RattleLanguage.Bytes use Bytes, Range, end_of, in_range, range
 from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, load, store
-from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Options use all, bind, only_if
 from RattleLanguage.Proofs.Options use bind_found
 from RattleLanguage.Syntax use FunctionId, Ty, local_types
 from RattleLanguage.Target use bits64, little_endian
@@ -98,7 +99,8 @@ pub record IsCovered (plan : Plan) (code : List Instruction) : Type 0 where
   pub are_few : length plan.f.parameters ≤ 8
   pub is_small : frame_size plan.shapes (local_types plan.f) < 2 ^ 11
   pub has_result : has_code (scalar_of plan.f.result) ≡ true
-  pub have : HaveCode (local_types plan.f)
+  pub have : HaveCode plan.f.parameters
+  pub places : all (has_place plan.shapes) plan.f.variables ≡ true
   pub body : List Instruction
   pub is_body :
       code_body plan.shapes
@@ -151,6 +153,7 @@ covered plan code is = by_test (is_covered plan) refl is
           is_small = grind_qf only passes;
           has_result = grind_qf only passes;
           have = grind_qf only passes;
+          places = grind_qf only passes;
           body = body;
           is_body = is_body;
           is_code = some-injective (whole body) code made;
@@ -164,12 +167,6 @@ is_within : {A : Type 0} (list : List A) (index : ℕ) (a : A)
 is_within [] _ a never = absurd (none-ne-some a never)
 is_within (_ ∷ _) zero _ _ = omega
 is_within (_ ∷ rest) (suc index) a found = omega only (is_within rest index a found)
-
-parameters_have :
-    (parameters others : List Ty) → HaveCode (parameters ++ others) → HaveCode parameters
-parameters_have [] _ _ = refl
-parameters_have (ty ∷ rest) others have =
-    let more = parameters_have rest others (grind_qf only have) in grind_qf only (have, more)
 
 typed_arguments :
     {Public : Provenance → Type 0} (context : Context) (arguments : List Value)
@@ -273,7 +270,8 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
     (is_little : setting.program.declarations.target.endianness ≡ little_endian) (id : FunctionId)
     (plan : Plan) (code : List Instruction) (has_mir : setting.program.functions id ≡ some plan.f)
     (is_code : code_of plan ≡ some code)
-    (are_sound : AreSound plan.shapes (own_context setting.program.declarations plan.f.generics))
+    (sound : Starts setting.program.declarations plan.f.generics
+      → AreSound plan.shapes (own_context setting.program.declarations plan.f.generics))
     (have_values : HaveValues setting.program.declarations plan.f.generics)
     (is_placed : (callee : Callee) (result : Concrete) (way address : ℕ)
       → callee.id ≡ id
@@ -354,7 +352,7 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
     abbrev Entered : Type 0
     Entered =
         IsEntered setting.program.declarations has_words plan.f c.is_plain have_values c.has_result
-          c.have site.callee.generic_args site.arguments site.result_type
+          plan.shapes sound c.have c.places site.callee.generic_args site.arguments site.result_type
 
     -- Where the function's code ends
     abbrev over : ℕ
@@ -500,13 +498,15 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
           tt
 
     mod _ (e : Entered) (valid : IsValid processor setting base) where
+      are_sound : AreSound plan.shapes context
+      are_sound = sound e.starts
+
       abbrev arguments : List Value
       arguments = site.arguments
 
       known : AreKnown AnyProvenance (get_elem? arguments)
       known =
-          known_arguments context has_words arguments plan.f.parameters
-            (parameters_have plan.f.parameters plan.f.variables c.have) e.are_typed
+          known_arguments context has_words arguments plan.f.parameters c.have e.are_typed
             λ _ value _. any_public value
 
       counts : length plan.f.parameters ≡ length arguments
@@ -596,14 +596,14 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
 
       known_here : AreKnown (IsPublic Describes start.memory) (get_elem? arguments)
       known_here =
-          known_arguments context has_words arguments plan.f.parameters
-            (parameters_have plan.f.parameters plan.f.variables c.have) e.are_typed are_public
+          known_arguments context has_words arguments plan.f.parameters c.have e.are_typed
+            are_public
 
       -- ## The run
 
       body_is :
           tree ≡ body_tree setting.program.declarations has_words plan.f c.is_plain have_values
-            c.has_result c.have arguments
+            c.has_result plan.shapes sound c.have c.places arguments
       body_is = e.is_tree
 
       mod _ {memory : Memory} {seen : ℕ → ℕ} (touched : List Access) (holding : Holding memory seen)
@@ -637,7 +637,8 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
         exits :
             {left : Tree (Op ⊕ Call) Value} (steps : ℕ) (registers : chip.Registers)
             (there amount : ℕ) (last : Core)
-            (done : IsDone context has_words {Public = Public} tt plan.f plan.shapes are_sound
+            (done : IsDone context is_little has_words {Public = Public} tt plan.f plan.shapes
+              are_sound
               (core_with seen)
               low top ending left there last)
             → Shows chip registers there last
@@ -721,7 +722,7 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
             (registers : chip.Registers) (amount there : ℕ) (last : Core)
             → from.steps < steps
             → from.instructions < amount
-            → Finishes context has_words {Public = Public} tt plan.f plan.shapes are_sound
+            → Finishes context is_little has_words {Public = Public} tt plan.f plan.shapes are_sound
                 (core_with seen)
                 low top ending setting.image over left there last
             → Shows chip registers there last
@@ -769,7 +770,7 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
 
         abbrev Goes : Tree (Op ⊕ Call) Value → ℕ → Core → Type 0
         Goes left = RunsOn setting.image mine (
-            Finishes context has_words {Public = Public} tt plan.f plan.shapes are_sound
+            Finishes context is_little has_words {Public = Public} tt plan.f plan.shapes are_sound
               (core_with seen) low top ending setting.image over left)
 
         goes_on :
@@ -807,9 +808,9 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
                 (standing memory touched left steps registers now.bytes amount)
         goes_again from left steps registers amount here now more_steps more at shows =
             let (next, is_step, run) =
-              runs_from_head context has_words {Public = Public} tt plan.f plan.shapes are_sound
-                (core_with seen) low top ending is_low room refl s.can_return (number_is_word 1)
-                c.have (λ _. refl) at in
+              runs_from_head context is_little has_words {Public = Public} tt plan.f plan.shapes
+                are_sound (core_with seen) low top ending is_low room refl s.can_return
+                (number_is_word 1) (λ _. refl) at in
             let is_root : root left ≡ choose (fin 0) (λ _. next) =
               ap root is_step ∙ root-node (choose (fin 0) λ _. next) in
             by_step
@@ -899,7 +900,7 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
                 (access_of i now)
             → execute i here now ≡ last
             → Runs setting.image mine
-                (Finishes context has_words {Public = IsPublic Describes after} tt plan.f
+                (Finishes context is_little has_words {Public = IsPublic Describes after} tt plan.f
                   plan.shapes are_sound
                   (core_with now_seen)
                   low top ending setting.image over tree)
@@ -913,8 +914,9 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
             let is_near : end_of mine < 2 ^ 47 = omega only (is_top_low, room.is_size) in
             let state = standing after later tree (suc steps) registers now.bytes amount in
             let Then : ℕ → Core → Type 0 = Runs setting.image mine (
-              Finishes context has_words {Public = IsPublic Describes after} tt plan.f plan.shapes
-                are_sound (core_with now_seen) low top ending setting.image over tree) in
+              Finishes context is_little has_words {Public = IsPublic Describes after} tt plan.f
+                plan.shapes are_sound (core_with now_seen) low top ending setting.image over
+                tree) in
             one_step follows it setting mine is_near state i has.0.0 has.0.1 can registers amount
               allows shows
               λ moved now_shows.
@@ -1014,8 +1016,9 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
                   loaded_stands well_formed at.pointer is_shared size positive Describes now.bytes
                     loaded loads agrees in
                 let (is_a, is_word) =
-                  decodes context.declarations is_little has_words Describes memory at.kind loaded
-                    value at.pointer.address now.bytes at.can frame.are_bytes stands is in
+                  decodes context.declarations is_little has_words (IsPublic Describes memory) tt
+                    at.kind loaded value at.pointer.address now.bytes at.can frame.are_bytes stands
+                    is in
                 let same_tree : onward loaded ≡ finishing value =
                   ap
                     (λ found.
@@ -1037,8 +1040,8 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
                   ap
                     (λ a.
                       set T0
-                        (loaded_word context.declarations is_little has_words Describes memory
-                          at.kind a now.bytes)
+                        (loaded_word context.declarations is_little has_words
+                          (IsPublic Describes memory) tt at.kind a now.bytes)
                         now)
                     is_address
                   ∙ ap (λ w. set T0 w now) is_word in
@@ -1052,9 +1055,9 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
                     (set T0 (word_of value) now) (store_home T0 at.home ∷ at.at.rest) at.at.is_here
                     tt refl (subst (λ a. AllPass can_read (range a size)) (sym is_address) passes)
                     word
-                    (runs_from_load context has_words {Public = IsPublic Describes memory} tt plan.f
-                      plan.shapes are_sound (core_with seen) low top ending is_low room refl
-                      s.can_return (number_is_word 1) c.have (λ _. refl) at value is_a
+                    (runs_from_load context is_little has_words {Public = IsPublic Describes memory}
+                      tt plan.f plan.shapes are_sound (core_with seen) low top ending is_low room
+                      refl s.can_return (number_is_word 1) (λ _. refl) at value is_a
                       (set T0 (word_of value) now) loads_it.0 loads_it.1))
 
         goes_store :
@@ -1108,8 +1111,8 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
                 let address = at.pointer.address in
                 let now_seen : ℕ → ℕ = stored size address word seen in
                 let stands =
-                  encodes context.declarations is_little has_words Describes memory at.kind at.own
-                    at.value at.its address seen at.can at.is at.encodes in
+                  encodes context.declarations is_little has_words (IsPublic Describes memory) tt
+                    at.kind at.own at.value at.its address seen at.can at.is at.encodes in
                 let (now_holding, grows, _) =
                   frame_after_store holding well_formed at.pointer size size at.its after now_seen
                     is_shared positive stores
@@ -1154,9 +1157,9 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
                   (subst (λ a. AllPass (is_writable setting after later) (range a size))
                     (sym is_address) passes)
                   stores_it
-                  (runs_from context has_words {Public = IsPublic Describes after} tt plan.f
-                    plan.shapes are_sound (core_with now_seen) low top ending is_low room refl
-                    s.can_return (number_is_word 1) c.have (λ _. refl) at.at.place
+                  (runs_from context is_little has_words {Public = IsPublic Describes after} tt
+                    plan.f plan.shapes are_sound (core_with now_seen) low top ending is_low room
+                    refl s.can_return (number_is_word 1) (λ _. refl) at.at.place
                     (still_typed Describes {context = context} grows at.at.are_typed)
                     at.at.is_here.1 frame)
 
@@ -1186,13 +1189,13 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
                 Goes start.touched (frame_at_start entry.is_call.in_sync) valid.0 t
                   (chip.program_counter start.cpu.registers) core)
               (sym body_is)
-              (runs_function context has_words {Public = IsPublic Describes start.memory} tt plan.f
-                plan.shapes are_sound core low top ending is_low room refl s.can_return
+              (runs_function context is_little has_words {Public = IsPublic Describes start.memory}
+                tt plan.f plan.shapes are_sound core low top ending is_low room refl s.can_return
                 (number_is_word 1) arguments valid.0.has_bytes few counts known_here in_place c.body
                 {here = chip.program_counter start.cpu.registers}
                 (typed_arguments context arguments plan.f.parameters plan.f.variables e.are_typed
                   are_public)
-                c.have (λ _. refl) c.is_body
+                (λ _. refl) c.is_body
                 (with_end setting.image (chip.program_counter start.cpu.registers)
                   (OpImm Addi Sp Sp (2 ^ 12 - frame)
                       ∷ store_parameters homes 0 (length plan.f.parameters)
@@ -1208,7 +1211,8 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
     reaches =
         first_step
           (elim (enters setting.program.declarations has_words plan.f c.is_plain have_values
-            c.has_result c.have site.callee.generic_args site.arguments site.result_type) [
+            c.has_result plan.shapes sound c.have c.places site.callee.generic_args site.arguments
+            site.result_type) [
               | inl same ↦ faults (has_faulted same)
               | inr e ↦ assumes λ valid. goes e valid
             ])

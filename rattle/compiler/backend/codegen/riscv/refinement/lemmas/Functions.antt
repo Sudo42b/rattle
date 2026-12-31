@@ -8,17 +8,16 @@ from Rattle.riscv_assembler.specs.Instructions use
     A0, Addi, Instruction, Jalr, OpImm, Ra, Sp, T0, Zero
 from Rattle.riscv_assembler.specs.Machine use Core, destination, execute, read, set
 from Rattle.riscv_refinement.specs.Code use
-    AreSound, Scalar, Shapes, code_body, frame_size, homes_of, leave, store_parameters
+    AreSound, Scalar, Shapes, bytes_of, code_body, frame_size, homes_of, leave, store_parameters
 from Rattle.riscv_refinement.specs.Convention use word_register
 from Rattle.riscv_refinement.specs.Lemmas.Arguments use stores_arguments
 from Rattle.riscv_refinement.specs.Lemmas.Bodies use AreKnown, keeps
-from Rattle.riscv_refinement.specs.Lemmas.Homes use has_home
+from Rattle.riscv_refinement.specs.Lemmas.Homes use has_home, has_room
 from Rattle.riscv_refinement.specs.Lemmas.Places use AreTyped, At, IsHead, IsLoad, Waits, at_end
 from Rattle.riscv_refinement.specs.Lemmas.Runs use
-    HasRest, HasRoom, InFrame, Runs, RunsOn, does, ends, goes_on, is_scratch, starts_on
+    HasRest, HasRoom, InFrame, Runs, RunsOn, does, ends, goes_on, is_scratch, next_of, starts_on
 from Rattle.riscv_refinement.specs.Lemmas.Statements use
     After, runs_after_load, runs_again, runs_body, ways_on
-from Rattle.riscv_refinement.specs.Lemmas.Trees use HaveCode
 from Rattle.riscv_refinement.specs.Lemmas.Values use IsA
 from Rattle.riscv_refinement.specs.Lemmas.Words use word_of
 from RattleDenotation.Context use Context
@@ -27,8 +26,8 @@ from RattleDenotation.Expressions use Locals
 from RattleDenotation.Operations use Call, Op
 from RattleFunction.Processor use Image
 from RattleLanguage.Bytes use in_range, range
-from RattleLanguage.Syntax use Function, local_types
-from RattleLanguage.Target use bits64
+from RattleLanguage.Syntax use Function, Ty, local_types
+from RattleLanguage.Target use bits64, little_endian
 from RattleLanguage.Value use Provenance, Value, no_provenance
 from RattleTrees.Node use fault, ◌⊕◌
 from RattleTrees.Tree use Tree, node, step, ◌>>=◌
@@ -57,8 +56,9 @@ keeps_arguments (suc (suc (suc (suc (suc (suc (suc zero))))))) _ _ _ = refl
 keeps_arguments (suc (suc (suc (suc (suc (suc (suc (suc _)))))))) _ less _ =
     absurd (omega only less)
 
-mod _ (context : Context) (has_words : context.declarations.target.pointer_size ≡ bits64)
-    {Public : Provenance → Type 0} (none_is : Public no_provenance) (f : Function) (shapes : Shapes)
+mod _ (context : Context) (is_little : context.declarations.target.endianness ≡ little_endian)
+    (has_words : context.declarations.target.pointer_size ≡ bits64) {Public : Provenance → Type 0}
+    (none_is : Public no_provenance) (f : Function) (shapes : Shapes)
     (sound : AreSound shapes context) (start : Core) (low top : ℕ)
     (next : Flow → Tree (Op ⊕ Call) Value) where
   abbrev homes : List ℕ
@@ -66,6 +66,12 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
 
   abbrev size : ℕ
   size = frame_size shapes (local_types f)
+
+  abbrev rooms : (local home : ℕ) (ty : Ty)
+      → get_elem? (local_types f) local ≡ some ty
+      → get_elem? homes local ≡ some home
+      → home + bytes_of shapes ty ≤ next_of homes size local
+  rooms = has_room shapes (local_types f)
 
   -- The function has returned.
   pub record IsDone (tree : Tree (Op ⊕ Call) Value) (there : ℕ) (s : Core) : Type 0 where
@@ -140,18 +146,16 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
             ∙ omega only (can_return, is_word)
 
     -- The ways on from the function's body
-    ended :
-        (have : HaveCode (local_types f))
-        (falls : (last : Locals) → next (normally last) ≡ node fault)
-        → After context has_words none_is
+    ended : (falls : (last : Locals) → next (normally last) ≡ node fault)
+        → After context is_little has_words none_is
             (local_types f)
-            have shapes sound size is_low
+            shapes sound size rooms is_low
             {Goal = Finishes image over}
             (λ _ _. inl refl)
             room next
             (λ _ _ _ at. inr (inr at))
             next [] []
-    ended _ falls = record {
+    ended falls = record {
       place = at_end;
       goes_on = λ _ _ locals _ _ _. ends (inl (falls locals));
       leaves_for = λ _ target _ _ _ never _ _ _. absurd (none-ne-some target never);
@@ -160,19 +164,17 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
     }
 
     pub runs_from_head : {tree : Tree (Op ⊕ Call) Value} {here : ℕ} {s : Core}
-        → HaveCode (local_types f)
         → ((last : Locals) → next (normally last) ≡ node fault)
         → IsHead context
             (local_types f)
             shapes size image over next Public start low top tree here s
         → (more : Tree (Op ⊕ Call) Value) × (tree ≡ step more) × GoesOn more here s
-    runs_from_head have falls at =
-        runs_again context has_words none_is (local_types f) have shapes sound size is_low
-          {Goal = Finishes image over} (λ _ _. inl refl) room next (λ _ _ _ at. inr (inr at))
-          (ended have falls) at
+    runs_from_head falls at =
+        runs_again context is_little has_words none_is (local_types f) shapes sound size rooms
+          is_low {Goal = Finishes image over} (λ _ _. inl refl) room next (λ _ _ _ at. inr (inr at))
+          (ended falls) at
 
     pub runs_from_load : {tree : Tree (Op ⊕ Call) Value} {here : ℕ} {s : Core}
-        → HaveCode (local_types f)
         → ((last : Locals) → next (normally last) ≡ node fault)
         → (at : IsLoad context
             (local_types f)
@@ -185,26 +187,25 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
             (finish_with context (local_types f) at.at.locals at.target value >>= at.at.next)
             (here + 4)
             now
-    runs_from_load have falls at =
-        runs_after_load context has_words none_is (local_types f) have shapes sound size is_low
-          {Goal = Finishes image over} (λ _ _. inl refl) room next (λ _ _ _ at. inr (inr at))
-          (ended have falls) at
+    runs_from_load falls at =
+        runs_after_load context is_little has_words none_is (local_types f) shapes sound size rooms
+          is_low {Goal = Finishes image over} (λ _ _. inl refl) room next (λ _ _ _ at. inr (inr at))
+          (ended falls) at
 
     -- From the end of a statement that leaves the locals as they were
     pub runs_from :
         {then : Flow → Tree (Op ⊕ Call) Value} {targets : List ℕ} {rest : List Instruction}
         {locals : Locals} {there : ℕ} {now : Core}
-        → HaveCode (local_types f)
         → ((last : Locals) → next (normally last) ≡ node fault)
         → At context (local_types f) shapes size image over next then targets rest
         → AreTyped Public context (local_types f) locals
         → HasRest image over there rest
         → InFrame homes start low top (keeps context.declarations locals) now
         → Goes (then (normally locals)) there now
-    runs_from {locals = locals} {there = there} {now = now} have falls place =
-        (ways_on context has_words none_is (local_types f) have shapes sound size is_low
+    runs_from {locals = locals} {there = there} {now = now} falls place =
+        (ways_on context is_little has_words none_is (local_types f) shapes sound size rooms is_low
             {Goal = Finishes image over} (λ _ _. inl refl) room next (λ _ _ _ at. inr (inr at))
-            (ended have falls) place).goes_on
+            (ended falls) place).goes_on
           there now locals
 
     mod _ (arguments : List Value) (are_bytes : (a : ℕ) → start.bytes a < 256)
@@ -250,7 +251,6 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
 
       pub runs_function : (body : List Instruction) {here : ℕ}
           → AreTyped Public context (local_types f) (get_elem? arguments)
-          → HaveCode (local_types f)
           → ((last : Locals) → next (normally last) ≡ node fault)
           → code_body shapes (local_types f) size 0 [] f.body ≡ some body
           → HasRest image over here (
@@ -259,7 +259,7 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
           → GoesOn
               (run_body context (local_types f) f.body (get_elem? arguments) >>= next)
               here start
-      runs_function body {here} are_typed have falls is_body has =
+      runs_function body {here} are_typed falls is_body has =
           let whole : Tree (Op ⊕ Call) Value =
             run_body context (local_types f) f.body (get_elem? arguments) >>= next in
           enters_frame (store_parameters homes 0 (length f.parameters) ++ body) has
@@ -269,11 +269,10 @@ mod _ (context : Context) (has_words : context.declarations.target.pointer_size 
                 (length f.parameters) 0 body (λ _. none) (omega only same_count)
                 (λ _ never. absurd (omega only never)) same more frame
                 λ there last at_body stored.
-                  runs_body context has_words none_is (local_types f) have shapes sound size is_low
-                    {Goal = Finishes image over} (λ _ _. inl refl) room next
+                  runs_body context is_little has_words none_is (local_types f) shapes sound size
+                    rooms is_low {Goal = Finishes image over} (λ _ _. inl refl) room next
                     (λ _ _ _ at. inr (inr at)) f.body [] (get_elem? arguments) body [] next
                     {here = there} {s = last} are_typed
-                    (λ _ target never. absurd (none-ne-some target never)) is_body
-                    (ended have falls)
+                    (λ _ target never. absurd (none-ne-some target never)) is_body (ended falls)
                     (subst (λ them. HasRest image over there them) (sym (append-nil body)) at_body)
                     stored

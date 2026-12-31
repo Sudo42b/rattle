@@ -7,18 +7,22 @@ from Rattle.base.specs.Text use Bytes
 from Rattle.layout.specs.Internal.Functions use answers_of
 from Rattle.layout.specs.Layouts use IsFor
 from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
 from Rattle.object.specs.Code use little_endian
 from Rattle.riscv_assembler.specs.Encoding use encode
 from Rattle.riscv_assembler.specs.Instructions use Addi, Instruction, OpImm, Sp
 from Rattle.riscv_backend.specs.Compiled use IsCompiled, accesses, plan_of
 from Rattle.riscv_backend.specs.Emits use AreSupported, Emits, bytes_of
+use Rattle.riscv_backend.specs.Lemmas.Shapes
+from Rattle.riscv_backend.specs.Lemmas.Shapes use no_structs
 from Rattle.riscv_backend.specs.Lemmas.Unread use in_body
+from Rattle.riscv_backend.specs.Shapes use shapes_from
 from Rattle.riscv_refinement.specs.Code use
-    AreSound, Code, Nest, Plan, Shapes, code_of, frame_size, homes_of, is_covered, natural,
-    store_parameters
+    AreSound, Code, IsStruct, Nest, Plan, Shapes, code_of, frame_size, homes_of, is_covered,
+    store_parameters, struct_of
 from Rattle.riscv_refinement.specs.Lemmas.Contents use AlignsNaturally, natural_is_sound
 from Rattle.riscv_refinement.specs.Lemmas.Theorem use IsCovered, code_implements, covered
-from Rattle.riscv_refinement.specs.Lemmas.Trees use HaveValues, own_context
+from Rattle.riscv_refinement.specs.Lemmas.Trees use HaveValues, Starts, own_context
 from Rattle.riscv_refinement.specs.Processor use
     Chip, Follows, HasBytes, HasCode, Interface, processor_of
 from RattleDenotation.Tables use builds_tables
@@ -26,7 +30,7 @@ from RattleFunction.Function use ImplementsOwn
 from RattleFunction.Processor use Image, Setting, function
 from RattleLanguage.Bytes use in_range
 from RattleLanguage.Options use bind
-from RattleLanguage.Syntax use Function, FunctionId, Generics, local_types
+from RattleLanguage.Syntax use Function, FunctionId, Generics, Ty, local_types
 from RattleLanguage.Target use bits64, little_endian as is_low_first
 from RattleLanguage.Types use Concrete, Declarations, Environment, instantiate
 from RattleLanguage.Value use Callee
@@ -105,7 +109,7 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
     (has_words : setting.program.declarations.target.pointer_size ≡ bits64)
     (is_little : setting.program.declarations.target.endianness ≡ is_low_first) (id : FunctionId)
     (f : Function) (bytes : Bytes) (has_mir : setting.program.functions id ≡ some f)
-    (layouts : Layouts) (compiled : IsCompiled f (answers_of layouts).terms_have_values bytes)
+    (layouts : Layouts) (compiled : IsCompiled f (answers_of layouts) bytes)
     (is_for : builds_tables f ≡ true → IsFor layouts setting.program.declarations f.generics)
     (aligns : accesses f.body ≡ true → AlignsNaturally setting.program.declarations.target)
     (is_placed : (callee : Callee) (result : Concrete) (way address : ℕ)
@@ -127,25 +131,25 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
   nest = record { item = function_item id; scopes = λ _. none }
 
   abbrev plan : Plan
-  plan = plan_of f (answers_of layouts).terms_have_values no_needs false nest
+  plan = plan_of f (answers_of layouts) no_needs false nest
 
   -- Nothing depends on how scalars are aligned, so nothing is assumed of it.
   abbrev unknown : Shapes
-  unknown = record natural { align = λ _. none }
+  unknown = record plan.shapes { align = λ _. none }
 
   same_code : accesses f.body ≡ false → code_of (record plan { shapes = unknown }) ≡ code_of plan
   same_code none_do =
       let types = local_types f in
-      let size = frame_size natural types in
+      let size = frame_size plan.shapes types in
       ap
         (λ (code : Code).
           cond (is_covered plan)
             (bind code λ body. some (
               OpImm Addi Sp Sp (2 ^ 12 - size)
-                ∷ store_parameters (homes_of natural types) 0 (length f.parameters)
+                ∷ store_parameters (homes_of plan.shapes types) 0 (length f.parameters)
               ++ body))
             none)
-        (in_body (λ _. none) natural types size 0 [] f.body none_do)
+        (in_body (λ _. none) plan.shapes types size 0 [] f.body none_do)
 
   have_values :
       f.generics.parameter_count ≡ 0
@@ -179,7 +183,8 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
       c = covered plan made.code made.is_code
 
       with_shapes : (shapes : Shapes)
-          → AreSound shapes (own_context setting.program.declarations f.generics)
+          → (Starts setting.program.declarations f.generics
+              → AreSound shapes (own_context setting.program.declarations f.generics))
           → code_of (record plan { shapes = shapes }) ≡ some made.code
           → ImplementsOwn (processor_of chip it) setting id
       with_shapes shapes sound is_code =
@@ -192,13 +197,42 @@ mod _ {chip : Chip} (follows : Follows chip) (it : Interface) (setting : Setting
                   (is_placed callee result way address same less is).0)
                 made.are_supported (is_placed callee result way address same less is).1
 
+      are_structs : (align : Ty → Option ℕ)
+          → Starts setting.program.declarations f.generics
+          → (ty : Ty) (found : ShapeId)
+          → let shapes = record plan.shapes { align = align } in
+            struct_of shapes ty ≡ some found
+            → IsStruct shapes (own_context setting.program.declarations f.generics) ty found
+      are_structs align starts = by_terms (ltb 0 (length f.generics.terms)) refl
+        where
+          by_terms : (test : Bool)
+              → ltb 0 (length f.generics.terms) ≡ test
+              → (ty : Ty) (found : ShapeId)
+              → let shapes = record (shapes_from test (answers_of layouts)) { align = align } in
+                struct_of shapes ty ≡ some found
+                → IsStruct shapes (own_context setting.program.declarations f.generics) ty found
+          by_terms false _ ty found never =
+              absurd (no_structs (answers_of layouts) align ty found never)
+          by_terms true some_are ty found is =
+              Shapes.are_structs layouts setting.program.declarations f.generics
+                (is_for (grind_qf only some_are)) (have_values c.is_plain c.are_known) align starts
+                ty found is
+
       by_use :
           (test : Bool) → accesses f.body ≡ test → ImplementsOwn (processor_of chip it) setting id
       by_use true some_do =
-          with_shapes natural
-            (natural_is_sound (own_context setting.program.declarations f.generics) has_words
-              (aligns some_do))
+          with_shapes plan.shapes
+            (λ starts. record {
+              aligns =
+                  (natural_is_sound (own_context setting.program.declarations f.generics) has_words
+                    (aligns some_do)).aligns;
+              structs = are_structs plan.shapes.align starts;
+            })
             made.is_code
       by_use false none_do =
-          with_shapes unknown (λ _ align never. absurd (none-ne-some align never))
+          with_shapes unknown
+            (λ starts. record {
+              aligns = λ _ align never. absurd (none-ne-some align never);
+              structs = are_structs unknown.align starts;
+            })
             (same_code none_do ∙ made.is_code)
