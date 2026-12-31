@@ -103,6 +103,15 @@ class LibraryTests(unittest.TestCase):
             with self.assertRaisesRegex(firmware.Error, "emitted"):
                 firmware.antt(TARGET, out / "proof", "check", firmware.MODULE)
 
+    def test_a_comparison_as_a_value_has_a_proof(self):
+        # With a caller that tests it, MIR has a path for each value. The code has none: it is `(a xor b) < 1`.
+        source = b"""fn is(a: u32) -> bool { (a >> 8) & 65535 == 0x1001 }
+fn user(a: u32) -> u32 { if is(a) { 1 } else { 2 } }
+fn main() -> u8 { 0 }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            prove(source, ["is"], Path(tmp))
+
     def test_a_device_has_no_proof(self):
         source = LIBRARY.replace("fn main", "fn peek(a: u32) -> u32 { load32(a) }\nfn main")
         with tempfile.TemporaryDirectory() as tmp, self.assertRaises((Unsupported, firmware.Error)):

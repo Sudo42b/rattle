@@ -5,7 +5,7 @@ from RattleRV32O.Symbolic.Terms use
     Inputs, Op, Term, add, both, byte, conj, disj, eval, input, join, less, lit, mul, number, op, reduced, same, quotient, remainder, result, same_sound, shl, shr, signed, small, sub, sar, unsigned_quotient, unsigned_remainder, xor
 from native.Bits use
     bit_and-le_left, bit_and-le_right, bit_and-two-pow-sub-one, bit_and_comm, bit_or-lt-two-pow,
-    bit_or-zero, bit_or_comm, bit_xor-lt-two-pow, bit_xor-zero, bit_xor_comm
+    bit_or-zero, bit_or_comm, bit_xor-eq-zero_iff, bit_xor-lt-two-pow, bit_xor-zero, bit_xor_comm
 from native.Bool use eqb, leb, ltb, ltb-eq-true_iff
 from native.Nat use div-eq_of_lt, div-lt_iff_lt-mul, le_refl, lt_of_lt_of_le, mod-eq_of_lt, mod-le, mod-lt, mod-mod, mod-eq-sub-div-mul, mul-div-mul_right, mul-div_cancel, mul-le-mul_right, mul-lt-mul_of_pos_left, mul-lt-mul_of_pos_right, mul_assoc, one-le-pow, pow-add, pow-suc, mul-sub, mul_comm, pow-le-pow_right
 from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
@@ -585,14 +585,32 @@ mod _ (facts : Facts) where
   decided (some b) _ = lit (cond b 1 0)
   decided none t = tight t
 
+  -- `(a xor b) < 1` is how the code asks for `a == b`.
+  abbrev equality : Term → Term → Option Bool
+  equality (op xor a b) (lit n) = cond (eqb (reduce n) 1) (decide facts (equal a b)) none
+  equality _ _ = none
+
   abbrev finished : Term → Term
-  finished (op Op.below a b) = decided (decide facts (below a b)) (op Op.below a b)
+  finished (op Op.below a b) = decided (first facts (decide facts (below a b)) (equality a b)) (op Op.below a b)
   finished (op less a b) = decided (decide facts (signed_below a b)) (op less a b)
   finished t = tight t
 
   -- An operation in normal form.
   abbrev pub make : Op → Term → Term → Term
   make o a b = finished (build facts o (tight a) (tight b))
+
+differ : (a b : ℕ) → a < modulus → b < modulus → ltb (reduce (bit_xor a b)) 1 ≡ eqb a b
+differ a b la lb =
+    let whole : reduce (bit_xor a b) ≡ bit_xor a b = mod-eq_of_lt (bit_xor-lt-two-pow 32 a b la lb) in
+    let (forth, back) = bit_xor-eq-zero_iff a b in
+    rw whole (go (eqb a b) (ltb (bit_xor a b) 1) refl refl forth back)
+  where
+    go : (e l : Bool) → eqb a b ≡ e → ltb (bit_xor a b) 1 ≡ l
+        → (bit_xor a b ≡ 0 → a ≡ b) → (a ≡ b → bit_xor a b ≡ 0) → l ≡ e
+    go true true _ _ _ _ = refl
+    go false false _ _ _ _ = refl
+    go true false e l _ back = grind (back (number a b e))
+    go false true e l forth _ = grind (forth (omega ((ltb-eq-true_iff _ _).0 l)))
 
 mod _ (env : Inputs) (facts : Facts) (given : Given env facts) where
   tight_same : (t : Term) → eval env (tight facts t) ≡ eval env t
@@ -609,17 +627,36 @@ mod _ (env : Inputs) (facts : Facts) (given : Given env facts) where
           one false _ = refl
 
   decided_same : (test : Test) (t : Term) → eval env t ≡ reduce (cond (holds env test) 1 0)
-      → eval env (decided facts (decide facts test) t) ≡ eval env t
-  decided_same test t is = go (decide facts test) refl
+      → (it : Option Bool) → ((b : Bool) → it ≡ some b → holds env test ≡ b)
+      → eval env (decided facts it t) ≡ eval env t
+  decided_same test t is (some b) sound = ap (λ c. reduce (cond c 1 0)) (sym (sound b refl)) ∙ sym is
+  decided_same test t is none _ = tight_same t
+
+  equality_sound : (a b : Term) (value : Bool) → equality facts a b ≡ some value → holds env (below a b) ≡ value
+  equality_sound (op xor a b) (lit n) value h = go (eqb (reduce n) 1) refl h
     where
-      go : (it : Option Bool) → decide facts test ≡ it → eval env (decided facts it t) ≡ eval env t
-      go (some b) found =
-          ap (λ c. reduce (cond c 1 0)) (sym (decide_sound env facts given test b found)) ∙ sym is
-      go none _ = tight_same t
+      go : (one : Bool) → eqb (reduce n) 1 ≡ one → cond one (decide facts (equal a b)) none ≡ some value
+          → ltb (reduce (bit_xor (eval env a) (eval env b))) (reduce n) ≡ value
+      go true is found =
+          rw (number (reduce n) 1 is) (
+            differ (eval env a) (eval env b) (small env a) (small env b)
+            ∙ decide_sound env facts given (equal a b) value found)
+      go false _ found = absurd (none-ne-some value found)
+  equality_sound _ _ value h = absurd (none-ne-some value h)
+
+  below_sound : (a b : Term) (value : Bool)
+      → first facts (decide facts (below a b)) (equality facts a b) ≡ some value → holds env (below a b) ≡ value
+  below_sound a b value h = go (decide facts (below a b)) refl h
+    where
+      go : (it : Option Bool) → decide facts (below a b) ≡ it → first facts it (equality facts a b) ≡ some value
+          → holds env (below a b) ≡ value
+      go (some v) is found = decide_sound env facts given (below a b) value (is ∙ found)
+      go none _ found = equality_sound a b value found
 
   finished_same : (t : Term) → eval env (finished facts t) ≡ eval env t
-  finished_same (op Op.below a b) = decided_same (below a b) (op Op.below a b) refl
-  finished_same (op less a b) = decided_same (signed_below a b) (op less a b) refl
+  finished_same (op Op.below a b) = decided_same (below a b) (op Op.below a b) refl _ (below_sound a b)
+  finished_same (op less a b) =
+      decided_same (signed_below a b) (op less a b) refl _ (decide_sound env facts given (signed_below a b))
   finished_same (input i) = tight_same (input i)
   finished_same (lit n) = tight_same (lit n)
   finished_same (byte k a) = tight_same (byte k a)
