@@ -440,6 +440,17 @@ class Walk:
     main = ""  # Suffix of the lemmas of `Main` for that type.
     calls = False  # Whether the walk stops at each call and return.
     by_value = 0  # The largest aggregate that a call passes as its words.
+    builder = None  # A `Builder` of its own, for a target that proves the machine's half in another way.
+
+    @classmethod
+    def preamble(cls, words):
+        """Declarations that every path of a certificate shares."""
+        return []
+
+    @classmethod
+    def prepared(cls, outline, words, library, evaluate):
+        """The walker to use, after asking AnTT whatever it needs to know of this image."""
+        return cls
 
     def words_of(self, shape):
         """How many argument words a value of this shape takes."""
@@ -1394,14 +1405,14 @@ def derivation(outline, words, library, walker):
     parts = ["""found : is_some (P.lookup (lower source tt)) ≡ true
 unfolding parser
 found = refl
-"""]
+""", *walker.preamble(words)]
 
     paths = 1
 
     def explore(decisions):
         nonlocal paths
         try:
-            builder = Builder(walker(words), decisions, functions, guard_locals, addressed)
+            builder = (walker.builder or Builder)(walker(words), decisions, functions, guard_locals, addressed)
             leaf = builder.finish(entry)
         except Split as branch:
             paths += 1

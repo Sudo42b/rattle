@@ -14,7 +14,7 @@ from RattleReference.Names.Crates use main_of
 from RattleReference.Names.Declarations use Written, parse_items
 from RattleReference.Names.Items use item
 from RattleReference.Prelude use
-    Bool, List, Result, Text, [], expect, false, invalid, none, pure, require, some, spells, text,
+    Bool, List, Result, String, Text, [], expect, false, invalid, none, pure, require, some, spells, text,
     true, try_flat_map, try_map, ℕ, ◌&&◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌∷◌, ◌||◌
 from RattleReference.Program.Crates use compile_crate, main_id
 from RattleReference.Program.Linking use link, no_crates_for
@@ -154,6 +154,10 @@ check_entry byte_input _ = invalid "expected fn main(input: u8) -> u8"
 check_entry long_input _ = invalid "expected fn main(input: u64) -> u8"
 check_entry _ _ = invalid "expected fn main(input: u32) -> u8"
 
+-- What programs can use of `core`, with its own declarations.
+abbrev core_source : String
+core_source = "#[lang = \"copy\"] pub trait Copy {} #[lang = \"drop\"] pub trait Drop { fn drop(&mut self); } #[intrinsic = \"wrapping_add\"] pub fn wrapping_add<T>(left: T, right: T) -> T; #[intrinsic = \"wrapping_sub\"] pub fn wrapping_sub<T>(left: T, right: T) -> T;"
+
 abbrev pub lower_for : Target → Entry → Text → Result App
 lower_for target signature source = do
   simple ← try_map (← parse_items source) standalone
@@ -165,10 +169,10 @@ lower_for target signature source = do
   core ← compile_crate empty (record {
     name = text "core";
     dependencies = [];
-    files = [ ([], text "#[lang = \"copy\"] pub trait Copy {}") ];
+    files = [ ([], text core_source) ];
   })
   crates ←
-      compile_crate core (record { name = text "app"; dependencies = []; files = [ ([], source) ] })
+      compile_crate core (record { name = text "app"; dependencies = [ text "core" ]; files = [ ([], source) ] })
   let program = link (λ _. none) crates
   entry ← elim signature [
     | closed ↦ main_id crates

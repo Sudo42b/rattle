@@ -16,12 +16,14 @@ parameters byte_input = do words (li t0 mailbox); emit (imm 0x03 4 a0 t0 0)  -- 
 
 -- QEMU virt's test finisher: zero is PASS; otherwise the top halfword
 -- carries the status. A separate invalid instruction traps failed assertions.
-abbrev boot : App → Build Unit
-boot app = do
+-- `prepare` runs once the stack pointer is set.
+abbrev pub boot_with : (prepare : Build Unit) → (compile : (stop : ℕ) → Build Unit) → App → Build Unit
+boot_with prepare compile app = do
   stop ← label
   nonzero ← label
   finish ← label
   words (li sp stack_top)
+  prepare
   parameters app.signature
   go 1 (function_label app.entry)
   emit (over 0 a0 0)
@@ -39,7 +41,10 @@ boot app = do
   emit 0x6f
   mark stop
   emit 0
-  functions app stop
+  compile stop
+
+abbrev boot : App → Build Unit
+boot app = boot_with done (functions app) app
 
 abbrev pub generate : App → Result (List ℕ)
 generate app = assemble (boot app)

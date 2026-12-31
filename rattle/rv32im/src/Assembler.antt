@@ -1,9 +1,9 @@
 -- The whole image fits below the fixed 64 KiB stack. PC-relative JAL can
 -- therefore reach every label, including backwards calls and loop exits.
-from RattleRV32.Encode use jal
+from RattleRV32.Encode use branch, jal
 from RattleReference.Prelude use
     Action, List, Result, [], expect, find, for_each, get, modify, pure, require, starting_from,
-    try_map, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌∷◌
+    try_map, ℕ, ◌&&◌, ◌*◌, ◌+◌, ◌<◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌∷◌
 from std.List use reverse
 
 abbrev pub base : ℕ
@@ -22,6 +22,7 @@ function_label id = 2 * id + 1
 pub data Part : Type 0 where
   word : ℕ → Part
   jump : (rd pc label : ℕ) → Part
+  near : (code a b pc label : ℕ) → Part  -- a branch that reaches 4 KiB
 
 pub record Image : Type 0 where
   pub pc : ℕ
@@ -50,14 +51,21 @@ words ns = for_each ns emit
 abbrev pub go : (rd destination : ℕ) → Build Unit
 go rd id = do state ← get; put (jump rd state.pc id)
 
+abbrev pub go_if : (code a b destination : ℕ) → Build Unit
+go_if code a b id = do state ← get; put (near code a b state.pc id)
+
 abbrev pub lookup : Image → ℕ → Result ℕ
 lookup image id = do
   address ← expect "undefined RV32 jump target" (find (λ it. it.0 == id) image.labels)
   pure address.1
 
-abbrev resolve : Image → Part → Result ℕ
+abbrev pub resolve : Image → Part → Result ℕ
 resolve _ (word n) = do require (n < 4294967296) "RV32 instruction exceeds one word"; pure n
 resolve image (jump rd pc id) = do address ← lookup image id; pure (jal rd pc address)
+resolve image (near code a b pc id) = do
+  address ← lookup image id
+  require (address < pc + 4096 && pc < address + 4097) "RV32 branch out of range"
+  pure (branch code a b pc address)
 
 abbrev pub layout : Build Unit → Result Image
 layout build = do

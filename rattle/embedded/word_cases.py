@@ -12,6 +12,9 @@ EXAMPLES = Path(__file__).resolve().parents[1] / "rv32im" / "examples"
 
 
 class WordCases:
+    dangling = "AnTT check failed"  # How a read of dead memory is refused.
+    first_index = r"(Q\.canonical beforeindex\d+ \d+ )0"  # Where a proof says that an index is zero.
+
     def test_word_source_contracts_follow_every_path(self):
         self.build((EXAMPLES / "clamp.rt").read_text(),
                    "--input32", "0xffffffff", "--expect", "255", "--run")
@@ -63,7 +66,7 @@ class WordCases:
         self.build("""fn leak(x: u32) -> &u32 { let y = x; &y }
             fn main(x: u32) -> u8 {
                 if x == 0 { 42 } else { ((*leak(x)) & 255) as u8 }
-            }""", "--input32", "0", "--expect", "42", error="AnTT check failed")
+            }""", "--input32", "0", "--expect", "42", error=self.dangling)
         self.assertFalse(self.out.exists())
 
     def test_word_aggregate_values_cover_every_input(self):
@@ -351,7 +354,7 @@ class WordCases:
         self.build(source, "--input32", "3", "--expect", "40", "--run")
         path = self.out / "proof/src/Lib.antt"
         proof = path.read_text()
-        altered, count = re.subn(r"(Q\.canonical beforeindex\d+ \d+ )0", r"\g<1>1", proof, count=1)
+        altered, count = re.subn(self.first_index, r"\g<1>1", proof, count=1)
         self.assertEqual(count, 1)
         path.write_text(altered)
         # The selected input uses the final element. The wrong first-element

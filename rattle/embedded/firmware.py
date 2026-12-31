@@ -155,8 +155,13 @@ def word_derivation(target, work, source, words, walker):
         "outline = plan (lower source tt)\n", encoding="utf-8",
     )
     outline = antt(target, work, "nf", "--whole", MODULE, "outline")
+
+    def evaluate(text, name):
+        (work / MODULE).write_text(text, encoding="utf-8")
+        return antt(target, work, "nf", "--whole", MODULE, name)
+
     try:
-        return symbolic.derivation(outline, words, target.library, walker)
+        return symbolic.derivation(outline, words, target.library, walker.prepared(outline, words, target.library, evaluate))
     except symbolic.Unsupported as exc:
         raise Error(str(exc)) from exc
 

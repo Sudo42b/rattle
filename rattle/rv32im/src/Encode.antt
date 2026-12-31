@@ -59,6 +59,19 @@ fence before after = before * 2 ^ 24 + after * 2 ^ 20 + 0x0f
 abbrev pub over : (funct3 a b : ℕ) → ℕ
 over g a b = b * 2 ^ 20 + a * 2 ^ 15 + g * 4096 + 8 * 128 + 0x63
 
+-- A branch to any instruction within 4 KiB. `code` is the condition's funct3.
+abbrev pub branch : (code a b pc dest : ℕ) → ℕ
+branch code a b pc dest =
+    let d = (2 ^ 13 + dest - pc) % 2 ^ 13 in
+    d / 2 ^ 12 * 2 ^ 31
+    + d / 32 % 64 * 2 ^ 25
+    + b * 2 ^ 20
+    + a * 2 ^ 15
+    + code * 4096
+    + d / 2 % 16 * 256
+    + d / 2048 % 2 * 128
+    + 0x63
+
 abbrev pub jal : (rd pc dest : ℕ) → ℕ
 jal rd pc dest =
     let d = (2 ^ 21 + dest - pc) % 2 ^ 21 in

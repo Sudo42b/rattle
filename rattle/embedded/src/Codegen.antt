@@ -120,5 +120,8 @@ function app stop (id, f) = do
   body types f.generics.terms link stop [] f.body
   ops.go stop
 
+abbrev pub one : App → (stop : ℕ) → ℕ × M.Function → Build Unit
+one app stop = if app.addressed then A.function app stop else function app stop
+
 abbrev pub functions : App → ℕ → Build Unit
-functions app stop = for_each app.code (if app.addressed then A.function app stop else function app stop)
+functions app stop = for_each app.code (one app stop)

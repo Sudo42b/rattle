@@ -14,6 +14,9 @@ from embedded.word_cases import WordCases
 
 class FirmwareTests(WordCases, unittest.TestCase):
     target = rv32.TARGET
+    driver = rv32.HERE / "rv32.py"
+    gray = (50, 96)  # The most instructions and stack of any byte.
+    recursive = (321, 720, 71, 208)  # The same for any word, and then for zero.
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -25,7 +28,7 @@ class FirmwareTests(WordCases, unittest.TestCase):
     def build(self, source, *args, error=None):
         self.source.write_text(source, encoding="utf-8")
         result = subprocess.run(
-            [sys.executable, rv32.HERE / "rv32.py", self.source, "-o", self.out, *args],
+            [sys.executable, self.driver, self.source, "-o", self.out, *args],
             text=True, capture_output=True, timeout=120,
         )
         self.assertEqual(result.returncode, 1 if error else 0, result.stdout + result.stderr)
@@ -56,16 +59,23 @@ class FirmwareTests(WordCases, unittest.TestCase):
         proc = subprocess.run(cmd, cwd=self.out, capture_output=True, timeout=3)
         self.assertEqual(proc.returncode, expected, proc.stderr)
         trace = (self.out / "trace.log").read_text()
+        # QEMU 11 can log a block, leave it before it runs, and log it again: the same registers twice.
+        entries = re.split(r"(?m)^(?=\s*pc\s)", trace)[1:]
+        states = [re.findall(r"(?m)^\s*pc\s+[a-f0-9]+|x\d+/\w+\s+[a-f0-9]+", entry) for entry in entries]
+        trace = "".join(entry for i, entry in enumerate(entries) if i == 0 or states[i] != states[i - 1])
         pcs = [int(x, 16) for x in re.findall(r"^\s*pc\s+([a-f0-9]+)", trace, re.M)]
         sp = [int(x, 16) for x in re.findall(r"x2/sp\s+([a-f0-9]+)", trace)]
         self.assertEqual(pcs[0], rv32.BASE)
         raw = (self.out / "firmware.bin").read_bytes()
         # Stop at the boot stub's sw t0,0(t1), ignoring any parking jumps.
         stop = raw.index(struct.pack("<I", 0x00532023))
-        self.assertEqual(pcs.index(rv32.BASE + stop) + 1, count)
-        self.assertEqual(sp[count - 1], 0x80020000)
-        self.assertTrue(all(x % 16 == 0 for x in sp[1:count]))
-        self.assertEqual(0x80020000 - min(sp[1:count]), peak)
+        executed = pcs.index(rv32.BASE + stop) + 1
+        self.assertEqual(sp[executed - 1], 0x80020000)
+        self.assertTrue(all(x % 16 == 0 for x in sp[1:executed]))
+        self.compare_costs((executed, 0x80020000 - min(sp[1:executed])), (count, peak))
+
+    def compare_costs(self, measured, stated):
+        self.assertEqual(measured, stated)
 
     def test_widths_control_flow_and_abi(self):
         cases = [
@@ -254,9 +264,10 @@ class FirmwareTests(WordCases, unittest.TestCase):
         proof = self.out / "proof"
         module = proof / rv32.MODULE
         source = module.read_text()
-        head, sep, tail = source.rpartition("(128, 50, 96)")
+        costs = "({}, {}, {})".format
+        head, sep, tail = source.rpartition(costs(128, *self.gray))
         self.assertTrue(sep)
-        module.write_text(head + "(129, 50, 96)" + tail)
+        module.write_text(head + costs(129, *self.gray) + tail)
         with self.assertRaisesRegex(rv32.Error, "tested"):
             rv32.antt(proof, "check", rv32.MODULE)
 
@@ -300,7 +311,7 @@ class FirmwareTests(WordCases, unittest.TestCase):
         proof = self.out / "proof"
         module = proof / rv32.MODULE
         original = module.read_text()
-        changed = original.replace("Exit.report 42 96", "Exit.report 43 96")
+        changed = re.sub(r"(.*Exit\.report )(\d+)", lambda m: m[1] + str(int(m[2]) + 1), original, count=1, flags=re.S)
         self.assertNotEqual(original, changed)
         module.write_text(changed)
         with self.assertRaisesRegex(rv32.Error, r"in `Path\d+\.machine`"):
@@ -334,21 +345,23 @@ class FirmwareTests(WordCases, unittest.TestCase):
         source = (rv32.HERE / "examples/recursive_length.rt").read_text()
         # Zero needs just 208 bytes and 71 instructions, but another word
         # reaches the fifth frame. Check both sides of each boundary.
-        self.build(source, "--input32", "0", "--max-stack", "719", error="stack bound 720")
-        self.build(source, "--input32", "0", "--max-instructions", "320", error="instruction bound 321")
+        most, deepest, count, peak = self.recursive
+        self.build(source, "--input32", "0", "--max-stack", str(deepest - 1), error=f"stack bound {deepest}")
+        self.build(source, "--input32", "0", "--max-instructions", str(most - 1), error=f"instruction bound {most}")
         gray = (rv32.HERE / "examples/gray.rt").read_text()
-        self.build(gray, "--input", "0", "--max-instructions", "49", error="instruction bound 50")
+        self.build(gray, "--input", "0", "--max-instructions", str(self.gray[0] - 1),
+                   error=f"instruction bound {self.gray[0]}")
         self.assertFalse(self.out.exists())
-        message = self.build(source, "--input32", "0", "--max-stack", "720", "--max-instructions", "321")
-        self.assertIn("bounds: 720 stack bytes / 321 instructions", message)
-        self.assertIn("208 bytes of stack, 71 instructions", message)
+        message = self.build(source, "--input32", "0", "--max-stack", str(deepest), "--max-instructions", str(most))
+        self.assertIn(f"bounds: {deepest} stack bytes / {most} instructions", message)
+        self.assertIn(f"{peak} bytes of stack, {count} instructions", message)
 
         # Lower just the bound in the theorem, leaving the program,
         # proof of behavior and selected sample untouched.
         proof = self.out / "proof"
         module = proof / rv32.MODULE
         original = module.read_text()
-        changed = original.replace("stack = 720", "stack = 719")
+        changed = original.replace(f"stack = {deepest}", f"stack = {deepest - 1}")
         self.assertNotEqual(changed, original)
         module.write_text(changed)
         with self.assertRaisesRegex(rv32.Error, "in `resources`"):
@@ -511,7 +524,7 @@ class FirmwareTests(WordCases, unittest.TestCase):
         proof = self.out / "proof"
 
         def reject(words, binary, failed, elf=None):
-            cert = rv32.certificate(self.source.read_bytes(), words, binary,
+            cert = rv32.firmware.certificate(self.target, self.source.read_bytes(), words, binary,
                                     elf or rv32.elf32(binary), 3, count, peak)
             (proof / rv32.MODULE).write_text(cert, encoding="utf-8")
             with self.assertRaisesRegex(rv32.Error, failed):
