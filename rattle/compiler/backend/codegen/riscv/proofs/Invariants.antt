@@ -16,8 +16,8 @@ from Rattle.riscv_backend.specs.Lemmas.Puts use arms_before
 from Rattle.riscv_backend.specs.Puts use Puts, before, joined
 from Rattle.riscv_backend.specs.Shapes use shapes_from, shapes_in
 from Rattle.riscv_refinement.specs.Code use
-    bytes_of, code_arms, code_body, code_fields, code_tests, end_from, has_code, has_place,
-    homes_from, scalar_of, store_parameters
+    bytes_of, code_arms, code_body, code_fields, code_tests, copy_steps, end_from, has_code,
+    has_place, homes_from, scalar_of, store_parameters
 from RattleLanguage.Options use all
 from RattleLanguage.Syntax use Arms, Body
 from native.List use length
@@ -115,8 +115,15 @@ structs-construct = record {
       (done : List Mir-Operand) × (now.left ++ done ≡ now.args.sources)
       × Emits now.args.out.old
           (code_fields (shapes_in now.args.frame.now) (map ty_of now.args.types.now)
-            now.args.frame.now.homes now.args.home
+            now.args.frame.now.homes now.args.target now.args.home
             (λ index. at_field (offsets_in now.shape.now.parts) 0 index) (length now.left)
             (map operand_of done))
           now.out.old;
+}
+
+abbrev pub structs-copy : goal.structs-copy-given {0}
+structs-copy = record {
+  loop-index = λ now.
+      Emits now.args.out.old
+        (some (copy_steps now.args.width now.args.from 0 now.args.to 0 now.index)) now.out.old;
 }

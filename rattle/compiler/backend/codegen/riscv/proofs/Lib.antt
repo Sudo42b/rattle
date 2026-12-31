@@ -1,7 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim use cc, grind_qf, omega, rw
-from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
 pub from Rattle.goal_lemmas.specs.Bridge use usual as default_tactic
 from Rattle.layout.specs.Errors use to_maybe
 from Rattle.layout.specs.Internal.Functions use answers_of
@@ -16,12 +16,13 @@ from Rattle.mir.specs.Items use written_function_of
 from Rattle.mir.specs.Meaning use int_ty_of, operand_of, term_of, ty_of
 from Rattle.mir.types use ty-Ty as Mir-Ty
 from Rattle.riscv_assembler.specs.Instructions use Addi, OpImm, Sp, T0
+from Rattle.riscv_assembler.specs.Machine use size as size_of
 use Rattle.riscv_backend.crate.needs {𝓁} as goal
 from Rattle.layout.specs.Soundness use Answers
 from Rattle.layout.specs.Types.Layouts use Layouts
 from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
 from Rattle.layout.specs.Types.Shape use Shape
-from Rattle.riscv_backend.specs.Emits use Emits, bytes_of, kind_of
+from Rattle.riscv_backend.specs.Emits use Emits, OnSome, bytes_of, kind_of
 from Rattle.riscv_backend.specs.Frames use AreNear, IsFrame
 from Rattle.riscv_backend.specs.Lemmas.Emits use
     binary_code, both, cast_code, function_code, is_argument, is_number, is_scalar, kind_has_code,
@@ -34,24 +35,25 @@ from Rattle.riscv_backend.specs.Lemmas.Puts use
     puts_switch, wants, without_last
 from Rattle.riscv_backend.specs.Lemmas.Shapes use home_of, of_term, offsets_are, passes
 from Rattle.riscv_backend.specs.Lemmas.Structs use
-    field_more, filled, no_struct_in, one_field, taken
+    copied, few_steps, field_more, filled, moved_scalar, moved_struct, no_struct_field,
+    no_struct_in, one_field, step_more, taken, taken_struct
 from Rattle.riscv_backend.specs.Puts use Puts, before, joined
 from Rattle.riscv_backend.specs.Shapes use IsStructOf, shapes_from, shapes_in
 from Rattle.riscv_backend.types use
     ending-Ending as Ending, frame-Frame as Frame, statement-Scalar as Scalar
 from Rattle.riscv_refinement.specs.Code use
-    Shapes, bytes_of as bytes_in, code_body, code_fields, code_load, code_store, cross, end_from,
-    frame_size, has_code, has_place, home_bytes, homes_from, homes_of, jump, load_operand,
-    mask_byte, natural, scalar_of, store_home, store_parameters, struct_of, unextend
+    Shapes, bytes_of as bytes_in, code_body, code_fields, code_load, code_store, copy_from, cross,
+    end_from, frame_size, has_code, has_place, home_bytes, homes_from, homes_of, jump, load_operand,
+    mask_byte, natural, scalar_of, store_home, store_parameters, struct_of, unextend, widest
 from Rattle.riscv_refinement.specs.Lemmas.Arguments use found_or
 from RattleLanguage.Options use all, bind, is_some
 from RattleLanguage.Syntax use Ty, arm, local_types, otherwise, ◌⨾◌
 from RattleLanguage.Value use width
 from RattleOwnership.References use RefValue
 from SailRV64.Bits use sign_extend
-from native.Bool use ltb
+from native.Bool use eqb, ltb
 from native.List use get_elem?, get_or, length, length-append, length-map, take
-from std.Bool use Bool, false, true, ◌||◌
+from std.Bool use Bool, cond, false, true, ◌||◌
 from std.List use List, [], append-nil, append_assoc, map, map-append, reverse, ◌++◌, ◌∷◌
 from std.Logic use inl, inr
 from std.Option use Option, none, some
@@ -1462,27 +1464,34 @@ structs-assign-returns known = elim known.after-match-value.branch [
       rw (way.in-Construct.is, way.value-2-is)
         (way.construct.ensures.value (ty_of way.in-Construct.field-0))
   | inr (inl way) ↦ rw (way.in-Extract.is, way.in-Copy.is, way.value-2-is) way.extract.ensures.value
-  | inr (inr way) ↦
+  | inr (inr (inl way)) ↦
+      rw (way.in-Operand.is, way.in-Copy-value.is, way.value-2-is) way.assign_copy.ensures.value
+  | inr (inr (inr way)) ↦
       let value = rw (way.in_ok-compute.is, way.deref.ensures.value) at way.compute.ensures.value in
       rw (way.value-2-is,
           no_struct_in (shapes_in known.args.frame.now) (map ty_of known.args.types.now)
             known.args.frame.now.homes known.args.target known.args.home known.args.value
             (λ _ _ _ is. elim way.match-value.branch [
               | inl it ↦ absurd (cc only (it.in-Extract.is, is))
-              | inr it ↦ absurd (grind_qf only (it.in_default-value.is, is))
+              | inr (inl it) ↦ absurd (grind_qf only (it.in-Operand.is, it.in_default-value.is, is))
+              | inr (inr it) ↦ absurd (grind_qf only (it.in_default-value-2.is, is))
             ])
-            λ _ _ _ is. elim way.match-value.branch [
+            (λ _ _ _ is. elim way.match-value.branch [
               | inl it ↦ absurd (grind_qf only (it.in-Extract.is, it.in_default.is, is))
-              | inr it ↦ absurd (grind_qf only (it.in_default-value.is, is))
+              | inr (inl it) ↦ absurd (grind_qf only (it.in-Operand.is, it.in_default-value.is, is))
+              | inr (inr it) ↦ absurd (grind_qf only (it.in_default-value-2.is, is))
+            ])
+            λ _ is. elim way.match-value.branch [
+              | inl it ↦ absurd (grind_qf only (it.in-Extract.is, is))
+              | inr (inl it) ↦ absurd (grind_qf only (it.in-Operand.is, it.in_default-value.is, is))
+              | inr (inr it) ↦ absurd (grind_qf only (it.in_default-value-2.is, is))
             ],
           value.is_code)
         (both (known_code value) way.store_home.ensures.value)
 ]
 
 pub structs-construct-put_field-requires : goal.structs-construct-put_field-requires-goal
-structs-construct-put_field-requires known =
-    (has_near {types = known.args.types.now} known.deref.ensures.value known.requires.0,
-      known.requires.1)
+structs-construct-put_field-requires known = known.requires
 
 pub structs-construct-loop-left-init : goal.structs-construct-loop-left-init-goal
 structs-construct-loop-left-init known =
@@ -1503,13 +1512,13 @@ structs-construct-loop-left-preserved known =
       sym (append_assoc known.borrow-pop.new [ source ] done)
         ∙ ap (λ them. them ++ done) (sym is_left)
         ∙ same,
-      field_more (shapes_in frame) types frame.homes known.args.home
+      field_more (shapes_in frame) types frame.homes known.args.target known.args.home
         (λ index. at_field (offsets_in shape.parts) 0 index) index known.in_ok-offset.field-0
         (operand_of source) (map operand_of done)
         (sym (
           rw (known.len.ensures.value, known.in_ok-offset.is) at known.offset-offset.ensures.value))
         (rw (is_left, length-append known.borrow-pop.new [ source ]) at others)
-        (rw (known.in_ok-put_field.is, known.deref.ensures.value) at known.put_field.ensures.value))
+        (rw known.in_ok-put_field.is at known.put_field.ensures.value))
 
 pub structs-construct-returns : goal.structs-construct-returns-goal
 structs-construct-returns known = λ ty.
@@ -1533,23 +1542,78 @@ structs-construct-returns known = λ ty.
         (subst
           (λ offset.
             Emits known.args.out.old
-              (code_fields (shapes_in frame) types frame.homes known.args.home offset 0
-                (map operand_of known.args.sources))
+              (code_fields (shapes_in frame) types frame.homes known.args.target known.args.home
+                offset 0 (map operand_of known.args.sources))
               known.args.out.new)
           (sym (offsets_are frame.has_terms (answers_of frame.layouts.now) id shape.now has_shape))
           (rw (empty, is_done, sym known.end-out) at others)))
 
+pub structs-put_field-returns-in-Some : goal.structs-put_field-returns-in-Some-goal
+structs-put_field-returns-in-Some known =
+    let types = map ty_of known.args.types.now in
+    rw (known.in-Copy.is, sym known.struct_at.ensures.value, known.in-Some.is)
+      (known.copy_struct.ensures.value types)
+
+pub structs-put_field-load_operand-requires : goal.structs-put_field-load_operand-requires-goal
+structs-put_field-load_operand-requires known =
+    has_near {types = known.args.types.now} known.deref.ensures.value known.requires.0
+
 pub structs-put_field-returns : goal.structs-put_field-returns-goal
 structs-put_field-returns known =
     let kind = known.in_ok-kind.field-0 in
+    let types = map ty_of known.args.types.now in
+    let frame = known.args.frame.now in
     let (_, is_width) = known.width_of-width.ensures.value in
     let (is_at, _, aligned) =
       known.reach-at.ensures.value known.in_ok-at.field-0 known.in_ok-at.is in
-    one_field (map ty_of known.args.types.now) known.args.homes.now known.args.home
-      known.args.offset (operand_of known.args.source) (kind_of kind)
-      (known.operand_scalar-kind.ensures.value kind known.in_ok-kind.is) (kind_has_code kind)
-      (rw is_width at aligned) (rw known.in_ok-load_operand.is at known.load_operand.ensures.value)
-      (rw (is_width, is_at) at known.emit.ensures.value)
+    subst (λ code. Emits known.args.out.old code known.args.out.new)
+      (sym (
+        no_struct_field (shapes_in frame) types frame.homes known.args.target known.args.home
+          known.args.offset known.args.source
+          λ local is. elim known.after-match-source.branch [
+            | inl way ↦
+                let same : way.in-Copy.field-0 ≡ local = grind_qf only (way.in-Copy.is, is) in
+                rw same at (sym way.struct_at.ensures.value ∙ way.in-None.is)
+            | inr way ↦ absurd (grind_qf only (way.in_default.is, is))
+          ]))
+      (one_field (shapes_in frame) types frame.homes known.args.home known.args.offset
+        (operand_of known.args.source) (kind_of kind)
+        (known.operand_scalar-kind.ensures.value kind known.in_ok-kind.is) (kind_has_code kind)
+        (rw is_width at aligned)
+        (rw (known.in_ok-load_operand.is, known.deref.ensures.value) at
+          known.load_operand.ensures.value)
+        (rw (is_width, is_at) at known.emit.ensures.value))
+
+pub structs-extract-returns-in-Some : goal.structs-extract-returns-in-Some-goal
+structs-extract-returns-in-Some known =
+    let types = map ty_of known.args.types.now in
+    let frame = known.args.frame.now in
+    let id = known.in_ok-shape.field-0.0 in
+    let (is_struct, has_shape) = rw known.in_ok-shape.is at known.struct_of-shape.ensures.value in
+    let is_type : get_elem? known.args.types.now known.args.source
+        ≡ some known.in_ok-ty.field-0.now =
+      grind (default_tactic, known.get-ty.ensures.value, known.in_ok-ty.is) in
+    let is_from : get_elem? frame.homes known.args.source ≡ some known.in_ok-from.field-0.now =
+      ap (λ homes. get_elem? homes known.args.source) (sym known.deref.ensures.value)
+      ∙ grind (default_tactic, known.get-from.ensures.value, known.in_ok-from.is) in
+    rw known.if-variant-ne0.is (
+      subst
+        (λ code. OnSome known.copy_struct.result (Emits known.args.out.old code known.args.out.new))
+        refl
+        (on_some known.copy_struct.result
+          (taken_struct (shapes_in frame) types frame.homes known.args.target known.args.home
+            known.args.source known.args.index id known.in-Some.field-0 known.in_ok-from.field-0.now
+            known.in_ok-offset.field-0
+            (ap (λ found. bind found (struct_of (shapes_in frame)))
+                (element_of_map ty_of known.args.types.now _ _ is_type)
+              ∙ is_struct)
+            is_from
+            (ap (λ offset. offset known.args.index)
+                (offsets_are frame.has_terms (answers_of frame.layouts.now) id
+                  known.in_ok-shape.field-0.1.now has_shape)
+              ∙ sym (rw known.in_ok-offset.is at known.offset-offset.ensures.value))
+            (sym known.struct_at.ensures.value ∙ known.in-Some.is))
+          (known.copy_struct.ensures.value types)))
 
 pub structs-extract-returns : goal.structs-extract-returns-goal
 structs-extract-returns known =
@@ -1578,6 +1642,114 @@ structs-extract-returns known =
             (offsets_are frame.has_terms (answers_of frame.layouts.now) id
               known.in_ok-shape.field-0.1.now has_shape)
           ∙ sym (rw known.in_ok-offset.is at known.offset-offset.ensures.value))
+        (sym known.struct_at.ensures.value ∙ known.in-None.is)
         (known.operand_scalar-kind.ensures.value kind known.in_ok-kind.is) (kind_has_code kind)
         (rw is_width at aligned) (rw (has_zeros, is_width, is_at) at known.emit.ensures.value)
         known.store_home.ensures.value)
+
+pub structs-assign_copy-load_operand-requires : goal.structs-assign_copy-load_operand-requires-goal
+structs-assign_copy-load_operand-requires known =
+    has_near {types = known.args.types.now} known.deref.ensures.value known.requires.0
+
+pub structs-assign_copy-returns-else-struct_at :
+    goal.structs-assign_copy-returns-else-struct_at-goal
+structs-assign_copy-returns-else-struct_at known =
+    let frame = known.args.frame.now in
+    moved_scalar (shapes_in frame) (map ty_of known.args.types.now) frame.homes known.args.target
+      known.args.home known.args.source (sym known.struct_at-id.ensures.value ∙ known.in-None.is)
+      (rw (known.in_ok-load_operand.is, known.deref.ensures.value) at
+        known.load_operand.ensures.value)
+      known.store_home.ensures.value
+
+pub structs-assign_copy-returns-then-source-target :
+    goal.structs-assign_copy-returns-then-source-target-goal
+structs-assign_copy-returns-then-source-target known =
+    let frame = known.args.frame.now in
+    let same : eqb known.args.source known.args.target ≡ true =
+      grind_qf only known.if-source-target.is in
+    moved_struct (shapes_in frame) (map ty_of known.args.types.now) frame.homes known.args.target
+      known.args.home known.args.source known.in-Some.field-0 known.in_ok-struct_at.field-0
+      (sym known.struct_at-id.ensures.value ∙ known.in-Some.is)
+      (sym known.struct_at.ensures.value ∙ known.in_ok-struct_at.is)
+      (rw same (nothing _ _ known.end-out))
+
+pub structs-assign_copy-returns : goal.structs-assign_copy-returns-goal
+structs-assign_copy-returns known =
+    let types = map ty_of known.args.types.now in
+    let frame = known.args.frame.now in
+    let apart : eqb known.args.source known.args.target ≡ false =
+      grind_qf only known.if-source-target.is in
+    on_some known.copy_struct.result
+      (λ it.
+        moved_struct (shapes_in frame) types frame.homes known.args.target known.args.home
+          known.args.source known.in-Some.field-0 known.in_ok-struct_at.field-0
+          (sym known.struct_at-id.ensures.value ∙ known.in-Some.is)
+          (sym known.struct_at.ensures.value ∙ known.in_ok-struct_at.is)
+          (subst
+            (λ test.
+              Emits known.args.out.old
+                (cond test (some []) (
+                  copy_from (shapes_in frame) types frame.homes known.in-Some.field-0
+                    known.args.source known.args.target 0 known.args.home 0))
+                known.args.out.new)
+            (sym apart) it))
+      (known.copy_struct.ensures.value types)
+
+pub structs-struct_at-returns-in_err-id : goal.structs-struct_at-returns-in_err-id-goal
+structs-struct_at-returns-in_err-id known =
+    let is_type : get_elem? known.args.types.now known.args.local
+        ≡ some known.in_ok-ty.field-0.now =
+      grind (default_tactic, known.get-ty.ensures.value, known.in_ok-ty.is) in
+    sym (
+      ap (λ found. bind found (struct_of (shapes_in known.args.frame.now)))
+        (element_of_map ty_of known.args.types.now _ _ is_type)
+      ∙ rw known.in_err-id.is at known.struct_of-id.ensures.value)
+
+pub structs-struct_at-returns : goal.structs-struct_at-returns-goal
+structs-struct_at-returns known =
+    let is_type : get_elem? known.args.types.now known.args.local
+        ≡ some known.in_ok-ty.field-0.now =
+      grind (default_tactic, known.get-ty.ensures.value, known.in_ok-ty.is) in
+    sym (
+      ap (λ found. bind found (struct_of (shapes_in known.args.frame.now)))
+        (element_of_map ty_of known.args.types.now _ _ is_type)
+      ∙ (rw known.in_ok-id.is at known.struct_of-id.ensures.value).0)
+
+pub structs-copy_struct-returns : goal.structs-copy_struct-returns-goal
+structs-copy_struct-returns known = λ types.
+    let frame = known.args.frame.now in
+    let from = known.in_ok-from.field-0.now in
+    let layout = known.layout-layout.ensures.value in
+    let is_from : get_elem? frame.homes known.args.source ≡ some from =
+      ap (λ homes. get_elem? homes known.args.source) (sym known.deref.ensures.value)
+      ∙ grind (default_tactic, known.get-from.ensures.value, known.in_ok-from.is) in
+    let is_size = known.size-size.ensures.value ∙ ap (λ (it : Extent). it.size) layout in
+    let is_width =
+      known.widest-width.ensures.value
+      ∙ ap widest (known.align.ensures.value ∙ ap (λ (it : Extent). it.align) layout) in
+    let is_step = known.moved_by-step.ensures.value ∙ ap size_of is_width in
+    let (is_first, _, one) =
+      known.reach-first.ensures.value known.in_ok-first.field-0 known.in_ok-first.is in
+    let (is_into, _, two) =
+      known.reach-into.ensures.value known.in_ok-into.field-0 known.in_ok-into.is in
+    copied (shapes_in frame) types frame.homes known.args.id known.args.source known.args.target
+      from known.args.from_at known.args.home known.args.to_at known.in_ok-first.field-0
+      known.in_ok-into.field-0 (grind_qf only known.if-source-target.is) is_from is_first is_into
+      (rw is_width at one) (rw is_width at two) (rw (is_size, is_step) at known.if-size-ne0.is)
+      (rw (is_width, known.size.is, is_size, is_step) at known.copy.ensures.value)
+
+pub structs-copy-loop-index-init : goal.structs-copy-loop-index-init-goal
+structs-copy-loop-index-init _ = nothing _ _ refl
+
+pub structs-copy-loop-index-preserved : goal.structs-copy-loop-index-preserved-goal
+structs-copy-loop-index-preserved known =
+    let index = known.loop-index.index in
+    let is_few = few_steps known.args.width known.args.from known.args.count known.requires.0 in
+    let next : (index + 1) % 2 ^ 32 ≡ suc index =
+      grind_qf only (is_few, known.loop-index-test.is) in
+    let is_step = known.step.is ∙ known.moved_by.ensures.value in
+    rw next (
+      step_more known.args.width known.args.from known.args.to index
+        (known.args.from + index * known.step.result) (known.args.to + index * known.step.result)
+        (rw is_step refl) (rw is_step refl) known.loop-index.invariant known.emit.ensures.value
+        known.emit-2.ensures.value)

@@ -1,68 +1,169 @@
 -- The code of a struct's fields, and of the assignments that go through no struct.
 
-from Prim use rw, ⊥
-from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌
+from Prim use omega, rw, ⊥
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌^◌, ◌≤◌
 from Rattle.base.specs.Text use Bytes
 from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
-from Rattle.mir.specs.Meaning use rvalue_of
+from Rattle.mir.specs.Meaning use operand_of, rvalue_of
 from Rattle.mir.specs.Types.Rvalues.Rvalue use Rvalue as Mir-Rvalue
 from Rattle.mir.types use
     rvalue-Operand as Mir-Operand, rvalue-Rvalue as Mir-Rvalue-variants, ty-Ty as Mir-Ty
-from Rattle.riscv_assembler.specs.Instructions use Load, Sp, Store, T0
+from Rattle.riscv_assembler.specs.Instructions use
+    Bits16, Bits32, Bits64, Bits8, Load, Sp, Store, T0, Width
+from Rattle.riscv_assembler.specs.Machine use size as size_of
 from Rattle.riscv_backend.specs.Emits use Emits
-from Rattle.riscv_backend.specs.Lemmas.Emits use both, known_code, some-same
-from Rattle.riscv_backend.specs.Shapes use code_field
+from Rattle.riscv_backend.specs.Lemmas.Emits use both, known_code
 from Rattle.riscv_refinement.specs.Code use
-    Scalar, Shapes, code_assign, code_fields, code_value, field_kind, has_code, has_zeros,
-    load_operand, moved_bytes, operand_scalar, scalar_of, store_home, struct_at, width_of
+    Scalar, Shapes, code_assign, code_field, code_fields, code_scalar, code_value, copy_from,
+    copy_steps, has_code, has_zeros, load_operand, moved_bytes, operand_scalar, scalar_of,
+    store_home, struct_at, widest, width_of
 from RattleLanguage.Options use bind
-from RattleLanguage.Proofs.Options use bind_found
-from RattleLanguage.Syntax use Local, Operand, Rvalue, Ty, construct, copy
+from RattleLanguage.Syntax use Local, Operand, Rvalue, Ty, construct, copy, operand
+from native.Bool use eqb
 from native.List use get_elem?
-from std.Bool use true
+from std.Bool use cond, false, true
 from std.List use List, [], ◌++◌, ◌∷◌
-from std.Option use Option, some
-from std.Path use refl, subst, sym, ◌≡◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, ◌∙◌, ◌≡◌
 
 -- The code of the later fields comes first.
 pub field_more :
-    (shapes : Shapes) (types : List Ty) (homes : List ℕ) (home : ℕ) (offset : ℕ → Option ℕ)
-    (index at : ℕ) (source : Operand) (rest : List Operand) {a b c : Bytes}
+    (shapes : Shapes) (types : List Ty) (homes : List ℕ) (target : Local) (home : ℕ)
+    (offset : ℕ → Option ℕ) (index at : ℕ) (source : Operand) (rest : List Operand) {a b c : Bytes}
     → offset index ≡ some at
-    → (others : Emits a (code_fields shapes types homes home offset (index + 1) rest) b)
-      (it : Emits b (code_field types homes home at source) c)
-    → Emits a (code_fields shapes types homes home offset index (source ∷ rest)) c
-field_more shapes types homes home offset index at source rest is others it =
-    let (kind, is_kind, more) =
-      bind_found (field_kind shapes types homes at (operand_scalar types source)) _ it.is_code in
-    let (first, is_first, same) = bind_found (load_operand types homes T0 source) _ more in
-    rw (others.is_code, is, is_kind, is_first)
-      (both (known_code others)
-        (subst (λ code. Emits _ (some code) _) (sym (some-same same)) (known_code it)))
+    → (others : Emits a (code_fields shapes types homes target home offset (index + 1) rest) b)
+      (it : Emits b (code_field shapes types homes target home at source) c)
+    → Emits a (code_fields shapes types homes target home offset index (source ∷ rest)) c
+field_more shapes types homes target home offset index at source rest is others it =
+    rw (others.is_code, is, it.is_code) (both (known_code others) (known_code it))
 
 pub one_field :
-    (types : List Ty) (homes : List ℕ) (home offset : ℕ) (source : Operand) (kind : Scalar)
-    {a b c : Bytes}
+    (shapes : Shapes) (types : List Ty) (homes : List ℕ) (home offset : ℕ) (source : Operand)
+    (kind : Scalar) {a b c : Bytes}
     → operand_scalar types source ≡ some kind
     → has_code (some kind) ≡ true
     → offset % moved_bytes kind ≡ 0
     → Emits a (load_operand types homes T0 source) b
     → Emits b (some [ Store (width_of kind) T0 Sp (home + offset) ]) c
-    → Emits a (code_field types homes home offset source) c
-one_field types homes home offset source kind is code aligned first second =
+    → Emits a (code_scalar shapes types homes home offset source) c
+one_field _ types homes home offset source kind is code aligned first second =
     rw (is, code, aligned, first.is_code) (both (known_code first) second)
+
+pub no_struct_field :
+    (shapes : Shapes) (types : List Ty) (homes : List ℕ) (target : Local) (home offset : ℕ)
+    (source : Mir-Operand)
+    → ((local : ℕ) → source ≡ Mir-Operand.Copy local → struct_at shapes types homes local ≡ none)
+    → code_field shapes types homes target home offset (operand_of source)
+      ≡ code_scalar shapes types homes home offset (operand_of source)
+no_struct_field _ _ _ _ _ _ (Mir-Operand.Copy local) none_is = rw (none_is local refl) refl
+no_struct_field _ _ _ _ _ _ (Mir-Operand.Constant _ _) _ = refl
+no_struct_field _ _ _ _ _ _ (Mir-Operand.WideConstant _ _) _ = refl
+
+pub few_steps : (w : Width) (from count : ℕ) → from + count * size_of w ≤ 2 ^ 11 → count ≤ 2 ^ 11
+few_steps Bits8 _ _ fits = omega only fits
+few_steps Bits16 _ _ fits = omega only fits
+few_steps Bits32 _ _ fits = omega only fits
+few_steps Bits64 _ _ fits = omega only fits
+
+-- One more step
+pub step_more : (w : Width) (from to index at into : ℕ) {a b c d : Bytes}
+    → at ≡ from + index * size_of w
+    → into ≡ to + index * size_of w
+    → Emits a (some (copy_steps w from 0 to 0 index)) b
+    → Emits b (some [ Load T0 false w Sp at ]) c
+    → Emits c (some [ Store w T0 Sp into ]) d
+    → Emits a (some (copy_steps w from 0 to 0 (suc index))) d
+step_more w from to index at into is_at is_into before first second = both before (
+    subst
+      (λ x. Emits _ (some [ Load T0 false w Sp x, Store w T0 Sp (to + (0 + index * size_of w)) ]) _)
+      {x = at} {y = from + (0 + index * size_of w)} (omega only is_at)
+      (subst (λ x. Emits _ (some [ Load T0 false w Sp at, Store w T0 Sp x ]) _) {x = into}
+        {y = to + (0 + index * size_of w)} (omega only is_into) (both first second)))
+
+steps_moved : (w : Width) (from from_at to to_at first into count : ℕ)
+    → first ≡ from + from_at
+    → into ≡ to + to_at
+    → copy_steps w first 0 into 0 count ≡ copy_steps w from from_at to to_at count
+steps_moved _ _ _ _ _ _ _ zero _ _ = refl
+steps_moved w from from_at to to_at first into (suc count) is_first is_into =
+    ap₂ (λ x y. copy_steps w first 0 into 0 count ++ [ Load T0 false w Sp x, Store w T0 Sp y ])
+      {x = first + (0 + count * size_of w)} {y = from + (from_at + count * size_of w)}
+      (omega only is_first) (omega only is_into)
+    ∙ ap
+        (λ them. them ++ [ Load T0 false w Sp (from + (from_at + count * size_of w)),
+          Store w T0 Sp (to + (to_at + count * size_of w)) ])
+        (steps_moved w from from_at to to_at first into count is_first is_into)
+
+pub copied :
+    (shapes : Shapes) (types : List Ty) (homes : List ℕ) (id : ShapeId) (source target : Local)
+    (from from_at home to_at first into : ℕ) {a b : Bytes}
+    → eqb source target ≡ false
+    → get_elem? homes source ≡ some from
+    → first ≡ from + from_at
+    → into ≡ home + to_at
+    → from_at % size_of (widest (shapes.align_of id)) ≡ 0
+    → to_at % size_of (widest (shapes.align_of id)) ≡ 0
+    → shapes.size id % size_of (widest (shapes.align_of id)) ≡ 0
+    → Emits a
+        (some (
+          copy_steps
+            (widest (shapes.align_of id))
+            first 0 into 0
+            (shapes.size id / size_of (widest (shapes.align_of id)))))
+        b
+    → Emits a (copy_from shapes types homes id source target from_at home to_at) b
+copied shapes types homes id source target from from_at home to_at first into {a} {b} apart is_from
+      is_first is_into one two three it =
+    let w = widest (shapes.align_of id) in
+    rw (apart, is_from, one, two, three)
+      (subst (λ steps. Emits a (some steps) b)
+        (steps_moved w from from_at home to_at first into (shapes.size id / size_of w) is_first
+          is_into)
+        it)
 
 mod _ (shapes : Shapes) (types : List Ty) (homes : List ℕ) (target : Local) (home : ℕ) where
   pub filled : (ty : Ty) (sources : List Operand) (id : ShapeId) {a b : Bytes}
       → struct_at shapes types homes target ≡ some id
-      → Emits a (code_fields shapes types homes home (shapes.offset id 0) 0 sources) b
+      → Emits a (code_fields shapes types homes target home (shapes.offset id 0) 0 sources) b
       → Emits a (code_assign shapes types homes target home (construct ty 0 sources)) b
   filled ty sources id is it = rw is it
+
+  pub taken_struct : (source index : ℕ) (id inner : ShapeId) (from at : ℕ) {a b : Bytes}
+      → struct_at shapes types homes source ≡ some id
+      → get_elem? homes source ≡ some from
+      → shapes.offset id 0 index ≡ some at
+      → struct_at shapes types homes target ≡ some inner
+      → Emits a (copy_from shapes types homes inner source target at home 0) b
+      → Emits a
+          (code_assign shapes types homes target home (Rvalue.extract (copy source) 0 index))
+          b
+  taken_struct source index id inner from at is is_from is_at is_inner it =
+      rw (is, is_from, is_at, is_inner) (rw is_from at it)
+
+  pub moved_struct : (source : ℕ) (id inner : ShapeId) {a b : Bytes}
+      → struct_at shapes types homes source ≡ some id
+      → struct_at shapes types homes target ≡ some inner
+      → Emits a
+          (cond
+            (eqb source target)
+            (some [])
+            (copy_from shapes types homes id source target 0 home 0))
+          b
+      → Emits a (code_assign shapes types homes target home (operand (copy source))) b
+  moved_struct source id inner is is_inner it = rw (is, is_inner) it
+
+  pub moved_scalar : (source : ℕ) {a b c : Bytes}
+      → struct_at shapes types homes source ≡ none
+      → Emits a (load_operand types homes T0 (copy source)) b
+      → Emits b (some [ store_home T0 home ]) c
+      → Emits a (code_assign shapes types homes target home (operand (copy source))) c
+  moved_scalar source is first second = rw (is, first.is_code) (both (known_code first) second)
 
   pub taken : (source index : ℕ) (id : ShapeId) (from at : ℕ) (kind : Scalar) {a b c : Bytes}
       → struct_at shapes types homes source ≡ some id
       → get_elem? homes source ≡ some from
       → shapes.offset id 0 index ≡ some at
+      → struct_at shapes types homes target ≡ none
       → bind (get_elem? types target) scalar_of ≡ some kind
       → has_code (some kind) ≡ true
       → at % moved_bytes kind ≡ 0
@@ -71,8 +172,8 @@ mod _ (shapes : Shapes) (types : List Ty) (homes : List ℕ) (target : Local) (h
       → Emits a
           (code_assign shapes types homes target home (Rvalue.extract (copy source) 0 index))
           c
-  taken source index id from at kind is is_from is_at is_kind code aligned first second =
-      rw (is, is_from, is_at, is_kind, code, aligned) (both first second)
+  taken source index id from at kind is is_from is_at is_scalar is_kind code aligned first second =
+      rw (is, is_from, is_at, is_scalar, is_kind, code, aligned) (both first second)
 
   -- No other value takes a struct apart or puts one together.
   pub no_struct_in : (value : Mir-Rvalue)
@@ -82,12 +183,15 @@ mod _ (shapes : Shapes) (types : List Ty) (homes : List ℕ) (target : Local) (h
       → ((source variant index : ℕ)
           → value ≡ Mir-Rvalue-variants.Extract (Mir-Operand.Copy source) variant index
           → ⊥)
+      → ((source : ℕ) → value ≡ Mir-Rvalue-variants.Operand (Mir-Operand.Copy source) → ⊥)
       → code_assign shapes types homes target home (rvalue_of value)
         ≡ bind
             (code_value shapes types homes (rvalue_of value))
             λ first. some (first ++ [ store_home T0 home ])
-  no_struct_in (Mir-Rvalue-variants.Construct ty variant sources) never _ =
+  no_struct_in (Mir-Rvalue-variants.Construct ty variant sources) never _ _ =
       absurd (never ty variant sources refl)
-  no_struct_in (Mir-Rvalue-variants.Extract (Mir-Operand.Copy source) variant index) _ never =
+  no_struct_in (Mir-Rvalue-variants.Extract (Mir-Operand.Copy source) variant index) _ never _ =
       absurd (never source variant index refl)
-  no_struct_in _ _ _ = refl
+  no_struct_in (Mir-Rvalue-variants.Operand (Mir-Operand.Copy source)) _ _ never =
+      absurd (never source refl)
+  no_struct_in _ _ _ _ = refl

@@ -6,16 +6,14 @@ from Rattle.layout.specs.Internal.Functions use StandsFor, answers_of
 from Rattle.layout.specs.Layouts use IsFor
 from Rattle.layout.specs.Shape use Matches, at_field, offsets_in
 use Rattle.layout.specs.Soundness
-from Rattle.layout.specs.Soundness use Answers, HasAllValues, HasKind
+from Rattle.layout.specs.Soundness use Answers, HasAllValues
 from Rattle.layout.specs.Types.Layouts use Layouts
 from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
 from Rattle.layout.specs.Types.Shape use Shape as Own
-from Rattle.layout.types use layouts-Kind as Kind
 from Rattle.mir.types use ty-Ty as Mir-Ty
-from Rattle.riscv_backend.specs.Shapes use is_struct_kind, shapes_from, term_shape
+from Rattle.riscv_backend.specs.Shapes use shapes_from, term_shape
 from Rattle.riscv_refinement.specs.Code use
     IsStruct, Scalar, Shapes, bytes_of, home_bytes, moved_bytes, scalar_of, struct_of
-from Rattle.riscv_refinement.specs.Lemmas.Fields use instance_size
 from Rattle.riscv_refinement.specs.Lemmas.Structs use not_scalar
 from Rattle.riscv_refinement.specs.Lemmas.Trees use HaveValues, Starts, own_context
 from RattleDenotation.Context use Context, concrete
@@ -25,8 +23,7 @@ from RattleLanguage.Layout.Shapes use Field, Shape
 from RattleLanguage.Options use bind, is_some, only_if
 from RattleLanguage.Proofs.Options use bind_found, only_if_found
 from RattleLanguage.Syntax use Generics, Ty, generic
-from RattleLanguage.Types use
-    Concrete, Declarations, Environment, GenericArgs, instance_of, instantiate
+from RattleLanguage.Types use Concrete, Declarations, Environment, instantiate
 from RattleLemmas.Options use MatchOption
 from native.Bool use eqb
 from native.List use get_elem?
@@ -79,13 +76,6 @@ by_term : (answers : Answers) (ty : Ty) (id : ShapeId)
 by_term _ (generic index) _ is = (index, refl, is)
 by_term _ _ id never = absurd (none-ne-some id never)
 
-an_instance : (ty : Concrete) (kind : Kind)
-    → HasKind ty kind
-    → is_struct_kind kind ≡ true
-    → (id : ℕ) × (arguments : GenericArgs) × (ty ≡ instance_of id arguments)
-an_instance _ Kind.Instance is _ = is
-an_instance _ _ _ never = absurd (cc only never)
-
 no_number : (found : Option ℕ) → not (is_some found) ≡ true → found ≡ none
 no_number none _ = refl
 no_number (some _) never = absurd (cc only never)
@@ -130,9 +120,6 @@ mod _ (layouts : Layouts) (declarations : Declarations) (generics : Generics)
             let (layout, has_layout, extent) = sound.layout id own describes in
             let untagged : shapes.tag_of_variant id 0 ≡ none =
               no_number (shapes.tag_of_variant id 0) (grind_qf only fits) in
-            let (which, arguments, is_instance) =
-              an_instance own (answers.kind id) (sound.kind id own describes)
-                (grind_qf only fits) in
             record {
               own = own;
               is_type = is_type;
@@ -140,10 +127,7 @@ mod _ (layouts : Layouts) (declarations : Declarations) (generics : Generics)
               has_layout = has_layout;
               shape = shape;
               has_shape = has_shape;
-              has_size =
-                  instance_size declarations which arguments layout shape
-                    (rw is_instance at has_layout) (rw is_instance at has_shape)
-                  ∙ ap (λ (it : Extent). it.size) extent;
+              has_size = ap (λ (it : Extent). it.size) extent;
               no_tag =
                   ap (λ tags. bind (get_elem? tags 0) λ (tag : Option ℕ). tag) (sym matches.tags)
                   ∙ rw has at untagged;

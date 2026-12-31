@@ -3,6 +3,7 @@ pub mod Arguments
 pub mod Bodies
 pub mod Bridge
 pub mod Contents
+pub mod Copies
 pub mod Division
 pub mod Encodings
 pub mod Fields

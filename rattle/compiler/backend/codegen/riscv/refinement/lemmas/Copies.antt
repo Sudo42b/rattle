@@ -1,0 +1,253 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Copies of bytes between two homes. A byte that has no value in the source may be anything, and so
+-- may its copy.
+
+from Prim use grind, grind_qf, omega, rw
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.riscv_assembler.specs.Encoding use to_width
+from Rattle.riscv_assembler.specs.Instructions use
+    Bits16, Bits32, Bits64, Bits8, Instruction, Load, Sp, Store, T0, Width
+from Rattle.riscv_assembler.specs.Machine use Core, load, size as size_of, stored
+from Rattle.riscv_refinement.specs.Code use copy_steps
+from Rattle.riscv_refinement.specs.Convention use word_bytes
+from Rattle.riscv_refinement.specs.Lemmas.Contents use load_is_small, stored_byte
+from Rattle.riscv_refinement.specs.Lemmas.Runs use
+    HasRest, HasRoom, InFrame, IsByte, Kept, Runs, loads_part, next_of, some_bytes, stores_part,
+    with_kept
+from RattleFunction.Processor use Image
+from RattleLanguage.Bytes use Bytes, in_range, overwrite, range
+from RattleLanguage.Value use Byte
+from SailRV64.Bits use sign_extend, truncate
+from SailRV64.Execute use extend_value
+from native.Bool use eqb
+from native.List use get_elem?
+use native.Nat
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+load_byte : (count address : ℕ) (bytes : ℕ → ℕ) (i : ℕ)
+    → ((a : ℕ) → bytes a < 256)
+    → i < count
+    → word_bytes (load count address bytes) i ≡ bytes (address + i)
+unfolding load
+load_byte zero _ _ _ _ never = absurd (omega only never)
+load_byte (suc count) address bytes zero are _ =
+    let small = are address in
+    let first : word_bytes (load (suc count) address bytes) 0 ≡ bytes address = omega only small in
+    first ∙ ap bytes {x = address} {y = address + 0} omega
+load_byte (suc count) address bytes (suc i) are less =
+    let small = are address in
+    let rest = load count (address + 1) bytes in
+    let above : (bytes address % 256 + 256 * rest) / 256 ≡ rest = omega only small in
+    ap (λ d. (bytes address % 256 + 256 * rest) / d % 256) (native.Nat.pow-succ' 256 i)
+    ∙ ap (λ q. q % 256)
+        (sym (native.Nat.div-div-eq-div-mul (bytes address % 256 + 256 * rest) 256 (256 ^ i)))
+    ∙ ap (λ q. q / 256 ^ i % 256) above
+    ∙ load_byte count (address + 1) bytes i are (omega only less)
+    ∙ ap bytes {x = address + 1 + i} {y = address + suc i} omega
+
+-- What a load extends, a store of the same width drops again.
+moved_back : (w : Width) (word : ℕ)
+    → word < 2 ^ (size_of w * 8)
+    → truncate (size_of w * 8) (extend_value false (to_width w) word) ≡ word
+unfolding sign_extend
+moved_back Bits8 word less = grind only less
+moved_back Bits16 word less = grind only less
+moved_back Bits32 word less = grind only less
+moved_back Bits64 word less = grind only less
+
+pub width_positive : (w : Width) → 0 < size_of w
+width_positive Bits8 = omega
+width_positive Bits16 = omega
+width_positive Bits32 = omega
+width_positive Bits64 = omega
+
+-- The bytes that a store leaves, of a word that the same width loaded
+moves_byte : (w : Width) (from to : ℕ) (old new : ℕ → ℕ) (i : ℕ)
+    → ((a : ℕ) → old a < 256)
+    → i < size_of w
+    → stored
+        (size_of w)
+        to
+        (truncate (size_of w * 8) (extend_value false (to_width w) (load (size_of w) from old)))
+        new
+        (to + i)
+      ≡ old (from + i)
+moves_byte w from to old new i are less =
+    ap (λ word. stored (size_of w) to word new (to + i))
+      (moved_back w (load (size_of w) from old) (
+        subst (λ bound. load (size_of w) from old < bound) (bits w)
+          (load_is_small (size_of w) from old)))
+    ∙ stored_byte (size_of w) to (load (size_of w) from old) new i less
+    ∙ load_byte (size_of w) from old i are less
+  where
+    bits : (w : Width) → 256 ^ size_of w ≡ 2 ^ (size_of w * 8)
+    bits Bits8 = refl
+    bits Bits16 = refl
+    bits Bits32 = refl
+    bits Bits64 = refl
+
+-- A second value takes the first one's place.
+pub kept_twice : (kept : ℕ → Option Kept) (local : ℕ) (one two : Kept)
+    → with_kept (with_kept kept local one) local two ≡ with_kept kept local two
+kept_twice kept local one two = λ i other. either other (eqb other local) i
+  where
+    either : (other : ℕ) (test : Bool)
+        → cond test (some two) (cond test (some one) (kept other))
+          ≡ cond test (some two) (kept other)
+    either _ true = refl
+    either _ false = refl
+
+-- A step writes right after those before it.
+one_more : (start done step : ℕ) (part old : Bytes)
+    → overwrite
+        (range (start + done) step)
+        (λ i. part (done + i))
+        (overwrite (range start done) part old)
+      ≡ overwrite (range start (done + step)) part old
+one_more start done step part old = λ j i.
+    by_place i (in_range (range (start + done) step) i) refl (in_range (range start done) i) refl j
+  where
+    by_place : (i : ℕ) (now : Bool)
+        → in_range (range (start + done) step) i ≡ now
+        → (before : Bool) → in_range (range start done) i ≡ before
+        → overwrite
+            (range (start + done) step)
+            (λ i. part (done + i))
+            (overwrite (range start done) part old)
+            i
+          ≡ overwrite (range start (done + step)) part old i
+    by_place i true is_now _ _ =
+        let whole : in_range (range start (done + step)) i ≡ true = grind_qf only is_now in
+        rw (is_now, whole)
+          (ap part {x = done + (i - (start + done))} {y = i - start} (grind_qf only is_now))
+    by_place i false not_now true before =
+        let whole : in_range (range start (done + step)) i ≡ true = grind_qf only before in
+        rw (not_now, before, whole) refl
+    by_place i false not_now false before =
+        let whole : in_range (range start (done + step)) i ≡ false =
+          grind_qf only (not_now, before) in
+        rw (not_now, before, whole) refl
+
+mod _ {image : Image} {over : ℕ}
+    {is_low : (address n : ℕ) → image.bytes address ≡ some n → address < 2 ^ 47}
+    {Goal : ℕ → Core → Type 0} {start : Core} {homes : List ℕ} {size low top : ℕ}
+    (room : HasRoom homes size low top) (base : ℕ → Option Kept) (target to count : ℕ)
+    (is_to : get_elem? homes target ≡ some to) where
+  -- The target holds these bytes, and the other homes what they had.
+  abbrev Holding : Bytes → Core → Type 0
+  Holding bytes = InFrame homes start low top (with_kept base target (some_bytes count bytes))
+
+  pub copies :
+      (w : Width) (source from size_from from_at to_at : ℕ) (its part old : Bytes) (steps : ℕ)
+      (rest : List Instruction) {here : ℕ} {s : Core}
+      → get_elem? homes source ≡ some from
+      → base source ≡ some (some_bytes size_from its)
+      → eqb source target ≡ false
+      → from_at % size_of w ≡ 0
+      → to_at % size_of w ≡ 0
+      → (0 < steps → from_at + steps * size_of w ≤ size_from)
+      → (0 < steps → to_at + steps * size_of w ≤ count)
+      → ((i : ℕ) → i < steps * size_of w → its (from_at + i) ≡ part i)
+      → HasRest image over here (copy_steps w from from_at to to_at steps ++ rest)
+      → Holding old s
+      → ((there : ℕ) (after : Core)
+          → HasRest image over there rest
+          → Holding (overwrite (range to_at (steps * size_of w)) part old) after
+          → Runs image (range low (top - low)) Goal there after)
+      → Runs image (range low (top - low)) Goal here s
+  copies w source from size_from from_at to_at its part old zero rest {here} {s} _ _ _ _ _ _ _ _ has
+        frame next =
+      next here s has (
+        subst (λ them. Holding them s)
+          (λ j i.
+            sym
+              (ap (λ test. elim test as (λ _. Byte) [ true ↦ part (i - to_at) | false ↦ old i ])
+                (nothing_in i))
+              j)
+          frame)
+    where
+      nothing_in : (i : ℕ) → in_range (range to_at (0 * size_of w)) i ≡ false
+      nothing_in i = grind_qf
+  copies w source from size_from from_at to_at its part old (suc steps) rest {here} {s} is_from
+        is_kept apart from_aligned to_aligned from_inside to_inside same has frame next =
+      let done = steps * size_of w in
+      let whole : suc steps * size_of w ≡ done + size_of w = grind_qf in
+      let from_end = from_inside omega in
+      let to_end = to_inside omega in
+      let load_it = Load T0 false w Sp (from + (from_at + done)) in
+      let store_it = Store w T0 Sp (to + (to_at + done)) in
+      let positive = width_positive w in
+      copies w source from size_from from_at to_at its part old steps (load_it ∷ store_it ∷ rest)
+        is_from is_kept apart from_aligned to_aligned (λ _. omega only (from_end, whole))
+        (λ _. omega only (to_end, whole)) (λ i less. same i (omega only (less, whole)))
+        (subst (λ them. HasRest image over here them)
+          (append_assoc (copy_steps w from from_at to to_at steps) [ load_it, store_it ] rest) has)
+        frame
+        λ there now more filled.
+          let held = filled.has_homes source (some_bytes size_from its) (
+            ap
+              (λ test.
+                cond test (some (some_bytes count (overwrite (range to_at done) part old)))
+                  (base source))
+              apart
+            ∙ is_kept) in
+          let same_home : held.home ≡ from =
+            some-injective held.home from (sym held.is_home ∙ is_from) in
+          let long : top - low ≡ size = omega only room.is_size in
+          let fits : held.home + size_from ≤ next_of homes size source =
+            subst (λ size. held.home + size_from ≤ next_of homes size source) long held.fits in
+          let address = low + (from + (from_at + done)) in
+          let word = extend_value false (to_width w) (load (size_of w) address now.bytes) in
+          loads_part {over = over} {is_low = is_low} {Goal = Goal} room {rest = store_it ∷ rest} T0
+            false w source from (from_at + done) word refl is_from
+            (omega only (fits, same_home, from_end, whole))
+            (multiple from_at steps (size_of w) from_aligned) positive refl more filled
+            λ after at_store still is_word.
+              stores_part {over = over} {is_low = is_low} {Goal = Goal} room {rest = rest} T0 w
+                target to (to_at + done) count (overwrite (range to_at done) part old)
+                (λ i. part (done + i)) is_to (itself (overwrite (range to_at done) part old))
+                (omega only (to_end, whole)) (multiple to_at steps (size_of w) to_aligned) positive
+                (λ i less.
+                  subst (IsByte (part (done + i)))
+                    (sym (
+                      ap
+                        (λ word.
+                          stored (size_of w) (low + (to + (to_at + done)))
+                            (truncate (size_of w * 8) word) after.bytes
+                            (low + (to + (to_at + done)) + i))
+                        is_word
+                      ∙ moves_byte w address (low + (to + (to_at + done))) now.bytes after.bytes i
+                          filled.are_bytes less))
+                    (subst (λ it. IsByte it (now.bytes (address + i)))
+                      (ap its {x = from_at + done + i} {y = from_at + (done + i)} omega
+                        ∙ same (done + i) (omega only (less, whole)))
+                      (subst (λ a. IsByte (its (from_at + done + i)) (now.bytes a))
+                        {x = low + held.home + (from_at + done + i)} {y = address + i}
+                        (omega only same_home)
+                        (held.is_there (from_at + done + i) (omega only (less, from_end, whole))))))
+                at_store still
+                λ last more kept. next _ last more (
+                  subst (λ them. InFrame homes start low top them last)
+                    (kept_twice base target
+                        (some_bytes count (overwrite (range to_at done) part old))
+                        (some_bytes count (
+                          overwrite (range (to_at + done) (size_of w)) (λ i. part (done + i))
+                            (overwrite (range to_at done) part old)))
+                      ∙ ap (λ bytes. with_kept base target (some_bytes count bytes))
+                          (one_more to_at done (size_of w) part old
+                            ∙ ap (λ n. overwrite (range to_at n) part old) (sym whole)))
+                    kept)
+    where
+      multiple : (at steps step : ℕ) → at % step ≡ 0 → (at + steps * step) % step ≡ 0
+      multiple at steps step is = native.Nat.add-mul-mod_self_right at steps step ∙ is
+
+      itself : (bytes : Bytes)
+          → with_kept base target (some_bytes count bytes) target ≡ some (some_bytes count bytes)
+      itself bytes =
+          let same : eqb target target ≡ true = grind_qf in
+          ap (λ test. cond test (some (some_bytes count bytes)) (base target)) same

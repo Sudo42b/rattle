@@ -4,11 +4,12 @@ ghost { from Rattle.layout.specs.Internal.Functions use answers_of };
 ghost { from Rattle.mir.specs.Meaning use operand_of, rvalue_of, ty_of };
 ghost { from Rattle.riscv_assembler.specs.Machine use size as size_of };
 ghost { from Rattle.riscv_backend.specs.Emits use Emits, OnSome };
-ghost { from Rattle.riscv_backend.specs.Frames use AreNear, IsFrame };
-ghost { from Rattle.riscv_backend.specs.Shapes use IsStructOf, code_field, shapes_from, shapes_in };
+ghost { from Rattle.riscv_backend.specs.Frames use IsFrame };
+ghost { from Rattle.riscv_backend.specs.Shapes use IsStructOf, shapes_from, shapes_in };
 ghost { use Rattle.riscv_refinement.specs.Code };
 ghost { use RattleLanguage.Syntax };
 ghost { from std.List use map };
+ghost { from std.Option use some };
 
 use crate::body::collect;
 use crate::emit::{emit, store_home};
@@ -70,6 +71,9 @@ pub(crate) fn assign(
         Rvalue::Extract(Operand::Copy(source), variant, index) => {
             extract(out, types, frame, target, home, source, variant, index)
         }
+        Rvalue::Operand(Operand::Copy(source)) => {
+            assign_copy(out, types, frame, target, home, source)
+        }
         _ => {
             compute(out, types, &frame.homes, value)?;
             store_home(out, T0, home);
@@ -106,31 +110,39 @@ fn construct(
     // From the last to the first, so that each field's code comes after that of the later ones.
     while let Some(source) = left.pop() {
         let offset = shape.offset(0, left.len() as u64)?;
-        put_field(out, types, &frame.homes, home, offset, source)?;
+        put_field(out, types, frame, target, home, offset, source)?;
     }
     Some(())
 }
 
-/// Stores an operand at this offset in the home.
+/// Puts an operand at this offset in the target.
 fn put_field(
     out: &mut Vec<u8>,
     types: &[Ty],
-    homes: &[u32],
+    frame: &Frame<'_>,
+    target: u32,
     home: u32,
     offset: u64,
     source: Operand,
 ) -> Option<()>
-    requires { AreNear homes.now × (home < 2 ^ 11) }
+    requires { IsFrame (map ty_of types.now) frame.now × (home < 2 ^ 11) }
     ensures {
         OnSome result (
           Emits out.old
-            (code_field (map ty_of types.now) homes.now home offset (operand_of source)) out.new)
+            (Code.code_field (shapes_in frame.now) (map ty_of types.now) frame.now.homes target home
+              offset (operand_of source))
+            out.new)
     }
 {
+    if let Operand::Copy(local) = source {
+        if let Some(id) = struct_at(types, frame, local) {
+            return copy_struct(out, frame, id, local, target, 0, home, offset);
+        }
+    }
     let kind = operand_scalar(types, source)?;
     let (_, width) = width_of(kind);
     let at = reach(home, offset, width)?;
-    load_operand(out, types, homes, T0, source)?;
+    load_operand(out, types, &frame.homes, T0, source)?;
     emit(out, Store(width, T0, Sp, at));
     Some(())
 }
@@ -161,6 +173,9 @@ fn extract(
     let (_, shape) = struct_of(frame.layouts, frame.has_terms, ty)?;
     let from = *frame.homes.get(source as usize)?;
     let offset = shape.offset(0, index as u64)?;
+    if let Some(inner) = struct_at(types, frame, target) {
+        return copy_struct(out, frame, inner, source, target, offset, home, 0);
+    }
     let kind = operand_scalar(types, Operand::Copy(target))?;
     let (has_zeros, width) = width_of(kind);
     if from >= 1 << 11 {
@@ -172,6 +187,131 @@ fn extract(
     Some(())
 }
 
+/// Copies a local, which may have a struct.
+fn assign_copy(
+    out: &mut Vec<u8>,
+    types: &[Ty],
+    frame: &Frame<'_>,
+    target: u32,
+    home: u32,
+    source: u32,
+) -> Option<()>
+    requires { IsFrame (map ty_of types.now) frame.now × (home < 2 ^ 11) }
+    ensures {
+        OnSome result (
+          Emits out.old
+            (Code.code_assign (shapes_in frame.now) (map ty_of types.now) frame.now.homes target home
+              (Syntax.operand (Syntax.copy source)))
+            out.new)
+    }
+{
+    let Some(id) = struct_at(types, frame, source) else {
+        load_operand(out, types, &frame.homes, T0, Operand::Copy(source))?;
+        store_home(out, T0, home);
+        return Some(());
+    };
+    struct_at(types, frame, target)?;
+    if source == target {
+        return Some(());
+    }
+    copy_struct(out, frame, id, source, target, 0, home, 0)
+}
+
+/// The shape of a local that has a struct.
+fn struct_at(types: &[Ty], frame: &Frame<'_>, local: u32) -> Option<ShapeId>
+    ensures {
+        result
+        ≡ Code.struct_at (shapes_in frame.now) (map ty_of types.now) frame.now.homes local
+    }
+{
+    let ty = *types.get(local as usize)?;
+    let (id, _) = struct_of(frame.layouts, frame.has_terms, ty)?;
+    Some(id)
+}
+
+/// Copies such a struct from this offset in the source to that one in the target. Every step moves
+/// as much as the struct's alignment allows, since a misaligned access may trap.
+fn copy_struct(
+    out: &mut Vec<u8>,
+    frame: &Frame<'_>,
+    id: ShapeId,
+    source: u32,
+    target: u32,
+    from_at: u64,
+    home: u32,
+    to_at: u64,
+) -> Option<()>
+    requires { home < 2 ^ 11 }
+    ensures {
+        (types : _)
+        → OnSome result (
+          Emits out.old
+            (Code.copy_from (shapes_in frame.now) types frame.now.homes id source target from_at home
+              to_at)
+            out.new)
+    }
+{
+    if source == target {
+        return None;
+    }
+    let from = *frame.homes.get(source as usize)?;
+    let layout = frame.layouts.layout(id);
+    let size = layout.size();
+    let width = widest(layout.align());
+    let step = moved_by(width);
+    if size % step != 0 || from >= 1 << 11 || size > 1 << 11 {
+        return None;
+    }
+    let first = reach(from, from_at, width)?;
+    let into = reach(home, to_at, width)?;
+    let size = size as u32;
+    if size > (1 << 11) - first || size > (1 << 11) - into {
+        return None;
+    }
+    copy(out, width, first, into, size / step as u32);
+    Some(())
+}
+
+/// Copies this many times the width.
+fn copy(out: &mut Vec<u8>, width: Width, from: u32, to: u32, count: u32)
+    requires {
+        (from + count * size_of width ≤ 2 ^ 11) × (to + count * size_of width ≤ 2 ^ 11)
+    }
+    ensures { Emits out.old (some (Code.copy_steps width from 0 to 0 count)) out.new }
+{
+    let step = moved_by(width) as u32;
+    for index in 0..count {
+        emit(out, Load(T0, false, width, Sp, from + index * step));
+        emit(out, Store(width, T0, Sp, to + index * step));
+    }
+}
+
+/// The most that one access moves at a multiple of this alignment.
+fn widest(align: u64) -> Width
+    ensures { result ≡ Code.widest align }
+{
+    if align % 8 == 0 {
+        Width::Bits64
+    } else if align % 4 == 0 {
+        Width::Bits32
+    } else if align % 2 == 0 {
+        Width::Bits16
+    } else {
+        Width::Bits8
+    }
+}
+
+fn moved_by(width: Width) -> u64
+    ensures { result ≡ size_of width }
+{
+    match width {
+        Width::Bits8 => 1,
+        Width::Bits16 => 2,
+        Width::Bits32 => 4,
+        Width::Bits64 => 8,
+    }
+}
+
 /// How far above `sp` such a field is, if one instruction reaches it and it is aligned.
 fn reach(home: u32, offset: u64, width: Width) -> Option<u32>
     requires { home < 2 ^ 11 }
@@ -181,13 +321,7 @@ fn reach(home: u32, offset: u64, width: Width) -> Option<u32>
         → (at ≡ home + offset) × (at < 2 ^ 11) × (offset % size_of width ≡ 0)
     }
 {
-    let size = match width {
-        Width::Bits8 => 1,
-        Width::Bits16 => 2,
-        Width::Bits32 => 4,
-        Width::Bits64 => 8,
-    };
-    if offset >= 2048 - home as u64 || offset % size != 0 {
+    if offset >= 2048 - home as u64 || offset % moved_by(width) != 0 {
         return None;
     }
     Some(home + offset as u32)

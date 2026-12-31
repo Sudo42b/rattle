@@ -15,11 +15,11 @@
 --
 -- It covers functions with no generic parameters, whose locals are integers of up to 64 bits, `bool`s,
 -- pointers or structs, and whose body only assigns, stores, branches, loops and returns. A home holds
--- a struct as its bytes in memory, and each of its fields is moved like a scalar in memory, in one
--- instruction. `Scalar` and `Plan` have the shape that they have for x86-64, but for a pointer, which
--- is no integer here. So a float and a function's tables have their places, and
--- `Never` for their code. The functions call nothing, so their frame lies in the stack that is kept
--- below the limit, and `ra` stays where it is.
+-- a struct as its bytes in memory. A scalar field is moved like a scalar in memory, in one
+-- instruction, and a struct in steps as wide as its alignment, of at most eight bytes. `Scalar` and
+-- `Plan` have the shape that they have for x86-64, but for a pointer, which is no integer here. So a
+-- float and a function's tables have their places, and `Never` for their code. The functions call
+-- nothing, so their frame lies in the stack that is kept below the limit, and `ra` stays where it is.
 
 from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
@@ -115,6 +115,7 @@ pub record Shapes : Type 0 where
   pub align : Ty → Option ℕ  -- of a scalar, or `none` if it isn't known
   pub shape : Ty → Option ShapeId  -- of a type that is no scalar
   pub size : ShapeId → ℕ
+  pub align_of : ShapeId → ℕ
   pub is_instance : ShapeId → Bool  -- of a struct or an enum
   pub variant_count : ShapeId → ℕ
   pub offset : ShapeId → (variant index : ℕ) → Option ℕ
@@ -126,6 +127,7 @@ natural = record {
   align = λ ty. bind (scalar_of ty) λ kind. only_if (has_code (some kind)) (moved_bytes kind);
   shape = λ _. none;
   size = λ _. 0;
+  align_of = λ _. 1;
   is_instance = λ _. false;
   variant_count = λ _. 0;
   offset = λ _ _ _. none;
@@ -160,7 +162,7 @@ pub record IsStruct (shapes : Shapes) (context : Context) (ty : Ty) (id : ShapeI
   pub has_layout : layout_of context.declarations own ≡ some layout
   pub shape : Shape
   pub has_shape : shape_of context.declarations own ≡ some shape
-  pub has_size : shape.size ≡ shapes.size id
+  pub has_size : layout.size ≡ shapes.size id
   pub no_tag : tag_of_variant shape 0 ≡ none
   pub offsets : (fields : List Field) (index : ℕ) (field : Field) (offset : ℕ)
       → get_elem? shape.variants 0 ≡ some fields
@@ -235,6 +237,23 @@ load_home d home = Load d Bool.false Bits64 Sp home
 
 abbrev pub store_home : Register → (home : ℕ) → Instruction
 store_home from home = Store Bits64 from Sp home
+
+-- ## Copies
+
+-- The most that one access moves at a multiple of this alignment
+abbrev pub widest : (align : ℕ) → Width
+widest align =
+    cond (eqb (align % 8) 0) Bits64
+      (cond (eqb (align % 4) 0) Bits32 (cond (eqb (align % 2) 0) Bits16 Bits8))
+
+-- Between two homes, at these places in them. Every step moves as much, since a misaligned access
+-- may trap.
+abbrev pub copy_steps : Width → (from from_at to to_at count : ℕ) → List Instruction
+copy_steps _ _ _ _ _ ℕ.zero = []
+copy_steps w from from_at to to_at (ℕ.suc count) =
+    copy_steps w from from_at to to_at count
+    ++ [ Load T0 Bool.false w Sp (from + (from_at + count * size w)),
+        Store w T0 Sp (to + (to_at + count * size w)) ]
 
 -- ## Operators, from `t0` and `t1` to `t0`
 
@@ -643,31 +662,73 @@ mod _ (shapes : Shapes) (types : List Ty) (homes : List ℕ) where
   field_kind offset found =
       bind found λ kind. only_if (has_code (some kind) && eqb (offset % moved_bytes kind) 0) kind
 
-  -- Fills a struct in its home, from the last field to the first.
-  abbrev pub code_fields :
-      (home : ℕ) (offset : ℕ → Option ℕ) (index : ℕ) (sources : List Operand) → Code
-  code_fields _ _ _ [] = some []
-  code_fields home offset index (source ∷ rest) =
-      bind (code_fields home offset (index + 1) rest) λ others. bind (offset index) λ at.
-        bind (field_kind at (operand_scalar types source)) λ kind.
-          bind (load_operand types homes T0 source)
-            λ first. some (others ++ (first ++ [ Store (width_of kind) T0 Sp (home + at) ]))
-
   abbrev pub struct_at : Local → Option ShapeId
   struct_at local = bind (get_elem? types local) (struct_of shapes)
+
+  -- Copies such a struct between two homes, from and to these places in them. The checks never fail
+  -- for a real layout, whose size and offsets are multiples of its alignment.
+  abbrev pub code_copy : ShapeId → (from from_at to to_at : ℕ) → Code
+  code_copy id from from_at to to_at =
+      let step = size (widest (shapes.align_of id)) in
+      only_if (eqb (from_at % step) 0 && eqb (to_at % step) 0 && eqb (shapes.size id % step) 0)
+        (copy_steps (widest (shapes.align_of id)) from from_at to to_at (shapes.size id / step))
+
+  -- The same out of a local's home into another's. No type has a field of its own type, so a field
+  -- is never copied within one home.
+  abbrev pub copy_from : ShapeId → (source target : Local) (from_at home to_at : ℕ) → Code
+  copy_from id source target from_at home to_at =
+      cond (eqb source target) Never
+        (bind (get_elem? homes source) λ from. code_copy id from from_at home to_at)
+
+  abbrev pub code_scalar : (home at : ℕ) → Operand → Code
+  code_scalar home at source = bind (field_kind at (operand_scalar types source)) λ kind.
+      bind (load_operand types homes T0 source)
+        λ first. some (first ++ [ Store (width_of kind) T0 Sp (home + at) ])
+
+  -- Puts an operand in a field of the target, whose home this is.
+  abbrev pub code_field : (target : Local) (home at : ℕ) → Operand → Code
+  code_field target home at (copy source) = elim (struct_at source) [
+    | some id ↦ copy_from id source target 0 home at
+    | none ↦ code_scalar home at (copy source)
+  ]
+  code_field _ home at source = code_scalar home at source
+
+  -- Fills a struct in its home, from the last field to the first.
+  abbrev pub code_fields :
+      (target : Local) (home : ℕ) (offset : ℕ → Option ℕ) (index : ℕ) (sources : List Operand)
+      → Code
+  code_fields _ _ _ _ [] = some []
+  code_fields target home offset index (source ∷ rest) =
+      bind (code_fields target home offset (index + 1) rest) λ others.
+        bind (offset index)
+          λ at. bind (code_field target home at source) λ code. some (others ++ code)
 
   abbrev pub code_extract : (source target : Local) (home index : ℕ) → Code
   code_extract source target home index = bind (struct_at source) λ id.
       bind (get_elem? homes source) λ from. bind (shapes.offset id 0 index) λ at.
-        bind (field_kind at (bind (get_elem? types target) scalar_of)) λ kind.
-          some [ Load T0 (has_zeros kind) (width_of kind) Sp (from + at), store_home T0 home ]
+        elim (struct_at target) [
+          | some inner ↦ copy_from inner source target at home 0
+          | none ↦ bind (field_kind at (bind (get_elem? types target) scalar_of)) λ kind.
+              some [ Load T0 (has_zeros kind) (width_of kind) Sp (from + at), store_home T0 home ]
+        ]
+
+  -- A whole struct. One that is copied to its own home stays as it is.
+  abbrev pub code_move : ShapeId → (source target : Local) (home : ℕ) → Code
+  code_move id source target home =
+      bind (struct_at target)
+        λ _. cond (eqb source target) (some []) (copy_from id source target 0 home 0)
 
   abbrev pub code_assign : (target : Local) (home : ℕ) → Rvalue → Code
   code_assign target home (construct _ variant sources) =
       bind (struct_at target)
-        λ id. cond (eqb variant 0) (code_fields home (shapes.offset id 0) 0 sources) Never
+        λ id. cond (eqb variant 0) (code_fields target home (shapes.offset id 0) 0 sources) Never
   code_assign target home (Rvalue.extract (copy source) variant index) =
       cond (eqb variant 0) (code_extract source target home index) Never
+  code_assign target home (operand (copy source)) = elim (struct_at source) [
+    | some id ↦ code_move id source target home
+    | none ↦
+        bind (code_value (operand (copy source))) λ first. some (first ++ [ store_home T0 home ])
+  ]
   code_assign _ home rvalue =
       bind (code_value rvalue) λ first. some (first ++ [ store_home T0 home ])
 

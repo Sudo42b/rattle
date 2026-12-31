@@ -198,6 +198,23 @@ impl Structs {
         Some(self.fields.get(index as usize)?.as_slice())
     }
 
+    /// The scalars in a struct, those of its fields' structs included, with the way to each.
+    fn parts_of(&self, ty: Ty) -> Vec<(Vec<u32>, Ty)> {
+        let mut parts = Vec::new();
+        for (index, field) in self.fields_of(ty).unwrap_or(&[]).iter().enumerate() {
+            if self.fields_of(*field).is_none() {
+                parts.push((vec![index as u32], *field));
+                continue;
+            }
+            for (path, own) in self.parts_of(*field) {
+                let mut whole = vec![index as u32];
+                whole.extend(path);
+                parts.push((whole, own));
+            }
+        }
+        parts
+    }
+
     fn terms(&self) -> TermBuf {
         let mut terms = TermBuf::new();
         for (id, _) in &self.types {
@@ -213,7 +230,12 @@ fn random_structs(random: &mut Random) -> Structs {
         types: Vec::new(),
     };
     for index in 0..random.below(3) + 1 {
-        let fields: Vec<Ty> = (0..random.below(7)).map(|_| random_type(random)).collect();
+        let mut fields: Vec<Ty> = (0..random.below(7)).map(|_| random_type(random)).collect();
+        // One field may be an earlier struct. With more, a frame could be too large.
+        if index > 0 && !fields.is_empty() && random.one_in(2) {
+            let field = random.below(fields.len() as u32) as usize;
+            fields[field] = Ty::Term(random.below(index));
+        }
         let mut order: Vec<u32> = (0..fields.len() as u32).collect();
         for last in (1..order.len()).rev() {
             order.swap(last, random.below(last as u32 + 1) as usize);
@@ -228,9 +250,14 @@ fn random_structs(random: &mut Random) -> Structs {
             ..plain_repr()
         };
         let id = ItemId::root(&format!("S{index}"));
-        structs
-            .types
-            .push((id, declare(no_generics(), &[fields.as_slice()], repr)));
+        // So a term means the same in a field as in the function.
+        let terms = structs.terms();
+        let generics = Generics {
+            terms: terms.as_list(),
+            ..no_generics()
+        };
+        let declaration = declare(generics, &[fields.as_slice()], repr);
+        structs.types.push((id, declaration));
         structs.fields.push(fields);
     }
     structs
@@ -443,11 +470,17 @@ fn random_function(random: &mut Random, structs: &Structs) -> (PackedFunction, C
     let counter = random.pick(&TYPES[1..]);
     let mut all = types.clone();
     all.resize(types.len() + MOST_DEPTH as usize, counter);
-    let (parameters, variables) = all.split_at(parameter_count as usize);
     let mut ready: Vec<u32> = (0..first).collect();
 
+    let in_structs: Vec<Ty> = types
+        .iter()
+        .flat_map(|ty| structs.parts_of(*ty))
+        .map(|part| part.1)
+        .collect();
     let result = random.pick(&types);
-    let result = if structs.fields_of(result).is_some() {
+    let result = if !in_structs.is_empty() && !random.one_in(4) {
+        random.pick(in_structs.as_slice())
+    } else if structs.fields_of(result).is_some() {
         random_type(random)
     } else {
         result
@@ -469,8 +502,44 @@ fn random_function(random: &mut Random, structs: &Structs) -> (PackedFunction, C
     let mut body = BodyBuf::new();
     let length = random.below(30) + 1;
     push_statements(random, &scope, length, &mut ready, &mut body);
-    body.push(&Statement::Return(random_operand(random, result, &types, &ready)));
+    let returned = random_part(random, &scope, &ready, &mut all, &mut body).unwrap_or_else(
+        || random_operand(random, result, &types, &ready),
+    );
+    body.push(&Statement::Return(returned));
+    let (parameters, variables) = all.split_at(parameter_count as usize);
     (pack(parameters, result, variables, &body), cells)
+}
+
+/// Takes a scalar of the result's type out of a struct, through new locals. Without it, few results
+/// would depend on the structs' bytes.
+fn random_part(
+    random: &mut Random,
+    scope: &Scope<'_>,
+    ready: &[u32],
+    locals: &mut Vec<Ty>,
+    body: &mut BodyBuf,
+) -> Option<Operand> {
+    let mut found: Vec<(u32, Vec<u32>)> = Vec::new();
+    for local in ready {
+        for (path, ty) in scope.structs.parts_of(scope.types[*local as usize]) {
+            if ty == scope.result {
+                found.push((*local, path));
+            }
+        }
+    }
+    if found.is_empty() {
+        return None;
+    }
+    let (mut from, path) = found.swap_remove(random.below(found.len() as u32) as usize);
+    for index in path {
+        let ty = scope.structs.fields_of(locals[from as usize])?[index as usize];
+        let target = locals.len() as u32;
+        locals.push(ty);
+        let value = Rvalue::Extract(Operand::Copy(from), 0, index);
+        body.push(&Statement::Assign(target, value));
+        from = target;
+    }
+    Some(Operand::Copy(from))
 }
 
 /// Where some statements are.
@@ -520,18 +589,25 @@ fn push_statements(
         }
         let ty = types[target as usize];
         if let Some(fields) = scope.structs.fields_of(ty) {
-            let has_value = |ty: Ty| {
-                ty != Ty::NonNull || ready.iter().any(|local| types[*local as usize] == ty)
+            let has_any = |ty: Ty| ready.iter().any(|local| types[*local as usize] == ty);
+            let whole = if has_any(ty) && random.one_in(2) {
+                Some(Rvalue::Operand(random_operand(random, ty, types, ready)))
+            } else {
+                random_field(random, ty, scope, ready)
             };
-            if !fields.iter().all(|ty| has_value(*ty)) {
-                continue;
+            if let Some(value) = whole {
+                body.push(&Statement::Assign(target, value));
+            } else {
+                if fields.iter().any(|ty| !has_constants(*ty) && !has_any(*ty)) {
+                    continue;
+                }
+                let sources: Vec<Operand> = fields
+                    .iter()
+                    .map(|ty| random_operand(random, *ty, types, ready))
+                    .collect();
+                let value = Rvalue::Construct(ty, 0, List::new(sources.as_slice()));
+                body.push(&Statement::Assign(target, value));
             }
-            let sources: Vec<Operand> = fields
-                .iter()
-                .map(|ty| random_operand(random, *ty, types, ready))
-                .collect();
-            let value = Rvalue::Construct(ty, 0, List::new(sources.as_slice()));
-            body.push(&Statement::Assign(target, value));
         } else {
             let value = random_field(random, ty, scope, ready)
                 .or_else(|| random_load(random, ty, scope.cells))
@@ -810,13 +886,20 @@ fn random_cast(random: &mut Random, ty: Ty, types: &[Ty], ready: &[u32]) -> Rval
     }
 }
 
+fn has_constants(ty: Ty) -> bool {
+    match ty {
+        Ty::NonNull | Ty::Term(_) => false,
+        _ => true,
+    }
+}
+
 fn random_operand(random: &mut Random, ty: Ty, types: &[Ty], ready: &[u32]) -> Operand {
     let alike: Vec<u32> = ready
         .iter()
         .copied()
         .filter(|local| types[*local as usize] == ty)
         .collect();
-    if alike.is_empty() || ty != Ty::NonNull && random.one_in(4) {
+    if alike.is_empty() || has_constants(ty) && random.one_in(4) {
         return Operand::Constant(ty, random.bits(ty));
     }
     Operand::Copy(random.pick(alike.as_slice()))
@@ -1063,10 +1146,12 @@ fn check_type_refusals() {
     assert!(assigning(1, Rvalue::Extract(first, 1, 1)));
     assert!(assigning(1, Rvalue::Extract(first, 0, 2)));
     assert!(assigning(1, Rvalue::Extract(second, 0, 0)));
-    // Nothing copies a whole struct yet.
-    assert!(assigning(2, Rvalue::Operand(first)));
-    assert!(assigning(3, Rvalue::Construct(outer, 0, List::new(&[first]))));
-    assert!(assigning(0, Rvalue::Extract(Operand::Copy(3), 0, 0)));
+    // Whole structs go between locals, and in and out of fields.
+    assert!(!assigning(2, Rvalue::Operand(first)));
+    assert!(!assigning(0, Rvalue::Operand(first)));
+    assert!(assigning(1, Rvalue::Operand(first)));
+    assert!(!assigning(3, Rvalue::Construct(outer, 0, List::new(&[first]))));
+    assert!(!assigning(0, Rvalue::Extract(Operand::Copy(3), 0, 0)));
 }
 
 /// SplitMix64.

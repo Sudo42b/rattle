@@ -45,7 +45,7 @@ from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 
 -- ## Bytes
 
-load_is_small : (count address : ℕ) (bytes : ℕ → ℕ) → load count address bytes < 256 ^ count
+pub load_is_small : (count address : ℕ) (bytes : ℕ → ℕ) → load count address bytes < 256 ^ count
 unfolding load
 load_is_small zero _ _ = omega
 load_is_small (suc count) address bytes =

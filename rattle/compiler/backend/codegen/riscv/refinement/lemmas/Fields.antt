@@ -31,6 +31,7 @@ from RattleLanguage.Types use
 from RattleLanguage.Value use
     Value, Values, aggregate, eqb_IntTy, fits, from_values, int, next_value, no_provenance,
     no_values, to_bits, width
+from RattleSep.Places.Variants use deeper
 from native.Bool use leb, ltb
 from native.List use get_elem?
 from std.Bool use cond, true, ◌&&◌
@@ -192,27 +193,6 @@ mod _ (declarations : Declarations) where
         ap (λ (it : Layout). record it { niche = gap }) (some-injective _ narrowed same)
           ∙ some-injective _ layout last)
 
-  -- A struct's or an enum's layout has its shape's size.
-  pub instance_size : (id : ℕ) (arguments : GenericArgs) (layout : Layout) (shape : Shape)
-      → layout_of declarations (instance_of id arguments) ≡ some layout
-      → shape_of declarations (instance_of id arguments) ≡ some shape
-      → shape.size ≡ layout.size
-  instance_size id arguments layout shape found has_shape =
-      let depth = declarations.limits.max_type_depth in
-      let ty = instance_of id arguments in
-      let (valid, _, plain, is_plain, same) = instance_is depth id arguments layout found in
-      let (own, is_own, is_whole) =
-        composite_is (layout_within declarations depth) ty plain is_plain in
-      ap (λ (it : Shape). it.size) (some-injective shape own (sym has_shape ∙ is_own))
-      ∙ ap (λ (it : Layout). it.size) is_whole
-      ∙ kept valid plain
-      ∙ ap (λ (it : Layout). it.size) same
-    where
-      kept : (valid : Option (ℕ × ℕ)) (plain : Layout)
-          → plain.size ≡ (restricted declarations.target valid plain).size
-      kept none _ = refl
-      kept (some _) _ = refl
-
   fits_within : (depth : ℕ) (ty : Concrete) (layout : Layout)
       → layout_within declarations depth ty ≡ some layout
       → Fits layout
@@ -236,6 +216,172 @@ mod _ (declarations : Declarations) where
             composite_refuses (layout_within declarations depth) (instance_of id arguments) plain
               is_plain)))
   fits_within (suc _) _ layout never = absurd (none-ne-some layout never)
+
+  -- `restricted` changes no bytes.
+  not_restricted :
+      (valid : Option (ℕ × ℕ)) (plain : Layout) (nans : ℕ) (value : Value) (bytes : Bytes)
+      → (restricted declarations.target valid plain).encode nans value ≡ some bytes
+      → ((restricted declarations.target valid plain).size ≡ plain.size)
+        × (plain.encode nans value ≡ some bytes)
+  not_restricted none _ _ _ _ found = (refl, found)
+  not_restricted (some bounds) plain nans value bytes found =
+      let gap = (restricted declarations.target (some bounds) plain).niche in
+      let (own, is_own, more) =
+        bind_found (plain.encode nans value) (if_outside declarations.target gap) found in
+      let (n, _, last) =
+        bind_found
+          (read_number declarations.target.endianness gap.bytes.size
+            (from_offset gap.bytes.start own))
+          _ more in
+      (refl, is_own ∙ ap some (only_if_found _ own last).1)
+
+  -- ## Whole aggregates
+
+  -- An aggregate that has bytes in some layout is of that layout's type.
+  abbrev Owned : Concrete → Layout → Type 0
+  Owned ty layout =
+      (nans : ℕ) (own : Concrete) (variant : ℕ) (values : Values) (its : Bytes)
+      → layout.encode nans (aggregate own variant values) ≡ some its
+      → own ≡ ty
+
+  composite_owned : (inner : Concrete → Option Layout) (ty : Concrete) (layout : Layout)
+      → composite_layout declarations inner ty ≡ some layout
+      → Owned ty layout
+  composite_owned inner ty layout found =
+      let (shape, _, same) = composite_is inner ty layout found in
+      subst (Owned ty) same λ nans own variant values its encodes.
+        (same_type_found declarations.target own ty
+          (encode_variant declarations.target ty shape nans variant values) its encodes).0
+
+  scalar_owned : (ty : Ty) (layout : Layout)
+      → scalar_layout declarations.target ty ≡ some layout
+      → Owned (scalar ty) layout
+  scalar_owned ty layout found nans own variant values its encodes =
+      absurd (none-ne-some its (sym (refuses ty layout found) ∙ encodes))
+    where
+      Refused : Layout → Type 0
+      Refused layout = layout.encode nans (aggregate own variant values) ≡ none
+
+      refuses : (ty : Ty) (layout : Layout)
+          → scalar_layout declarations.target ty ≡ some layout
+          → layout.encode nans (aggregate own variant values) ≡ none
+      refuses Ty.unit layout found = subst Refused (some-injective _ layout found) refl
+      refuses Ty.bool layout found = subst Refused (some-injective _ layout found) refl
+      refuses (Ty.int _) layout found = subst Refused (some-injective _ layout found) refl
+      refuses (Ty.float _) layout found = subst Refused (some-injective _ layout found) refl
+      refuses (Ty.maybe_nan _) layout found = subst Refused (some-injective _ layout found) refl
+      refuses Ty.raw_pointer layout found = subst Refused (some-injective _ layout found) refl
+      refuses Ty.non_null layout found = subst Refused (some-injective _ layout found) refl
+      refuses _ layout never = absurd (none-ne-some layout never)
+
+  owned_within : (depth : ℕ) (ty : Concrete) (layout : Layout)
+      → layout_within declarations depth ty ≡ some layout
+      → Owned ty layout
+  owned_within zero _ layout never = absurd (none-ne-some layout never)
+  owned_within (suc _) (scalar ty) layout found = scalar_owned ty layout found
+  owned_within (suc depth) (maybe_uninit_of ty) layout found =
+      let (inner, _, same) = bind_found (layout_within declarations depth ty) _ found in
+      subst (Owned (maybe_uninit_of ty)) (some-injective _ layout same)
+        λ _ _ _ _ its never. absurd (none-ne-some its never)
+  owned_within (suc depth) (array_of element count) layout found =
+      composite_owned (layout_within declarations depth) (array_of element count) layout found
+  owned_within (suc depth) (simd_of lane count) layout found =
+      composite_owned (layout_within declarations depth) (simd_of lane count) layout found
+  owned_within (suc depth) (instance_of id arguments) layout found =
+      let ty = instance_of id arguments in
+      let (valid, gap, plain, is_plain, same) = instance_is depth id arguments layout found in
+      subst (Owned ty) same λ nans own variant values its encodes.
+        composite_owned (layout_within declarations depth) ty plain is_plain nans own variant values
+          its (not_restricted valid plain nans (aggregate own variant values) its encodes).1
+  owned_within (suc _) _ layout never = absurd (none-ne-some layout never)
+
+  -- A field's layout is the one that its values' type has alone.
+  abbrev pub IsWhole : Layout → Type 0
+  IsWhole layout =
+      (nans : ℕ) (own : Concrete) (variant : ℕ) (values : Values) (its : Bytes)
+      → layout.encode nans (aggregate own variant values) ≡ some its
+      → layout_of declarations own ≡ some layout
+
+  field_is_whole : (ty : Concrete) (layout : Layout)
+      → layout_within declarations declarations.limits.max_type_depth ty ≡ some layout
+      → IsWhole layout
+  field_is_whole ty layout found nans own variant values its encodes =
+      let limit = declarations.limits.max_type_depth in
+      ap (layout_of declarations)
+        (owned_within limit ty layout found nans own variant values its encodes)
+      ∙ deeper ⦃D = declarations⦄ limit ty layout found
+
+  -- A value of a type with a shape, as it is in its home
+  pub record IsAggregate (ty : Concrete) (value : Value) : Type 0 where
+    pub variant : ℕ
+    pub values : Values
+    pub is_value : value ≡ aggregate ty variant values
+
+  pub is_aggregate :
+      (ty : Concrete) (layout : Layout) (shape : Shape) (nans : ℕ) (value : Value) (its : Bytes)
+      → layout_of declarations ty ≡ some layout
+      → shape_of declarations ty ≡ some shape
+      → layout.encode nans value ≡ some its
+      → IsAggregate ty value
+  is_aggregate ty layout shape nans value its has_layout has_shape encodes = by_value value encodes
+    where
+      Refuses_it : Value → Layout → Type 0
+      Refuses_it value layout = layout.encode nans value ≡ none
+
+      never : (value : Value)
+          → ((ty : Concrete) (shape : Shape)
+              → Refuses_it value (aggregate_layout declarations.target ty shape))
+          → layout.encode nans value ≡ some its
+          → IsAggregate ty value
+      never value refuses encodes =
+          absurd (none-ne-some its (sym (by_type ty has_layout has_shape) ∙ encodes))
+        where
+          inner : Concrete → Option Layout
+          inner = layout_within declarations declarations.limits.max_type_depth
+
+          composite : (ty : Concrete) (layout : Layout)
+              → composite_layout declarations inner ty ≡ some layout
+              → Refuses_it value layout
+          composite ty layout found =
+              let (shape, _, same) = composite_is inner ty layout found in
+              subst (Refuses_it value) same (refuses ty shape)
+
+          narrowed : (valid : Option (ℕ × ℕ)) (plain : Layout)
+              → Refuses_it value plain
+              → Refuses_it value (restricted declarations.target valid plain)
+          narrowed none _ is = is
+          narrowed (some _) _ is = rw is refl
+
+          by_type : (ty : Concrete)
+              → layout_of declarations ty ≡ some layout
+              → shape_of declarations ty ≡ some shape
+              → Refuses_it value layout
+          by_type (array_of element count) found _ = composite (array_of element count) layout found
+          by_type (simd_of lane count) found _ = composite (simd_of lane count) layout found
+          by_type (instance_of id arguments) found _ =
+              let (valid, _, plain, is_plain, same) =
+                instance_is declarations.limits.max_type_depth id arguments layout found in
+              subst (Refuses_it value) same
+                (narrowed valid plain (composite (instance_of id arguments) plain is_plain))
+          by_type _ _ none_has = absurd (none-ne-some shape none_has)
+
+      by_value : (value : Value) → layout.encode nans value ≡ some its → IsAggregate ty value
+      by_value (aggregate own variant values) encodes = record {
+        variant = variant;
+        values = values;
+        is_value =
+            ap (λ own. aggregate own variant values)
+              (owned_within (suc declarations.limits.max_type_depth) ty layout has_layout nans own
+                variant values its encodes);
+      }
+      by_value Value.unit encodes = never Value.unit (λ _ _. refl) encodes
+      by_value (Value.bool b) encodes = never (Value.bool b) (λ _ _. refl) encodes
+      by_value (int own n) encodes = never (int own n) (λ _ _. refl) encodes
+      by_value (Value.float own n) encodes = never (Value.float own n) (λ _ _. refl) encodes
+      by_value (Value.maybe_nan own n) encodes = never (Value.maybe_nan own n) (λ _ _. refl) encodes
+      by_value (Value.ptr pointer) encodes = never (Value.ptr pointer) (λ _ _. refl) encodes
+      by_value (Value.any_bytes own them) encodes =
+          never (Value.any_bytes own them) (λ _ _. refl) encodes
 
   -- A value of a variant with no tag, as its fields
   pub record TakenApart (own ty : Concrete) (layout : Layout) (shape : Shape) (nans variant : ℕ)
@@ -271,24 +417,6 @@ mod _ (declarations : Declarations) where
         has_fields = has_fields;
         encodes = encodes ∙ ap some same;
       }
-
-  -- `restricted` changes no bytes.
-  not_restricted :
-      (valid : Option (ℕ × ℕ)) (plain : Layout) (nans : ℕ) (value : Value) (bytes : Bytes)
-      → (restricted declarations.target valid plain).encode nans value ≡ some bytes
-      → ((restricted declarations.target valid plain).size ≡ plain.size)
-        × (plain.encode nans value ≡ some bytes)
-  not_restricted none _ _ _ _ found = (refl, found)
-  not_restricted (some bounds) plain nans value bytes found =
-      let gap = (restricted declarations.target (some bounds) plain).niche in
-      let (own, is_own, more) =
-        bind_found (plain.encode nans value) (if_outside declarations.target gap) found in
-      let (n, _, last) =
-        bind_found
-          (read_number declarations.target.endianness gap.bytes.size
-            (from_offset gap.bytes.start own))
-          _ more in
-      (refl, is_own ∙ ap some (only_if_found _ own last).1)
 
   pub taken_apart :
       (own ty : Concrete) (layout : Layout) (shape : Shape) (nans variant : ℕ) (values : Values)
@@ -347,27 +475,32 @@ mod _ (declarations : Declarations) where
           }
       by_type _ _ never = absurd (none-ne-some shape never)
 
+  -- What is known of a field's layout
+  abbrev pub IsField : Layout → Type 0
+  IsField layout = Fits layout × IsWhole layout
+
   -- What is known of the fields of every variant
   pub good_fields : (ty : Concrete) (shape : Shape) (variant : ℕ) (fields : List Field)
       → shape_of declarations ty ≡ some shape
       → get_elem? shape.variants variant ≡ some fields
       → Apart declarations.target fields
         × ((i : ℕ) → Covered declarations.target fields i → i < shape.size)
-        × OfFields Fits fields
+        × OfFields IsField fields
   good_fields ty shape variant fields has_shape has_fields =
       let depth = declarations.limits.max_type_depth in
       let (good, each) =
-        shape_is_good Fits declarations (layout_within declarations depth) (fits_within depth)
+        shape_is_good IsField declarations (layout_within declarations depth)
+          (λ ty layout found. (fits_within depth ty layout found, field_is_whole ty layout found))
           (is_proper_within declarations depth) ty shape has_shape in
       let own = good.variant variant fields has_fields in
       (own.apart, own.inside, at shape.variants variant each has_fields)
     where
       at : (variants : List (List Field)) (variant : ℕ)
-          → All (OfFields Fits) variants
+          → All (OfFields IsField) variants
           → get_elem? variants variant ≡ some fields
-          → OfFields Fits fields
+          → OfFields IsField fields
       at [] _ _ never = absurd (none-ne-some fields never)
-      at (first ∷ _) zero each is = subst (OfFields Fits) (some-injective first fields is) each.0
+      at (first ∷ _) zero each is = subst (OfFields IsField) (some-injective first fields is) each.0
       at (_ ∷ rest) (suc variant) each is = at rest variant each.1 is
 
   pub first_encoded :
@@ -390,7 +523,7 @@ mod _ (declarations : Declarations) where
     pub field : Field
     pub own : Bytes
     pub has_field : get_elem? fields index ≡ some field
-    pub fits : Fits field.layout
+    pub fits : IsField field.layout
     pub covers :
         (i : ℕ) → i < field.layout.size → Covered declarations.target fields (field.offset + i)
     pub encodes : field.layout.encode (nans / 256 ^ field.offset) value ≡ some own
@@ -399,7 +532,7 @@ mod _ (declarations : Declarations) where
   pub field_bytes :
       (nans : ℕ) (fields : List Field) (values : Values) (bytes : Bytes) (index : ℕ) (value : Value)
       → Apart declarations.target fields
-      → OfFields Fits fields
+      → OfFields IsField fields
       → encode_fields nans fields values ≡ some bytes
       → get_elem? (from_values values) index ≡ some value
       → FieldBytes nans fields index value bytes

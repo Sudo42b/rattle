@@ -11,6 +11,7 @@ Compiles MIR to RV64IM code, one function at a time, for the calling convention 
 | `refinement/lemmas/Places.antt` | where code is in its function, and what holds where MIR goes first: at the head of a loop, a load or a store |
 | `refinement/lemmas/Contents.antt` | that a scalar's bytes in memory are those of its word |
 | `refinement/lemmas/Fields.antt`, `Structs.antt` | that a struct's bytes in its home are made of its fields' |
+| `refinement/lemmas/Copies.antt` | that a struct's copy moves its bytes |
 | `refinement/lemmas/Theorem.antt` | that code does what its MIR does |
 | `refinement/lemmas/Sail.antt` | a chip made of the [model after Sail](../../../../rv64-model), which meets `Follows` |
 | `src/`, `proofs/` | the generator, and that it writes that code |
@@ -46,7 +47,7 @@ results are `bool`s, pointers or integers of up to 64 bits, and other locals may
 - `&`, `|`, `^`, NAND, NOT or a comparison, of integers or `bool`s, and `min`, `max`, `three_way` or a negation of integers
 - a count of the ones, the leading zeros or the trailing zeros of an integer, and its bytes or bits in reverse order
 - `bit_extract`, `bit_deposit` and `carryless_mul` of integers
-- a struct made of such fields, or one such field of a struct in a local
+- a struct made of scalars and other structs, one field of a struct in a local, or a whole struct from another local
 - a cast from an integer or a `bool` to an integer, strict or truncating, and a saturating cast from an integer to an integer
 
 A load or store goes through a pointer to a scalar of such a type, with no projections.
@@ -56,10 +57,13 @@ the offsets. `compile` refuses a function with a term that has no value, and one
 stands for a scalar or an array, an enum with several variants or a tag, or a type that is too deep or too large for a layout. For a
 function with terms, `bytes_implement` also asks that the `Layouts` is for the program (`IsFor`).
 
+A scalar field is moved in one instruction. A struct is copied in steps as wide as its alignment, of at most eight bytes, since a
+misaligned access may trap.
+
 What is left out:
 
-- Everything else: arithmetic with two results, other places in memory, copies of whole structs, structs as arguments
-  or results, calls, 128-bit integers, floats and atomics.
+- Everything else: arithmetic with two results, other places in memory, structs as arguments or results, calls,
+  128-bit integers, floats and atomics.
 - A jump past more than 262,142 instructions, and a loop with more code than that. `compile` refuses both.
 - A proof that `compile` ends, as on x86.
 - A `Target` for RISC-V. The specs of functions still name x86-64's in places.
