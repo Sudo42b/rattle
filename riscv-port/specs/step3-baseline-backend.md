@@ -92,13 +92,17 @@ MIR을 rv64 기계어로 내리는 baseline 생성기를 만들고, x86 baseline
   | `shape : Ty → Option ShapeId` | 배치가 없는 타입을 거절 | 3/3 |
   | `size`, `align`, `kind` | 자리의 크기, 복사 폭, 스칼라 term의 거절 | 3/3 |
   | `offset : ShapeId → variant → index → Option ℕ`, `field` | `construct`와 `extract`의 필드 자리와 타입 | 3/3 |
-  | `variant_count` | variant가 하나가 아닌 타입의 `construct`를 거절 | 3/3 |
+  | `variant_count`, `tag_of_variant` | variant가 하나가 아니거나 태그가 있는 타입의 `construct`를 거절 | 3/3 |
   | `element` | 배열의 원소 | 2d |
-  | `tag`, `tag_of_variant`, `variant_of_tag`, `untagged` | enum의 태그 | 2e |
+  | `tag`, `variant_of_tag`, `untagged` | enum의 태그 | 2e |
 
   - `Ty`가 아니라 `ShapeId`로 묻는 이유: 필드의 타입은 그 구조체의 선언 안에서만 뜻이 있다. 2d의 중첩된 필드는 함수의 `Ty`로 부를 수 없다.
   - `is_vector`는 넣지 않는다. RV64IM에는 벡터 명령이 없다.
 - 결정 (2c, 2단계의 3/3, 사용자): variant가 여럿인 enum의 `construct`는 태그를 다루는 2e까지 거절한다.
+  - 확인: variant가 하나여도 태그가 있을 수 있다. `repr.tag`가 있으면 배치는 variant의 수를 보지 않고 태그를 앞에 둔다(`Layout/Rules.antt`의 `arrangement_of`). `variant_count`만 보면 이런 enum의 태그를 쓰지 않는 코드가 나온다. 그래서 `variant_count`가 1이고 `tag_of_variant id 0`이 `none`일 때만 받는다. 이 경우도 거절 테스트에 넣는다.
+- 순서 (2c, 2단계의 3/3): 둘로 나눈다. 각각 생성, 증명, 실행 비교까지 마친다.
+  1. 필드가 스칼라인 `construct`와 스칼라 필드의 `extract`. 필드마다 적재나 저장 하나라서 복사 코드가 필요 없다. 구조체 지역 변수와 새 `Shapes`가 여기서 들어온다.
+  2. 구조체의 복사: 지역 변수 사이의 대입, 구조체인 필드의 `construct`와 `extract`. 폭은 `min(정렬, 8)`이다.
 - 포인터는 `Scalar`의 새 갈래 `a_pointer`로 둔다. x86은 `u64`로 합치지만, 그러면 "값이 그 타입의 정수다"라는 지금의 보조정리가 거짓이 된다. 부동소수점 갈래는 그대로 둔다.
 
 **포인터의 출처.** 반환할 때 증명은 "이 포인터가 가리키는 블록이 공개되어 있다"(`IsPublic`)를 보여야 한다. 그래서 값의 술어 `IsA`가 이 조건을 매개변수(`Public`)로 받는다. 인자의 포인터는 `HasArguments`의 `Encodes`가 공개를 주고, 상수는 `no_provenance`라 언제나 공개다.
