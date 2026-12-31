@@ -1,0 +1,264 @@
+-- Machine code for flat code whose variables have registers. The calling convention is that of the plain
+-- generator, which never touches the callee-saved registers, so either's functions can call the other's.
+from RattleRV32.Assembler use Build, emit, function_label, go, go_if, mark, stack_low, words
+from RattleRV32.Encode use addi, imm, li, lw, over, sw
+use RattleRV32.Encode as Encode
+from RattleRV32.Scalar use a0, sp, t0, t1
+use RattleRV32O.Flat as Flat
+from RattleRV32O.Flat use
+    Base, Inst, Source, address, alu, at, branch, call, compare, copy, extend, goto, load, num, pointer,
+    read_csr, read_device, return, slot, store, trap, var, word, write_csr, write_device
+from RattleRV32O.Passes use Marked, Set, alive, drop, has, uses_slot
+from RattleRV32O.Registers use Homes, home, is_saved, registers
+from RattleReference.Prelude use
+    Bool, List, [], any, distinct, done, expect, filter, find, for_each, get_elem?, if◌then◌else◌, invalid, length, map,
+    none, not, numbered, pure, require, some, suc, zero, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌==◌,
+    ◌>>=◌, ◌>>◌, ◌^◌, ◌∷◌, ◌||◌
+from Prim.Native.Nat use bit_xor
+
+-- Whether the twelve bits of an immediate, which are sign-extended, give this word.
+abbrev is_small : ℕ → Bool
+is_small n = n < 2048 || word - 2049 < n
+
+abbrev move : (rd rs : ℕ) → Build Unit
+move rd rs = if rd == rs then done else emit (addi rd rs 0)
+
+abbrev has_call : Marked → Bool
+has_call = any λ (i, _). elim i [ call _ _ _ ↦ Bool.true | _ ↦ Bool.false ]
+
+-- Registers to fill at once, each from another one.
+abbrev shuffle : (fuel : ℕ) → List (ℕ × ℕ) → Build Unit
+shuffle zero moves = require (length moves == 0) "moves left over"
+shuffle (suc fuel) moves =
+    let left = filter (λ (rd, rs). not (rd == rs)) moves in
+    elim (find (λ (rd, _). not (any (λ (_, rs). rs == rd) left)) left) [
+      | some (rd, rs) ↦ move rd rs >> shuffle fuel (filter (λ (other, _). not (other == rd)) left)
+      -- Only cycles are left, if anything is. One value waits in t0.
+      | none ↦ elim (get_elem? left 0) [
+        | none ↦ done
+        | some (_, waiting) ↦ move t0 waiting
+            >> shuffle fuel (map (λ (rd, rs). (rd, if rs == waiting then t0 else rs)) left)
+      ]
+    ]
+
+-- `places` has the offset of each slot from the stack pointer.
+mod _ (homes : Homes) (places : List (ℕ × ℕ)) (stop : ℕ) where
+  abbrev register : ℕ → Build ℕ
+  register x = expect "a variable without a register" (home homes x)
+
+  -- The register that has a value, after loading a constant into `scratch`.
+  abbrev value : (scratch : ℕ) → Source → Build ℕ
+  value _ (var x) = register x
+  value scratch (num n) = if n == 0 then pure 0 else words (li scratch n) >> pure scratch
+
+  abbrev within_frame : (id offset : ℕ) → Build ℕ
+  within_frame id offset = do
+    (_, start) ← expect "a slot without a place" (find (λ (own, _). own == id) places)
+    require (start + offset < 2048) "RV32 address exceeds immediate range"
+    pure (start + offset)
+
+  -- A register and an offset for an address, which may use `scratch`.
+  abbrev reach : (scratch : ℕ) → Base → (offset : ℕ) → Build (ℕ × ℕ)
+  reach _ (slot id) offset = within_frame id offset >>= λ n. pure (sp, n)
+  -- The low twelve bits of a constant address go into the instruction.
+  reach scratch (pointer (num n)) offset = do
+    let address = (n + offset) % word
+    let high = (address + 2048) / 4096 % 2 ^ 20
+    if high == 0 then pure (0, address % 4096) else do
+      emit (high * 4096 + Encode.reg scratch + 0x37)
+      pure (scratch, address % 4096)
+  reach scratch (pointer a) offset = do
+    require (offset < 2048) "RV32 address exceeds immediate range"
+    rs ← value scratch a
+    pure (rs, offset)
+
+  abbrev put : (rd : ℕ) → Source → Build Unit
+  put rd (var x) = register x >>= move rd
+  put rd (num n) = words (li rd n)
+
+  abbrev plain : (funct7 funct3 rd : ℕ) → (left right : Source) → Build Unit
+  plain f g rd a b = do
+    left ← value t0 a
+    right ← value t1 b
+    emit (Encode.alu f g rd left right)
+
+  abbrev is_shift : ℕ → Bool
+  is_shift g = g == 1 || g == 5
+
+  abbrev is_commutative : (funct7 funct3 : ℕ) → Bool
+  is_commutative f g = f == 0 && not (is_shift g)
+
+  abbrev operate : (funct7 funct3 rd : ℕ) → (left right : Source) → Build Unit
+  operate f g rd (var x) (num n) = do
+    a ← register x
+    if f == 1 then plain f g rd (var x) (num n)
+        else if is_shift g then emit (imm 0x13 g rd a (n % 32 + f * 32))
+        else if f == 32 then (if is_small ((word - n) % word) then emit (addi rd a ((word - n) % word))
+          else plain f g rd (var x) (num n))
+        else if is_small n then emit (imm 0x13 g rd a n)
+        else plain f g rd (var x) (num n)
+  operate f g rd (num n) (var x) =
+      if is_commutative f g && is_small n then (register x >>= λ b. emit (imm 0x13 g rd b n))
+          else plain f g rd (num n) (var x)
+  operate f g rd a b = plain f g rd a b
+
+  -- Codes 4 to 7 are less and not less, signed and then unsigned.
+  abbrev decide : (code rd : ℕ) → (left right : Source) → Build Unit
+  decide code rd a b =
+      if code < 2
+      then (do
+        rs ← elim b [
+          | num zero ↦ value t0 a
+          | other ↦ operate 0 4 rd a other >> pure rd
+        ]
+        if code == 0 then emit (imm 0x13 3 rd rs 1) else emit (Encode.alu 0 3 rd 0 rs))
+      else do
+        operate_less (if code < 6 then 2 else 3) rd a b
+        if code % 2 == 0 then done else emit (imm 0x13 4 rd rd 1)
+    where
+      operate_less : (funct3 rd : ℕ) → (left right : Source) → Build Unit
+      operate_less g rd (var x) (num n) =
+          if is_small n then (register x >>= λ a. emit (imm 0x13 g rd a n)) else plain 0 g rd (var x) (num n)
+      operate_less g rd a b = plain 0 g rd a b
+
+  abbrev shorten : (bits : ℕ) → (signed : Bool) → (rd rs : ℕ) → Build Unit
+  shorten bits signed rd rs =
+      if bits < 12 && not signed then emit (imm 0x13 7 rd rs (2 ^ bits - 1))
+          else do
+            emit (imm 0x13 1 rd rs (32 - bits))
+            emit (imm 0x13 5 rd rd ((if signed then 1024 else 0) + (32 - bits)))
+
+  -- An instruction names its CSR, so the number has to be a constant.
+  abbrev csr : Source → Build ℕ
+  csr (num n) = require (n < 4096) "no such CSR" >> pure n
+  csr (var _) = invalid "the number of a CSR has to be a constant"
+
+  mod _ (is_near : Bool) (leave : Build Unit) where
+    abbrev instruction : Inst → Build Unit
+    instruction (copy x a) = register x >>= λ rd. put rd a
+    instruction (alu f g x a b) = register x >>= λ rd. operate f g rd a b
+    instruction (compare code x a b) = register x >>= λ rd. decide code rd a b
+    instruction (extend bits signed x a) = do
+      rd ← register x
+      rs ← value t0 a
+      shorten bits signed rd rs
+    instruction (load code x base offset) = do
+      rd ← register x
+      (rs, n) ← reach t0 base offset
+      emit (Encode.load code rd rs n)
+    instruction (store code a base offset) = do
+      from_value ← value t0 a
+      (rs, n) ← reach t1 base offset
+      emit (Encode.store code from_value rs n)
+    instruction (address x id offset) = do
+      rd ← register x
+      n ← within_frame id offset
+      emit (addi rd sp n)
+    instruction (read_device x base offset) = do
+      rd ← register x
+      (rs, n) ← reach t0 base offset
+      emit (lw rd rs n)
+    instruction (write_device a base offset) = do
+      from_value ← value t0 a
+      (rs, n) ← reach t1 base offset
+      emit (sw from_value rs n)
+    instruction (read_csr x number) = do
+      rd ← register x
+      n ← csr number
+      emit (imm 0x73 2 rd 0 n)  -- csrrs rd, number, x0
+    instruction (write_csr number a) = do
+      rs ← value t0 a
+      n ← csr number
+      emit (imm 0x73 1 0 rs n)  -- csrrw x0, number, rs
+    instruction Flat.fence = emit (Encode.fence 15 15)
+    instruction (call x f arguments) = do
+      moves ← RattleReference.Prelude.try_flat_map (numbered arguments) λ (i, a). elim a [
+        | var y ↦ register y >>= λ rs. pure [ (a0 + i, rs) ]
+        | num _ ↦ pure []
+      ]
+      shuffle 32 moves
+      for_each (numbered arguments) λ (i, a). elim a [
+        | num n ↦ words (li (a0 + i) n)
+        | var _ ↦ done
+      ]
+      go 1 (function_label f)
+      rd ← register x
+      move rd a0
+    instruction (goto l) = go 0 l
+    instruction (branch code a b l) = do
+      left ← value t0 a
+      right ← value t1 b
+      if is_near then go_if code left right l else emit (over (bit_xor code 1) left right) >> go 0 l
+    instruction (at l) = mark l
+    instruction (return a) = put a0 a >> leave
+    instruction trap = go 0 stop
+
+abbrev weight : Inst → ℕ
+weight (call _ _ arguments) = 4 + 3 * length arguments
+weight (return _) = 20
+weight _ = 6
+
+abbrev total : Marked → ℕ
+total [] = 0
+total ((i, _) ∷ rest) = weight i + total rest
+
+-- The registers of the parameters that are used, each with the one that it arrives in.
+abbrev arrivals : Set → Homes → List (ℕ × ℕ) → List (ℕ × ℕ)
+arrivals _ _ [] = []
+arrivals entry homes ((i, x) ∷ rest) =
+    let others = arrivals entry homes rest in
+    if has entry x then (elim (home homes x) [ some r ↦ (r, a0 + i) ∷ others | none ↦ others ]) else others
+
+abbrev without : List ℕ → Set → Set
+without [] set = set
+without (x ∷ rest) set = without rest (drop x set)
+
+-- A function with its registers, before it has an address.
+pub record Ready : Type 0 where
+  pub code : Marked
+  pub homes : Homes
+  pub arrived : List (ℕ × ℕ)  -- registers to fill at the start, each from another
+  pub calls : Bool
+  pub saved : List ℕ
+  pub slots : List (ℕ × ℕ)  -- those in use, each with its size
+
+abbrev pub ready : (parameters : List ℕ) → (slots : List (ℕ × ℕ)) → List Inst → Build Ready
+ready parameters slots code = do
+  (marked, entry) ← expect "liveness did not settle" (alive code)
+  homes ← expect "more variables than registers" (registers parameters marked entry)
+  -- MIR that reads a variable before it sets it faults, and the plain generator leaves that to MIR.
+  require (without parameters entry == 0)
+      "a variable without a value"
+  pure (record {
+    code = marked;
+    homes = homes;
+    arrived = arrivals entry homes (numbered parameters);
+    calls = has_call marked;
+    saved = distinct ◌==◌ (filter is_saved (map (λ (_, r). r) homes));
+    slots = filter (λ (id, _). uses_slot code id) slots;
+  })
+
+abbrev stacked : (start : ℕ) → List (ℕ × ℕ) → List (ℕ × ℕ) × ℕ
+stacked start [] = ([], start)
+stacked start ((id, size) ∷ rest) = let (more, end) = stacked (start + size) rest in ((id, start) ∷ more, end)
+
+-- The saved registers lie above the return address and below the slots, in a multiple of 16 bytes.
+-- `is_guarded`: the board checks each frame against the end of its stack.
+abbrev pub function : (is_guarded : Bool) → (stop id : ℕ) → Ready → Build Unit
+function is_guarded stop id it = do
+  let kept = numbered (if it.calls then 1 ∷ it.saved else it.saved)
+  let (places, end) = stacked (4 * length kept) it.slots
+  let size = (end + 15) / 16 * 16
+  require (size < 2048) "RV32 frame exceeds ADDI range"
+  mark (function_label id)
+  if size == 0 then done else do
+    emit (addi sp sp (4096 - size))
+    if is_guarded then words (li t0 stack_low) >> (emit (over 7 sp t0) >> go 0 stop) else done
+    for_each kept λ (i, r). emit (sw r sp (4 * i))
+  shuffle 32 it.arrived
+  let leave = (do
+    if size == 0 then done else do
+      for_each kept λ (i, r). emit (lw r sp (4 * i))
+      emit (addi sp sp size)
+    emit (imm 0x67 0 0 1 0))
+  for_each it.code λ (i, _). instruction it.homes places stop (total it.code < 1000) leave i

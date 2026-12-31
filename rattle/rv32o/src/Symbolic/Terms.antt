@@ -1,0 +1,131 @@
+-- What a register or a word of the stack holds, as a term over the inputs of a run. A term's number is always
+-- below 2^32, whatever its parts, so a register can hold it as it is.
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from RattleRV32.Machine use arshift, modulus, reduce, sext, signed_div, signed_lt, signed_rem
+from native.Bool use eqb, eqb-eq-true_iff, ltb
+from native.Nat use mod-eq_of_lt, mod-lt
+from std.Bool use Bool, and-eq-true_iff, cond, false, false≢true, true, ◌&&◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The instructions that the decoder's `operation` runs, without the upper halves of products.
+pub data Op : Type 0 where
+  add sub mul conj disj xor shl shr sar less below quotient remainder unsigned_quotient unsigned_remainder : Op
+
+abbrev pub result : Op → ℕ → ℕ → ℕ
+result add a b = a + b
+result sub a b = modulus + a - b
+result mul a b = a * b
+result conj a b = bit_and a b
+result disj a b = bit_or a b
+result xor a b = bit_xor a b
+result shl a b = a * 2 ^ (b % 32)
+result shr a b = a / 2 ^ (b % 32)
+result sar a b = arshift a (b % 32)
+result less a b = cond (signed_lt a b) 1 0
+result below a b = cond (ltb a b) 1 0
+result quotient a b = signed_div a b
+result remainder a b = signed_rem a b
+result unsigned_quotient a b = cond (eqb b 0) (modulus - 1) (a / b)
+result unsigned_remainder a b = cond (eqb b 0) a (a % b)
+
+pub data Term : Type 0 where
+  input : ℕ → Term
+  lit : ℕ → Term
+  op : Op → (left right : Term) → Term
+  byte : (index : ℕ) → Term → Term
+  join : (low high : Term) → Term  -- a byte, and the bytes above it
+  signed : (width : ℕ) → Term → Term
+
+abbrev pub Inputs : Type 0
+Inputs = ℕ → ℕ
+
+abbrev pub eval : Inputs → Term → ℕ
+eval env (input i) = reduce (env i)
+eval env (lit n) = reduce n
+eval env (op o a b) = reduce (result o (eval env a) (eval env b))
+eval env (byte k a) = reduce (eval env a / 256 ^ k % 256)
+eval env (join a b) = reduce (eval env a + 256 * eval env b)
+eval env (signed w a) = reduce (sext w (eval env a))
+
+pub small : (env : Inputs) (t : Term) → eval env t < modulus
+small env (input i) = mod-lt _ omega
+small env (lit n) = mod-lt _ omega
+small env (op o a b) = mod-lt _ omega
+small env (byte k a) = mod-lt _ omega
+small env (join a b) = mod-lt _ omega
+small env (signed w a) = mod-lt _ omega
+
+pub reduced : (env : Inputs) (t : Term) → reduce (eval env t) ≡ eval env t
+reduced env t = mod-eq_of_lt (small env t)
+
+pub both : {a b : Bool} → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both {a} {b} = (and-eq-true_iff a b).0
+
+pub number : (m n : ℕ) → eqb m n ≡ true → m ≡ n
+number m n = (eqb-eq-true_iff m n).0
+
+abbrev index : Op → ℕ
+index add = 0
+index sub = 1
+index mul = 2
+index conj = 3
+index disj = 4
+index xor = 5
+index shl = 6
+index shr = 7
+index sar = 8
+index less = 9
+index below = 10
+index quotient = 11
+index remainder = 12
+index unsigned_quotient = 13
+index unsigned_remainder = 14
+
+abbrev from_index : ℕ → Op
+from_index n =
+    cond (eqb n 0) add (cond (eqb n 1) sub (cond (eqb n 2) mul (cond (eqb n 3) conj (cond (eqb n 4) disj
+      (cond (eqb n 5) xor (cond (eqb n 6) shl (cond (eqb n 7) shr (cond (eqb n 8) sar (cond (eqb n 9) less
+        (cond (eqb n 10) below (cond (eqb n 11) quotient (cond (eqb n 12) remainder
+          (cond (eqb n 13) unsigned_quotient unsigned_remainder)))))))))))))
+
+back : (o : Op) → from_index (index o) ≡ o
+back add = refl
+back sub = refl
+back mul = refl
+back conj = refl
+back disj = refl
+back xor = refl
+back shl = refl
+back shr = refl
+back sar = refl
+back less = refl
+back below = refl
+back quotient = refl
+back remainder = refl
+back unsigned_quotient = refl
+back unsigned_remainder = refl
+
+same_op : (o p : Op) → eqb (index o) (index p) ≡ true → o ≡ p
+same_op o p h = sym (back o) ∙ ap from_index (number (index o) (index p) h) ∙ back p
+
+abbrev pub same : Term → Term → Bool
+same (input i) (input j) = eqb i j
+same (lit m) (lit n) = eqb m n
+same (op o a b) (op p c d) = eqb (index o) (index p) && (same a c && same b d)
+same (byte k a) (byte l b) = eqb k l && same a b
+same (join a b) (join c d) = same a c && same b d
+same (signed w a) (signed v b) = eqb w v && same a b
+same _ _ = false
+
+pub same_sound : (s t : Term) → same s t ≡ true → s ≡ t
+same_sound (input i) (input j) h = ap input (number i j h)
+same_sound (lit m) (lit n) h = ap lit (number m n h)
+same_sound (op o a b) (op p c d) h =
+    let (h1, more) = both h in
+    let (h2, h3) = both more in
+    rw (same_op o p h1, same_sound a c h2, same_sound b d h3) refl
+same_sound (byte k a) (byte l b) p = let (q, r) = both p in rw (number k l q, same_sound a b r) refl
+same_sound (join a b) (join c d) p =
+    let (q, r) = both p in rw (same_sound a c q, same_sound b d r) refl
+same_sound (signed w a) (signed v b) p = let (q, r) = both p in rw (number w v q, same_sound a b r) refl
+same_sound _ _ p = absurd (false≢true p)

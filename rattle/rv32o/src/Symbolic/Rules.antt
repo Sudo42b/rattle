@@ -1,0 +1,788 @@
+-- Hypotheses about the inputs, and terms in a normal form under them. Each rule comes with its proof.
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, max, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleRV32.Machine use modulus, reduce, signed_lt
+from RattleRV32O.Symbolic.Terms use
+    Inputs, Op, Term, add, both, byte, conj, disj, eval, input, join, less, lit, mul, number, op, reduced, same, quotient, remainder, result, same_sound, shl, shr, signed, small, sub, sar, unsigned_quotient, unsigned_remainder, xor
+from native.Bits use
+    bit_and-le_left, bit_and-le_right, bit_and-two-pow-sub-one, bit_and_comm, bit_or-lt-two-pow,
+    bit_or-zero, bit_or_comm, bit_xor-lt-two-pow, bit_xor-zero, bit_xor_comm
+from native.Bool use eqb, leb, ltb, ltb-eq-true_iff
+from native.Nat use div-eq_of_lt, div-lt_iff_lt-mul, le_refl, lt_of_lt_of_le, mod-eq_of_lt, mod-le, mod-lt, mod-mod, mod-eq-sub-div-mul, mul-div-mul_right, mul-div_cancel, mul-le-mul_right, mul-lt-mul_of_pos_left, mul-lt-mul_of_pos_right, mul_assoc, one-le-pow, pow-add, pow-suc, mul-sub, mul_comm, pow-le-pow_right
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Hypotheses
+
+pub data Test : Type 0 where
+  below : (left right : Term) → Test
+  signed_below : (left right : Term) → Test
+  equal : (left right : Term) → Test
+
+abbrev pub holds : Inputs → Test → Bool
+holds env (below a b) = ltb (eval env a) (eval env b)
+holds env (signed_below a b) = signed_lt (eval env a) (eval env b)
+holds env (equal a b) = eqb (eval env a) (eval env b)
+
+abbrev pub Facts : Type 0
+Facts = List (Test × Bool)
+
+abbrev pub Given : Inputs → Facts → Type 0
+Given env [] = Unit {0}
+Given env ((test, value) ∷ rest) = (holds env test ≡ value) × Given env rest
+
+abbrev same_test : Test → Test → Bool
+same_test (below a b) (below c d) = same a c && same b d
+same_test (signed_below a b) (signed_below c d) = same a c && same b d
+same_test (equal a b) (equal c d) = same a c && same b d
+same_test _ _ = false
+
+same_test_sound : (s t : Test) → same_test s t ≡ true → s ≡ t
+same_test_sound (below a b) (below c d) p =
+    let (q, r) = both p in rw (same_sound a c q, same_sound b d r) refl
+same_test_sound (signed_below a b) (signed_below c d) p =
+    let (q, r) = both p in rw (same_sound a c q, same_sound b d r) refl
+same_test_sound (equal a b) (equal c d) p =
+    let (q, r) = both p in rw (same_sound a c q, same_sound b d r) refl
+same_test_sound _ _ p = absurd (false≢true p)
+
+abbrev lookup : Facts → Test → Option Bool
+lookup [] _ = none
+lookup ((own, value) ∷ rest) test = cond (same_test own test) (some value) (lookup rest test)
+
+lookup_sound : (env : Inputs) (facts : Facts) → Given env facts
+    → (test : Test) (value : Bool) → lookup facts test ≡ some value
+    → holds env test ≡ value
+lookup_sound env [] _ test value found = absurd (none-ne-some value found)
+lookup_sound env ((own, known) ∷ rest) (here, more) test value found =
+    go (same_test own test) refl found (lookup_sound env rest more test value)
+  where
+    go : (b : Bool) → same_test own test ≡ b
+        → cond b (some known) (lookup rest test) ≡ some value
+        → (lookup rest test ≡ some value → holds env test ≡ value)
+        → holds env test ≡ value
+    go true same it _ =
+        ap (holds env) (sym (same_test_sound own test same)) ∙ here ∙ some-injective known value it
+    go false _ it later = later it
+
+-- ---- Widths
+
+abbrev length_of : (fuel n : ℕ) → ℕ
+length_of zero _ = 0
+length_of (suc fuel) n = cond (eqb n 0) 0 (suc (length_of fuel (n / 2)))
+
+-- A number of bits for a constant, checked instead of proved.
+abbrev pub bits : ℕ → ℕ
+bits n = let w = length_of 32 n in cond (ltb n (2 ^ w) && leb w 32) w 32
+
+abbrev clamp : ℕ → ℕ
+clamp w = cond (leb w 32) w 32
+
+-- What the hypotheses say of a term's width.
+abbrev told : Facts → Term → ℕ
+told [] _ = 32
+told ((below a (lit n), true) ∷ rest) t = min (told rest t) (cond (same a t) (bits (reduce n)) 32)
+told (_ ∷ rest) t = told rest t
+
+abbrev pub combine : Op → (right : Term) → (left_width right_width : ℕ) → ℕ
+combine conj _ m n = min m n
+combine disj _ m n = max m n
+combine xor _ m n = max m n
+combine add _ m n = clamp (suc (max m n))
+combine mul _ m n = clamp (m + n)
+combine less _ _ _ = 1
+combine Op.below _ _ _ = 1
+combine shr (lit k) m _ = m - reduce k % 32
+combine shl (lit k) m _ = clamp (m + reduce k % 32)
+combine _ _ _ _ = 32
+
+abbrev pub width : Facts → Term → ℕ
+width _ (lit n) = bits (reduce n)
+width facts (op o a b) = min (told facts (op o a b)) (combine o b (width facts a) (width facts b))
+width facts (byte k a) = min (told facts (byte k a)) 8
+width facts t = told facts t
+
+below_pow : (n a b : ℕ) → n < 2 ^ a → a ≤ b → n < 2 ^ b
+below_pow n a b h le = lt_of_lt_of_le h (pow-le-pow_right omega le)
+
+below_min : (n a b : ℕ) → n < 2 ^ a → n < 2 ^ b → n < 2 ^ min a b
+below_min n a b ha hb = go (leb a b) refl
+  where
+    go : (c : Bool) → leb a b ≡ c → n < 2 ^ min a b
+    go true h = subst (λ k. n < 2 ^ k) grind ha
+    go false h = subst (λ k. n < 2 ^ k) grind hb
+
+bits_fit : (n : ℕ) → n < modulus → n < 2 ^ bits n
+bits_fit n h = go (length_of 32 n)
+  where
+    go : (w : ℕ) → n < 2 ^ cond (ltb n (2 ^ w) && leb w 32) w 32
+    go w = grind
+
+clamp_fits : (n w : ℕ) → n < modulus → n < 2 ^ w → n < 2 ^ clamp w
+clamp_fits n w h fits = grind
+
+told_fits : (env : Inputs) (facts : Facts) → Given env facts → (t : Term) → eval env t < 2 ^ told facts t
+told_fits env [] _ t = small env t
+told_fits env ((below a (lit n), true) ∷ rest) (here, more) t =
+    below_min _ _ _ (told_fits env rest more t) (go (same a t) refl)
+  where
+    go : (b : Bool) → same a t ≡ b → eval env t < 2 ^ cond b (bits (reduce n)) 32
+    go true h =
+        let le : eval env t < reduce n = (ltb-eq-true_iff _ _).0 (rw (same_sound a t h) at here) in
+        omega (le, bits_fit (reduce n) (mod-lt n omega))
+    go false _ = small env t
+told_fits env (_ ∷ rest) (_, more) t = told_fits env rest more t
+
+product : (a b m n : ℕ) → a < m → b < n → a * b < m * n
+product a b m n ha hb =
+    let one : a * b ≤ m * b = mul-le-mul_right b (omega ha) in
+    let two : m * b < m * n = mul-lt-mul_of_pos_left hb omega in
+    omega (one, two)
+
+flag : (b : Bool) → reduce (cond b 1 0) < 2 ^ 1
+flag true = omega
+flag false = omega
+
+pub order : {m n : ℕ} → leb m n ≡ true → m ≤ n
+order h = grind
+
+small_order : {j m : ℕ} → leb j m ≡ false → m ≤ j
+small_order h = grind
+
+shifted : (a m j : ℕ) → a < 2 ^ m → a / 2 ^ j < 2 ^ (m - j)
+shifted a m j h = (div-lt_iff_lt-mul (one-le-pow j 2 omega)).1 (go (leb j m) refl)
+  where
+    go : (b : Bool) → leb j m ≡ b → a < 2 ^ (m - j) * 2 ^ j
+    go true le = subst (λ k. a < k) (ap (λ k. 2 ^ k) grind ∙ pow-add 2 (m - j) j) h
+    go false more =
+        let none_left : m - j ≡ 0 = grind in
+        rw none_left (omega (h, pow-le-pow_right {n = 2} omega (small_order more)))
+
+combine_fits : (o : Op) (right : Term) (env : Inputs) (a m n : ℕ)
+    → a < modulus → a < 2 ^ m → eval env right < 2 ^ n
+    → reduce (result o a (eval env right)) < 2 ^ combine o right m n
+combine_fits conj b env a m n _ ha hb =
+    let y = eval env b in
+    below_min _ m n (omega (mod-le (bit_and a y) modulus, bit_and-le_left a y))
+      (omega (mod-le (bit_and a y) modulus, bit_and-le_right a y))
+combine_fits disj b env a m n _ ha hb =
+    let y = eval env b in
+    omega (mod-le (bit_or a y) modulus,
+      bit_or-lt-two-pow (max m n) a y (below_pow a m _ ha omega) (below_pow y n _ hb omega))
+combine_fits xor b env a m n _ ha hb =
+    let y = eval env b in
+    omega (mod-le (bit_xor a y) modulus,
+      bit_xor-lt-two-pow (max m n) a y (below_pow a m _ ha omega) (below_pow y n _ hb omega))
+combine_fits add b env a m n _ ha hb =
+    let y = eval env b in
+    clamp_fits (reduce (a + y)) (suc (max m n)) (mod-lt _ omega)
+      (omega (mod-le (a + y) modulus, below_pow a m (max m n) ha omega, below_pow y n (max m n) hb omega,
+        pow-suc 2 (max m n)))
+combine_fits mul b env a m n _ ha hb =
+    let y = eval env b in
+    clamp_fits (reduce (a * y)) (m + n) (mod-lt _ omega)
+      (omega (mod-le (a * y) modulus, product a y (2 ^ m) (2 ^ n) ha hb, pow-add 2 m n))
+combine_fits less b env a m n _ ha hb = flag (signed_lt a (eval env b))
+combine_fits Op.below b env a m n _ ha hb = flag (ltb a (eval env b))
+combine_fits shr (lit k) env a m n _ ha hb =
+    let j = reduce k % 32 in
+    omega (mod-le (a / 2 ^ j) modulus, shifted a m j ha)
+combine_fits shl (lit k) env a m n _ ha hb =
+    let j = reduce k % 32 in
+    clamp_fits (reduce (a * 2 ^ j)) (m + j) (mod-lt _ omega)
+      (omega (mod-le (a * 2 ^ j) modulus, mul-lt-mul_of_pos_right {k = 2 ^ j} ha (one-le-pow j 2 omega), pow-add 2 m j))
+combine_fits _ _ _ _ _ _ _ _ _ = mod-lt _ omega
+
+pub fits : (env : Inputs) (facts : Facts) → Given env facts → (t : Term) → eval env t < 2 ^ width facts t
+fits env facts given (input i) = told_fits env facts given (input i)
+fits env facts given (lit n) = bits_fit (reduce n) (mod-lt n omega)
+fits env facts given (op o a b) =
+    below_min _ _ _ (told_fits env facts given (op o a b))
+      (combine_fits o b env (eval env a) (width facts a) (width facts b) (small env a) (fits env facts given a)
+        (fits env facts given b))
+fits env facts given (byte k a) =
+    below_min _ _ _ (told_fits env facts given (byte k a)) (omega (mod-le (eval env a / 256 ^ k % 256) modulus))
+fits env facts given (join a b) = told_fits env facts given (join a b)
+fits env facts given (signed w a) = told_fits env facts given (signed w a)
+
+pub bounded : (env : Inputs) (facts : Facts) → Given env facts → (t : Term) (w : ℕ) → leb (width facts t) w ≡ true
+    → eval env t < 2 ^ w
+bounded env facts given t w h = below_pow (eval env t) (width facts t) w (fits env facts given t) (order h)
+
+-- ---- Normal forms
+
+mod _ (facts : Facts) where
+  -- The low bits of a term, if `n` is all ones.
+  abbrev pub mask : Term → (n : ℕ) → Term
+  mask a n =
+      let w = bits (reduce n) in
+      cond (eqb (suc (reduce n)) (2 ^ w) && leb (width facts a) w) a (op conj a (lit n))
+
+  abbrev undo : (k : ℕ) → (all : Term) → Term → Term
+  undo k all (op shl a (lit j)) =
+      cond (eqb (reduce j) (reduce k) && ltb (reduce k) 32) (mask a (2 ^ (32 - reduce k) - 1)) all
+  undo _ all _ = all
+
+  -- An operation whose right operand is a constant.
+  abbrev with_constant : Op → Term → ℕ → Term
+  with_constant conj a n = mask a n
+  with_constant shr a n = cond (eqb (reduce n) 0) a (undo n (op shr a (lit n)) a)
+  with_constant add a n = cond (eqb (reduce n) 0) a (op add a (lit n))
+  with_constant sub a n = cond (eqb (reduce n) 0) a (op add a (lit (modulus - reduce n)))
+  with_constant xor a n = cond (eqb (reduce n) 0) a (op xor a (lit n))
+  with_constant disj a n = cond (eqb (reduce n) 0) a (op disj a (lit n))
+  with_constant shl a n = cond (eqb (reduce n) 0) a (op shl a (lit n))
+  with_constant o a n = op o a (lit n)
+
+  abbrev swaps : Op → Bool
+  swaps add = true
+  swaps mul = true
+  swaps conj = true
+  swaps disj = true
+  swaps xor = true
+  swaps _ = false
+
+  abbrev build : Op → Term → Term → Term
+  build o (lit m) (lit n) = lit (reduce (result o (reduce m) (reduce n)))
+  build o a (lit n) = with_constant o a n
+  build o (lit m) b = cond (swaps o) (with_constant o b m) (op o (lit m) b)
+  build o a b = op o a b
+
+swapped : (o : Op) → swaps [] o ≡ true → (a b : ℕ) → result o a b ≡ result o b a
+swapped add _ a b = omega
+swapped mul _ a b = omega
+swapped conj _ a b = bit_and_comm a b
+swapped disj _ a b = bit_or_comm a b
+swapped xor _ a b = bit_xor_comm a b
+swapped sub h _ _ = absurd (false≢true h)
+swapped _ h _ _ = absurd (false≢true h)
+
+small_power : (k : ℕ) → k ≤ 32 → 2 ^ k ≤ 2 ^ 32
+small_power k le = pow-le-pow_right omega le
+
+negated : (a n : ℕ) → n < modulus → reduce (a + reduce (modulus - n)) ≡ reduce (modulus + a - n)
+negated a n h = omega
+
+multiple : (a b c : ℕ) → 0 < c → a * c % (b * c) ≡ a % b * c
+multiple a b c h =
+    mod-eq-sub-div-mul (a * c) (b * c)
+    ∙ ap (λ q. a * c - q * (b * c)) (mul-div-mul_right a b h)
+    ∙ ap (λ m. a * c - m) (sym (mul_assoc (a / b) b c))
+    ∙ sym (rw (mod-eq-sub-div-mul a b, mul_comm (a - a / b * b) c, mul-sub c a (a / b * b)) (
+      rw (mul_comm c a, mul_comm c (a / b * b)) refl))
+
+-- When a shift by k undoes one, what is left is the low 32 - k bits.
+shifted_back : (a k : ℕ) → k < 32 → reduce (a * 2 ^ k) / 2 ^ k ≡ a % 2 ^ (32 - k)
+shifted_back a k h =
+    let whole : modulus ≡ 2 ^ (32 - k) * 2 ^ k = ap (λ n. 2 ^ n) {x = 32} omega ∙ pow-add 2 (32 - k) k in
+    rw (whole, multiple a (2 ^ (32 - k)) (2 ^ k) (one-le-pow k 2 omega)) (mul-div_cancel _ (one-le-pow k 2 omega))
+
+unless : {env : Inputs} (n : ℕ) (a b c : Term)
+    → eval env b ≡ eval env c
+    → (reduce n ≡ 0 → eval env a ≡ eval env c)
+    → eval env (cond (eqb (reduce n) 0) a b) ≡ eval env c
+unless {env} n a b c other zero_case = go (eqb (reduce n) 0) refl
+  where
+    go : (t : Bool) → eqb (reduce n) 0 ≡ t → eval env (cond t a b) ≡ eval env c
+    go true h = zero_case (number (reduce n) 0 h)
+    go false _ = other
+
+mod _ (env : Inputs) (facts : Facts) (given : Given env facts) where
+  mask_same : (a : Term) (n : ℕ) → eval env (mask facts a n) ≡ eval env (op conj a (lit n))
+  mask_same a n =
+      let w = bits (reduce n) in
+      go (eqb (suc (reduce n)) (2 ^ w) && leb (width facts a) w) refl
+    where
+      go : (b : Bool) → eqb (suc (reduce n)) (2 ^ bits (reduce n)) && leb (width facts a) (bits (reduce n)) ≡ b
+          → eval env (cond b a (op conj a (lit n))) ≡ eval env (op conj a (lit n))
+      go false _ = refl
+      go true h =
+          let (all, narrow) = both {b = leb (width facts a) (bits (reduce n))} h in
+          let w = bits (reduce n) in
+          let low : eval env a < 2 ^ w =
+            below_pow (eval env a) (width facts a) w (fits env facts given a) (order narrow) in
+          let ones : reduce n ≡ 2 ^ w - 1 = omega (number (suc (reduce n)) (2 ^ w) all) in
+          rw (ones, bit_and-two-pow-sub-one w (eval env a), mod-eq_of_lt low) (sym (reduced env a))
+
+  undo_same : (k : ℕ) (all a : Term) → eval env all ≡ eval env (op shr a (lit k))
+      → eval env (undo facts k all a) ≡ eval env (op shr a (lit k))
+  undo_same k all (op shl a (lit j)) h = go (eqb (reduce j) (reduce k) && ltb (reduce k) 32) refl
+    where
+      go : (b : Bool) → eqb (reduce j) (reduce k) && ltb (reduce k) 32 ≡ b
+          → eval env (cond b (mask facts a (2 ^ (32 - reduce k) - 1)) all)
+            ≡ eval env (op shr (op shl a (lit j)) (lit k))
+      go false _ = h
+      go true p =
+          let (same_count, short) = both {b = ltb (reduce k) 32} p in
+          let le : reduce k < 32 = (ltb-eq-true_iff _ _).0 short in
+          let x = eval env a in
+          mask_same a (2 ^ (32 - reduce k) - 1) ∙ (
+            rw (number (reduce j) (reduce k) same_count, mod-eq_of_lt le,
+                mod-eq_of_lt {n = 2 ^ (32 - reduce k) - 1} {m = modulus}
+                  (omega (small_power (32 - reduce k) omega, one-le-pow (32 - reduce k) 2 omega)),
+                bit_and-two-pow-sub-one (32 - reduce k) (eval env a), shifted_back (eval env a) (reduce k) le)
+              refl)
+  undo_same k all _ h = h
+
+  plus_nothing : (a : Term) → eval env a ≡ reduce (eval env a + 0)
+  plus_nothing a = grind (small env a)
+
+  times_one : (a : Term) → eval env a ≡ reduce (eval env a * 1)
+  times_one a = grind (small env a)
+
+  over_one : (a : Term) → eval env a ≡ reduce (eval env a / 1)
+  over_one a = grind (small env a)
+
+  same_after : (a : Term) → eval env a ≡ reduce (modulus + eval env a - 0)
+  same_after a = grind (small env a)
+
+  constant_same : (o : Op) (a : Term) (n : ℕ)
+      → eval env (with_constant facts o a n) ≡ eval env (op o a (lit n))
+  constant_same conj a n = mask_same a n
+  constant_same shr a n = unless n a (undo facts n (op shr a (lit n)) a) (op shr a (lit n))
+      (undo_same n (op shr a (lit n)) a refl) (λ z. rw z (over_one a))
+  constant_same add a n = unless n a (op add a (lit n)) (op add a (lit n)) refl (λ z. rw z (plus_nothing a))
+  constant_same sub a n = unless n a (op add a (lit (modulus - reduce n))) (op sub a (lit n))
+      (negated (eval env a) (reduce n) (mod-lt n omega)) (λ z. rw z (same_after a))
+  constant_same xor a n = unless n a (op xor a (lit n)) (op xor a (lit n)) refl (λ z. rw (z, bit_xor-zero (eval env a), mod-eq_of_lt (small env a)) refl)
+  constant_same disj a n = unless n a (op disj a (lit n)) (op disj a (lit n)) refl (λ z. rw (z, bit_or-zero (eval env a), mod-eq_of_lt (small env a)) refl)
+  constant_same shl a n = unless n a (op shl a (lit n)) (op shl a (lit n)) refl (λ z. rw z (times_one a))
+  constant_same mul a n = refl
+  constant_same sar a n = refl
+  constant_same less a n = refl
+  constant_same Op.below a n = refl
+  constant_same quotient a n = refl
+  constant_same remainder a n = refl
+  constant_same unsigned_quotient a n = refl
+  constant_same unsigned_remainder a n = refl
+
+  build_same : (o : Op) (a b : Term) → eval env (build facts o a b) ≡ eval env (op o a b)
+  build_same o (lit m) (lit n) = mod-mod _ _
+  build_same o a (lit n) = constant_same o a n
+  build_same o (lit m) b = go (swaps facts o) refl
+    where
+      go : (t : Bool) → swaps facts o ≡ t
+          → eval env (cond t (with_constant facts o b m) (op o (lit m) b)) ≡ eval env (op o (lit m) b)
+      go true h = constant_same o b m ∙ ap reduce (swapped o h (eval env b) (reduce m))
+      go false _ = refl
+  build_same o a b = refl
+
+-- ---- Ranges
+
+abbrev Bounds : Type 0
+Bounds = ℕ × ℕ  -- the first is included and the second is not
+
+-- A bound that a comparison of `a` with a constant gives for `t`.
+abbrev against : (a b t : Term) → (ℕ → Bounds) → Bounds → Bounds
+against a (lit k) t new old = cond (same a t) (new (reduce k)) old
+against _ _ _ _ old = old
+
+abbrev narrowed : Test × Bool → Term → Bounds → Bounds
+narrowed (below a b, value) t bounds =
+    let (lo, hi) = against a b t (λ k. cond value (bounds.0, min bounds.1 k) (max bounds.0 k, bounds.1)) bounds in
+    against b a t (λ k. cond value (max lo (suc k), hi) (lo, min hi (suc k))) (lo, hi)
+narrowed (equal a b, value) t (lo, hi) =
+    against a b t
+      (λ k. cond value (k, suc k) (cond (eqb lo k) (suc lo) lo, cond (eqb hi (suc k)) k hi)) (lo, hi)
+narrowed (signed_below _ _, _) _ bounds = bounds
+
+abbrev narrowed_by : Facts → Term → Bounds → Bounds
+narrowed_by [] _ bounds = bounds
+narrowed_by (fact ∷ rest) t bounds = narrowed_by rest t (narrowed fact t bounds)
+
+abbrev pub range : Facts → Term → Bounds
+range _ (lit n) = (reduce n, suc (reduce n))
+range facts t = narrowed_by facts t (0, 2 ^ width facts t)
+
+abbrev Within : ℕ → Bounds → Type 0
+Within n bounds = (bounds.0 ≤ n) × (n < bounds.1)
+
+mod _ (env : Inputs) where
+  against_fits : (a b t : Term) (new : ℕ → Bounds) (old : Bounds)
+      → ((k : ℕ) → eval env a ≡ eval env t → eval env b ≡ k → Within (eval env t) (new k))
+      → Within (eval env t) old
+      → Within (eval env t) (against a b t new old)
+  against_fits a (lit k) t new old bound h = go (same a t) refl
+    where
+      go : (s : Bool) → same a t ≡ s → Within (eval env t) (cond s (new (reduce k)) old)
+      go true is = bound (reduce k) (ap (eval env) (same_sound a t is)) refl
+      go false _ = h
+  against_fits _ (input _) _ _ _ _ h = h
+  against_fits _ (op _ _ _) _ _ _ _ h = h
+  against_fits _ (byte _ _) _ _ _ _ h = h
+  against_fits _ (join _ _) _ _ _ _ h = h
+  against_fits _ (signed _ _) _ _ _ _ h = h
+
+  upper_part : (n k : ℕ) (value : Bool) (old : Bounds) → ltb n k ≡ value → Within n old
+      → Within n (cond value (old.0, min old.1 k) (max old.0 k, old.1))
+  upper_part n k true old h (lo, hi) = (lo, grind)
+  upper_part n k false old h (lo, hi) = (grind, hi)
+
+  lower_part : (n k : ℕ) (value : Bool) (old : Bounds) → ltb k n ≡ value → Within n old
+      → Within n (cond value (max old.0 (suc k), old.1) (old.0, min old.1 (suc k)))
+  lower_part n k true old h (lo, hi) = (grind, hi)
+  lower_part n k false old h (lo, hi) = (lo, grind)
+
+  equal_part : (n k : ℕ) (value : Bool) (old : Bounds) → eqb n k ≡ value → Within n old
+      → Within n (cond value (k, suc k) (cond (eqb old.0 k) (suc old.0) old.0, cond (eqb old.1 (suc k)) k old.1))
+  equal_part n k true old h _ = let is = number n k h in (omega is, omega is)
+  equal_part n k false old h (lo, hi) = (grind, grind)
+
+  narrow_fits : (fact : Test × Bool) → holds env fact.0 ≡ fact.1
+      → (t : Term) (old : Bounds) → Within (eval env t) old → Within (eval env t) (narrowed fact t old)
+  narrow_fits (below a b, value) h t old ok =
+      let first =
+        against_fits a b t (λ k. cond value (old.0, min old.1 k) (max old.0 k, old.1)) old
+          (λ k ha hb. upper_part (eval env t) k value old (rw (sym ha, sym hb) h) ok) ok in
+      against_fits b a t _ _
+        (λ k hb ha. lower_part (eval env t) k value _ (rw (sym ha, sym hb) h) first) first
+  narrow_fits (equal a b, value) h t old ok =
+      against_fits a b t _ old (λ k ha hb. equal_part (eval env t) k value old (rw (sym ha, sym hb) h) ok) ok
+  narrow_fits (signed_below _ _, _) _ t old ok = ok
+
+  narrowed_fits : (facts : Facts) → Given env facts → (t : Term) (old : Bounds) → Within (eval env t) old
+      → Within (eval env t) (narrowed_by facts t old)
+  narrowed_fits [] _ t old ok = ok
+  narrowed_fits (fact ∷ rest) (own, more) t old ok =
+      narrowed_fits rest more t (narrowed fact t old) (narrow_fits fact own t old ok)
+
+  range_fits : (facts : Facts) → Given env facts → (t : Term) → Within (eval env t) (range facts t)
+  range_fits facts given (lit n) = (le_refl (reduce n), le_refl (suc (reduce n)))
+  range_fits facts given (input i) = narrowed_fits facts given (input i) _ (omega, fits env facts given (input i))
+  range_fits facts given (op o a b) = narrowed_fits facts given (op o a b) _ (omega, fits env facts given (op o a b))
+  range_fits facts given (byte k a) = narrowed_fits facts given (byte k a) _ (omega, fits env facts given (byte k a))
+  range_fits facts given (join a b) = narrowed_fits facts given (join a b) _ (omega, fits env facts given (join a b))
+  range_fits facts given (signed w a) =
+      narrowed_fits facts given (signed w a) _ (omega, fits env facts given (signed w a))
+
+-- ---- Conditions
+
+mod _ (facts : Facts) where
+  -- A term that a hypothesis equates to a constant stands for it.
+  abbrev settled : Facts → Term → Term
+  settled [] a = a
+  settled ((equal b (lit n), true) ∷ rest) a = cond (same b a) (lit n) (settled rest a)
+  settled (_ ∷ rest) a = settled rest a
+
+  abbrev by_range : Test → Option Bool
+  by_range (below a b) =
+      let (la, ha) = range facts a in
+      let (lb, hb) = range facts b in
+      cond (leb ha lb) (some true) (cond (leb hb (suc la)) (some false) none)
+  by_range (equal a b) =
+      let (la, ha) = range facts a in
+      let (lb, hb) = range facts b in
+      cond (leb ha lb || leb hb la) (some false)
+        (cond (eqb la lb && (eqb ha (suc la) && eqb hb (suc lb))) (some true) none)
+  by_range _ = none
+
+  abbrev constant : Test → Option Bool
+  constant (below (lit m) (lit n)) = some (ltb (reduce m) (reduce n))
+  constant (signed_below (lit m) (lit n)) = some (signed_lt (reduce m) (reduce n))
+  constant (equal (lit m) (lit n)) = some (eqb (reduce m) (reduce n))
+  constant _ = none
+
+  abbrev first : Option Bool → Option Bool → Option Bool
+  first (some b) _ = some b
+  first none other = other
+
+  abbrev replaced : Test → Test
+  replaced (below a b) = below (settled facts a) (settled facts b)
+  replaced (signed_below a b) = signed_below (settled facts a) (settled facts b)
+  replaced (equal a b) = equal (settled facts a) (settled facts b)
+
+  -- Whether a test holds, if the hypotheses decide it.
+  abbrev pub decide : Test → Option Bool
+  decide test = first (lookup facts test) (first (constant (replaced test)) (by_range test))
+
+mod _ (env : Inputs) (all : Facts) (given_all : Given env all) where
+  settled_same : (facts : Facts) → Given env facts → (a : Term) → eval env (settled all facts a) ≡ eval env a
+  settled_same [] _ a = refl
+  settled_same ((equal b (lit n), true) ∷ rest) (here, more) a =
+      go (same b a) refl (settled_same rest more a)
+    where
+      go : (t : Bool) → same b a ≡ t → eval env (settled all rest a) ≡ eval env a
+          → eval env (cond t (lit n) (settled all rest a)) ≡ eval env a
+      go true h _ =
+          sym (number (eval env b) (reduce n) here) ∙ ap (eval env) (same_sound b a h)
+      go false _ later = later
+  settled_same (_ ∷ rest) (_, more) a = settled_same rest more a
+
+  constant_sound : (test : Test) (value : Bool) → constant all test ≡ some value → holds env test ≡ value
+  constant_sound (below (lit m) (lit n)) value h = some-injective _ _ h
+  constant_sound (signed_below (lit m) (lit n)) value h = some-injective _ _ h
+  constant_sound (equal (lit m) (lit n)) value h = some-injective _ _ h
+  constant_sound _ value h = absurd (none-ne-some value h)
+
+  replaced_same : (test : Test) → holds env (replaced all test) ≡ holds env test
+  replaced_same (below a b) = rw (settled_same all given_all a, settled_same all given_all b) refl
+  replaced_same (signed_below a b) = rw (settled_same all given_all a, settled_same all given_all b) refl
+  replaced_same (equal a b) = rw (settled_same all given_all a, settled_same all given_all b) refl
+
+  by_range_sound : (test : Test) (value : Bool) → by_range all test ≡ some value → holds env test ≡ value
+  by_range_sound (below a b) value h =
+      go (range all a) (range all b) (range_fits env all given_all a) (range_fits env all given_all b) h
+    where
+      go : (ra rb : Bounds) → Within (eval env a) ra → Within (eval env b) rb
+          → cond (leb ra.1 rb.0) (some true) (cond (leb rb.1 (suc ra.0)) (some false) none) ≡ some value
+          → ltb (eval env a) (eval env b) ≡ value
+      go ra rb (la, ha) (lb, hb) h = one (leb ra.1 rb.0) (leb rb.1 (suc ra.0)) refl refl h
+        where
+          one : (p q : Bool) → leb ra.1 rb.0 ≡ p → leb rb.1 (suc ra.0) ≡ q
+              → cond p (some true) (cond q (some false) none) ≡ some value
+              → ltb (eval env a) (eval env b) ≡ value
+          one true _ hp _ is = grind (order hp, some-injective _ _ is)
+          one false true _ hq is = grind (order hq, some-injective _ _ is)
+          one false false _ _ is = absurd (none-ne-some value is)
+  by_range_sound (equal a b) value h =
+      go (range all a) (range all b) (range_fits env all given_all a) (range_fits env all given_all b) h
+    where
+      go : (ra rb : Bounds) → Within (eval env a) ra → Within (eval env b) rb
+          → cond (leb ra.1 rb.0 || leb rb.1 ra.0) (some false)
+              (cond (eqb ra.0 rb.0 && (eqb ra.1 (suc ra.0) && eqb rb.1 (suc rb.0))) (some true) none)
+            ≡ some value
+          → eqb (eval env a) (eval env b) ≡ value
+      go ra rb (la, ha) (lb, hb) h =
+          one (leb ra.1 rb.0 || leb rb.1 ra.0) (eqb ra.0 rb.0 && (eqb ra.1 (suc ra.0) && eqb rb.1 (suc rb.0))) refl refl h
+        where
+          one : (p q : Bool) → leb ra.1 rb.0 || leb rb.1 ra.0 ≡ p
+              → eqb ra.0 rb.0 && (eqb ra.1 (suc ra.0) && eqb rb.1 (suc rb.0)) ≡ q
+              → cond p (some false) (cond q (some true) none) ≡ some value
+              → eqb (eval env a) (eval env b) ≡ value
+          one true _ hp _ is = grind (some-injective _ _ is)
+          one false true _ hq is =
+              let (h1, more) = both {b = eqb ra.1 (suc ra.0) && eqb rb.1 (suc rb.0)} hq in
+              let (h2, h3) = both {b = eqb rb.1 (suc rb.0)} more in
+              grind (number _ _ h1, number _ _ h2, number _ _ h3, some-injective _ _ is)
+          one false false _ _ is = absurd (none-ne-some value is)
+  by_range_sound (signed_below _ _) value h = absurd (none-ne-some value h)
+
+  pub decide_sound : (test : Test) (value : Bool) → decide all test ≡ some value → holds env test ≡ value
+  decide_sound test value h =
+      one (lookup all test) _ (lookup_sound env all given_all test value)
+        (one (constant all (replaced all test)) (by_range all test)
+          (λ it. sym (replaced_same test) ∙ constant_sound (replaced all test) value it)
+          (by_range_sound test value))
+        h
+    where
+      one : (a b : Option Bool)
+          → (a ≡ some value → holds env test ≡ value)
+          → (b ≡ some value → holds env test ≡ value)
+          → first all a b ≡ some value
+          → holds env test ≡ value
+      one (some _) _ left _ it = left it
+      one none _ _ right it = right it
+
+-- ---- Operations under hypotheses
+
+mod _ (facts : Facts) where
+  -- A term with one possible value is a constant.
+  abbrev tight : Term → Term
+  tight t = let (lo, hi) = range facts t in cond (eqb hi (suc lo)) (lit lo) t
+
+  abbrev decided : Option Bool → Term → Term
+  decided (some b) _ = lit (cond b 1 0)
+  decided none t = tight t
+
+  abbrev finished : Term → Term
+  finished (op Op.below a b) = decided (decide facts (below a b)) (op Op.below a b)
+  finished (op less a b) = decided (decide facts (signed_below a b)) (op less a b)
+  finished t = tight t
+
+  -- An operation in normal form.
+  abbrev pub make : Op → Term → Term → Term
+  make o a b = finished (build facts o (tight a) (tight b))
+
+mod _ (env : Inputs) (facts : Facts) (given : Given env facts) where
+  tight_same : (t : Term) → eval env (tight facts t) ≡ eval env t
+  tight_same t = go (range facts t) (range_fits env facts given t)
+    where
+      go : (bounds : Bounds) → Within (eval env t) bounds
+          → eval env (cond (eqb bounds.1 (suc bounds.0)) (lit bounds.0) t) ≡ eval env t
+      go bounds (le, lt) = one (eqb bounds.1 (suc bounds.0)) refl
+        where
+          one : (b : Bool) → eqb bounds.1 (suc bounds.0) ≡ b → eval env (cond b (lit bounds.0) t) ≡ eval env t
+          one true h =
+              let is : bounds.0 ≡ eval env t = omega (number bounds.1 (suc bounds.0) h) in
+              ap reduce is ∙ reduced env t
+          one false _ = refl
+
+  decided_same : (test : Test) (t : Term) → eval env t ≡ reduce (cond (holds env test) 1 0)
+      → eval env (decided facts (decide facts test) t) ≡ eval env t
+  decided_same test t is = go (decide facts test) refl
+    where
+      go : (it : Option Bool) → decide facts test ≡ it → eval env (decided facts it t) ≡ eval env t
+      go (some b) found =
+          ap (λ c. reduce (cond c 1 0)) (sym (decide_sound env facts given test b found)) ∙ sym is
+      go none _ = tight_same t
+
+  finished_same : (t : Term) → eval env (finished facts t) ≡ eval env t
+  finished_same (op Op.below a b) = decided_same (below a b) (op Op.below a b) refl
+  finished_same (op less a b) = decided_same (signed_below a b) (op less a b) refl
+  finished_same (input i) = tight_same (input i)
+  finished_same (lit n) = tight_same (lit n)
+  finished_same (byte k a) = tight_same (byte k a)
+  finished_same (join a b) = tight_same (join a b)
+  finished_same (signed w a) = tight_same (signed w a)
+  finished_same (op o a b) = tight_same (op o a b)
+
+  pub make_same : (o : Op) (a b : Term) → eval env (make facts o a b) ≡ eval env (op o a b)
+  make_same o a b =
+      finished_same (build facts o (tight facts a) (tight facts b))
+      ∙ build_same env facts given o (tight facts a) (tight facts b)
+      ∙ rw (tight_same a, tight_same b) refl
+
+-- ---- Paths that no input takes
+
+mod _ (all : Facts) where
+  abbrev denies : Option Bool → Bool → Bool
+  denies (some b) value = xor_bool b value
+    where
+      xor_bool : Bool → Bool → Bool
+      xor_bool true v = cond v false true
+      xor_bool false v = v
+  denies none _ = false
+
+  -- Whether some hypothesis has the wrong value by the ranges that all of them give.
+  abbrev refuted_in : Facts → Bool
+  refuted_in [] = false
+  refuted_in ((test, value) ∷ rest) =
+      denies (first all (constant all test) (by_range all test)) value || refuted_in rest
+
+abbrev pub refuted : Facts → Bool
+refuted facts = refuted_in facts facts
+
+mod _ (env : Inputs) (all : Facts) (given_all : Given env all) where
+  refuted_no : (facts : Facts) → Given env facts → refuted_in all facts ≡ true → ⊥
+  refuted_no [] _ h = false≢true h
+  refuted_no ((test, value) ∷ rest) (own, more) h =
+      go (constant all test) (by_range all test)
+        (λ v is. sym own ∙ constant_sound env all given_all test v is)
+        (λ v is. sym own ∙ by_range_sound env all given_all test v is)
+        h (refuted_no rest more)
+    where
+      wrong : (b : Bool) → value ≡ b → denies all (some b) value ≡ false
+      wrong true is = rw is refl
+      wrong false is = is
+
+      go : (a b : Option Bool)
+          → ((v : Bool) → a ≡ some v → value ≡ v)
+          → ((v : Bool) → b ≡ some v → value ≡ v)
+          → denies all (first all a b) value || refuted_in all rest ≡ true
+          → (refuted_in all rest ≡ true → ⊥)
+          → ⊥
+      go (some v) _ left _ it later = later (rw (wrong v (left v refl)) at it)
+      go none (some v) _ right it later = later (rw (wrong v (right v refl)) at it)
+      go none none _ _ it later = later it
+
+pub impossible : (env : Inputs) (facts : Facts) → Given env facts → refuted facts ≡ true → ⊥
+impossible env facts given = refuted_no env facts given facts given
+
+-- Facts can be put together.
+infixr 20 ◌and◌
+abbrev pub ◌and◌ : Facts → Facts → Facts
+[] and more = more
+(first ∷ rest) and more = first ∷ (rest and more)
+
+pub both_given : (env : Inputs) (a b : Facts) → Given env a → Given env b → Given env (a and b)
+both_given env [] b _ h = h
+both_given env (_ ∷ rest) b (own, more) h = (own, both_given env rest b more h)
+
+-- ---- Bytes
+
+mod _ (facts : Facts) where
+  -- Byte `k` of a term.
+  abbrev whole : (k : ℕ) → Term → Term
+  whole zero a = cond (leb (width facts a) 8) a (byte 0 a)
+  whole k a = cond (leb (width facts a) (8 * k)) (lit 0) (byte k a)
+
+  abbrev pub take : (k : ℕ) → Term → Term
+  take k (join a b) =
+      cond (leb (width facts a) 8 && ltb k 4) (elim k [ zero ↦ a | suc j ↦ take j b ]) (byte k (join a b))
+  take k a = whole k a
+
+  abbrev halves : Term → Term → Term → Term
+  halves all (byte zero a) (byte (suc zero) b) = cond (same a b && leb (width facts a) 16) a all
+  halves all _ _ = all
+
+  abbrev pub joined : Term → Term → Term
+  joined a (lit zero) = a
+  joined a b = halves (join a b) a b
+
+bytes_of : (k : ℕ) → 2 ^ (8 * k) ≡ 256 ^ k
+bytes_of zero = refl
+bytes_of (suc k) =
+    ap (λ n. 2 ^ n) {x = 8 * suc k} {y = 8 * k + 8} omega ∙ pow-add 2 (8 * k) 8
+    ∙ rw (bytes_of k, pow-suc 256 k) refl
+
+split : (j a n : ℕ) → j < 3 → a < 256
+    → n / 256 ^ j % 256 ≡ (a + 256 * n) % modulus / 256 ^ suc j % 256
+split zero a n _ h = omega
+split (suc zero) a n _ h = omega
+split (suc (suc zero)) a n _ h = omega
+split (suc (suc (suc j))) a n big _ = absurd omega
+
+pair : (n : ℕ) → n < 65536 → n ≡ reduce (reduce (n / 256 ^ 0 % 256) + 256 * reduce (n / 256 ^ 1 % 256))
+pair n h = omega
+
+mod _ (env : Inputs) (facts : Facts) (given : Given env facts) where
+  digit_small : (n k : ℕ) → reduce (n / 256 ^ k % 256) ≡ n / 256 ^ k % 256
+  digit_small n k = mod-eq_of_lt (omega (mod-lt (n / 256 ^ k) {m = 256} omega))
+
+  whole_same : (k : ℕ) (a : Term) → eval env (whole facts k a) ≡ eval env a / 256 ^ k % 256
+  whole_same zero a = go (leb (width facts a) 8) refl
+    where
+      go : (t : Bool) → leb (width facts a) 8 ≡ t
+          → eval env (cond t a (byte 0 a)) ≡ eval env a / 256 ^ 0 % 256
+      go true le = omega (below_pow (eval env a) (width facts a) 8 (fits env facts given a) (order le))
+      go false _ = digit_small (eval env a) 0
+  whole_same (suc k) a = go (leb (width facts a) (8 * suc k)) refl
+    where
+      go : (t : Bool) → leb (width facts a) (8 * suc k) ≡ t
+          → eval env (cond t (lit 0) (byte (suc k) a)) ≡ eval env a / 256 ^ suc k % 256
+      go true le =
+          let bound : eval env a < 256 ^ suc k =
+            subst (λ n. eval env a < n) (bytes_of (suc k))
+              (below_pow (eval env a) (width facts a) (8 * suc k) (fits env facts given a) (order le)) in
+          rw (div-eq_of_lt bound) refl
+      go false _ = digit_small (eval env a) (suc k)
+
+  pub take_same : (k : ℕ) (a : Term) → eval env (take facts k a) ≡ eval env a / 256 ^ k % 256
+  take_same k (join a b) = go k (leb (width facts a) 8 && ltb k 4) refl (λ j. take_same j b)
+    where
+      go : (k : ℕ) (t : Bool) → leb (width facts a) 8 && ltb k 4 ≡ t
+          → ((j : ℕ) → eval env (take facts j b) ≡ eval env b / 256 ^ j % 256)
+          → eval env (cond t (elim k [ zero ↦ a | suc j ↦ take facts j b ]) (byte k (join a b)))
+            ≡ eval env (join a b) / 256 ^ k % 256
+      go k false _ _ = digit_small (eval env (join a b)) k
+      go zero true h _ =
+          let (le, _) = both {b = ltb 0 4} h in
+          omega (below_pow (eval env a) (width facts a) 8 (fits env facts given a) (order le))
+      go (suc j) true h later =
+          let (le, short) = both {b = ltb (suc j) 4} h in
+          let four : suc j < 4 = (ltb-eq-true_iff _ _).0 short in
+          later j ∙ split j (eval env a) (eval env b) (omega four)
+            (below_pow (eval env a) (width facts a) 8 (fits env facts given a) (order le))
+  take_same k (input i) = whole_same k (input i)
+  take_same k (lit n) = whole_same k (lit n)
+  take_same k (op o a b) = whole_same k (op o a b)
+  take_same k (byte i a) = whole_same k (byte i a)
+  take_same k (signed w a) = whole_same k (signed w a)
+
+  halves_same : (all a b : Term) → eval env all ≡ eval env (join a b)
+      → eval env (halves facts all a b) ≡ eval env (join a b)
+  halves_same all (byte zero a) (byte (suc zero) b) h = go (same a b && leb (width facts a) 16) refl
+    where
+      go : (t : Bool) → same a b && leb (width facts a) 16 ≡ t
+          → eval env (cond t a all) ≡ eval env (join (byte 0 a) (byte 1 b))
+      go false _ = h
+      go true p =
+          let (equal_parts, le) = both {b = leb (width facts a) 16} p in
+          rw (sym (same_sound a b equal_parts))
+            (pair (eval env a) (below_pow (eval env a) (width facts a) 16 (fits env facts given a) (order le)))
+  halves_same all _ _ h = h
+
+  pub joined_same : (a b : Term) → eval env (joined facts a b) ≡ eval env (join a b)
+  joined_same a (lit zero) = grind (small env a)
+  joined_same a b = halves_same (join a b) a b refl

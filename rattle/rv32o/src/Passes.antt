@@ -1,0 +1,525 @@
+-- Passes over the flat code. None is proved: the driver checks each image that comes out, by running its
+-- decoded instructions against the MIR.
+from Prim.Native.Nat use bit_or, bit_xor
+use RattleRV32.Machine as Machine
+from RattleRV32O.Flat use
+    Base, Inst, Source, address, alu, at, branch, call, compare, copy, extend, fence, goto, load, num,
+    pointer, read_csr, read_device, return, sign_extended, slot, store, trap, var, write_csr, write_device
+from RattleReference.Prelude use
+    Bool, List, Option, [], any, false, filter, find, if◌then◌else◌, length, map, max, min, none, not, reverse, some,
+    suc, true, zero, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌==◌, ◌^◌, ◌∷◌, ◌||◌, ◌≤◌
+
+-- ---- Jumps
+
+abbrev falls_through : Inst → Bool
+falls_through (goto _) = false
+falls_through (return _) = false
+falls_through trap = false
+falls_through _ = true
+
+abbrev target_of : Inst → Option ℕ
+target_of (goto l) = some l
+target_of (branch _ _ _ l) = some l
+target_of _ = none
+
+abbrev is_target : List Inst → ℕ → Bool
+is_target code l = any (λ i. elim (target_of i) [ some other ↦ l == other | none ↦ false ]) code
+
+-- Whether control is at this label once the labels ahead are passed.
+abbrev next_is : ℕ → List Inst → Bool
+next_is l (at other ∷ rest) = l == other || next_is l rest
+next_is _ _ = false
+
+abbrev knows : List ℕ → ℕ → Bool
+knows labels l = any (◌== l) labels
+
+-- The labels that code on a path from the start jumps to, beyond those already known.
+abbrev found : List ℕ → (here : Bool) → List Inst → List ℕ
+found labels _ [] = labels
+found labels here (at l ∷ rest) = found labels (here || knows labels l) rest
+found labels false (_ ∷ rest) = found labels false rest
+found labels true (i ∷ rest) = elim (target_of i) [
+  | some l ↦ found (if knows labels l then labels else l ∷ labels) (falls_through i) rest
+  | none ↦ found labels (falls_through i) rest
+]
+
+abbrev all_found : (fuel : ℕ) → List ℕ → List Inst → List ℕ
+all_found zero labels _ = labels
+all_found (suc fuel) labels code =
+    let more = found labels true code in
+    if length more == length labels then labels else all_found fuel more code
+
+-- Drops what no path reaches. A loop that only it jumps to is not reached.
+abbrev reached : List ℕ → (here : Bool) → List Inst → List Inst
+reached _ _ [] = []
+reached labels here (at l ∷ rest) =
+    if knows labels l then at l ∷ reached labels true rest else reached labels here rest
+reached labels false (_ ∷ rest) = reached labels false rest
+reached labels true (i ∷ rest) = i ∷ reached labels (falls_through i) rest
+
+abbrev direct : List Inst → List Inst
+direct [] = []
+direct (goto l ∷ rest) = if next_is l rest then direct rest else goto l ∷ direct rest
+-- A branch around a jump is the opposite branch to where it goes.
+direct (branch code a b l ∷ (goto m ∷ rest)) =
+    if next_is l rest then branch (bit_xor code 1) a b m ∷ direct rest else branch code a b l ∷ (goto m ∷ direct rest)
+direct (i ∷ rest) = i ∷ direct rest
+
+abbrev labelled : List Inst → List Inst → List Inst
+labelled _ [] = []
+labelled all (at l ∷ rest) = if is_target all l then at l ∷ labelled all rest else labelled all rest
+labelled all (i ∷ rest) = i ∷ labelled all rest
+
+-- A jump to a jump, or to a return, goes there at once.
+abbrev landing : ℕ → List Inst → Option Inst
+landing _ [] = none
+landing l (at other ∷ rest) = if l == other then first rest else landing l rest
+  where
+    first : List Inst → Option Inst
+    first (at _ ∷ more) = first more
+    first (i ∷ _) = some i
+    first [] = none
+landing l (_ ∷ rest) = landing l rest
+
+abbrev threaded : List Inst → List Inst → List Inst
+threaded _ [] = []
+threaded all (goto l ∷ rest) = (elim (landing l all) [
+  | some (goto further) ↦ goto further
+  | some (return value) ↦ return value
+  | some trap ↦ trap
+  | _ ↦ goto l
+]) ∷ threaded all rest
+threaded all (branch code a b l ∷ rest) = (elim (landing l all) [
+  | some (goto further) ↦ branch code a b further
+  | _ ↦ branch code a b l
+]) ∷ threaded all rest
+threaded all (i ∷ rest) = i ∷ threaded all rest
+
+abbrev pub tidy : List Inst → List Inst
+tidy code =
+    let straight = threaded code code in
+    let short = direct (reached (all_found (length straight) [] straight) true straight) in
+    labelled short short
+
+-- ---- What is known of a variable's value
+
+abbrev same : Source → Source → Bool
+same (var x) (var y) = x == y
+same (num m) (num n) = m == n
+same _ _ = false
+
+pub data Known : Type 0 where
+  equals : Source → Known
+  holds : (code : ℕ) → (left right : Source) → Known
+  within : (bits : ℕ) → Known  -- below that power of two
+  lies : Base → (offset : ℕ) → Known  -- the address that far into it
+
+-- What a slot of the frame holds at an offset, in as many bytes as a store with this code writes.
+abbrev pub Contents : Type 0
+Contents = List ((ℕ × ℕ × ℕ) × Source)
+
+abbrev pub Facts : Type 0
+Facts = List (ℕ × Known)
+
+abbrev mentions : ℕ → Known → Bool
+mentions x (equals a) = same a (var x)
+mentions x (holds _ a b) = same a (var x) || same b (var x)
+mentions _ (within _) = false
+mentions x (lies (pointer a) _) = same a (var x)
+mentions _ (lies (slot _) _) = false
+
+abbrev forget : ℕ → Facts → Facts
+forget x = filter λ (y, fact). not (x == y || mentions x fact)
+
+abbrev learn : ℕ → Known → Facts → Facts
+learn x fact facts =
+    let others = forget x facts in if mentions x fact then others else (x, fact) ∷ others
+
+abbrev value : Facts → Source → Source
+value _ (num n) = num n
+value facts (var x) = elim (find (λ (y, _). x == y) facts) [ some (_, equals a) ↦ a | _ ↦ var x ]
+
+abbrev tested : Facts → Source → Option (ℕ × Source × Source)
+tested facts (var x) = elim (find (λ (y, _). x == y) facts) [
+  | some (_, holds code a b) ↦ some (code, a, b)
+  | _ ↦ none
+]
+tested _ _ = none
+
+abbrev length_of : (fuel n : ℕ) → ℕ
+length_of zero _ = 0
+length_of (suc fuel) n = if n == 0 then 0 else suc (length_of fuel (n / 2))
+
+-- How many of the low bits can be set.
+abbrev width : Facts → Source → ℕ
+width _ (num n) = length_of 32 n
+width facts (var x) = elim (find (λ (y, _). x == y) facts) [
+  | some (_, holds _ _ _) ↦ 1
+  | some (_, within bits) ↦ bits
+  | _ ↦ 32
+]
+
+abbrev result_width : (funct7 funct3 : ℕ) → (left right : ℕ) → Source → ℕ
+result_width f g a b right =
+    if f == 1 then (if g == 0 then min 32 (a + b) else if g == 5 then a else if g == 7 then min a b else 32)
+        else if g == 7 then min a b
+        else if f == 32 then 32
+        else if g == 0 then min 32 (suc (max a b))
+        else if g == 4 || g == 6 then max a b
+        else (elim right [
+          | num k ↦ if g == 1 then min 32 (a + k % 32) else if g == 5 then a - k % 32 else 32
+          | var _ ↦ if g == 5 then a else 32
+        ])
+
+abbrev bit : Bool → Source
+bit b = num (if b then 1 else 0)
+
+abbrev is_zero : Source → Bool
+is_zero = same (num 0)
+
+-- Operations that leave the left operand as it is.
+abbrev keeps_left : (funct7 funct3 : ℕ) → Source → Bool
+keeps_left funct7 funct3 right =
+    is_zero right && (not (funct7 == 1) && not (funct3 == 7)) || funct7 == 1 && (funct3 == 0 && same right (num 1))
+
+abbrev fold_alu : (funct7 funct3 dest : ℕ) → (left right : Source) → Inst
+fold_alu f g x (num a) (num b) = elim (Machine.operation f g a b) [
+  | some n ↦ copy x (num n)
+  | none ↦ alu f g x (num a) (num b)
+]
+fold_alu f g x a b = if keeps_left f g b then copy x a else alu f g x a b
+
+abbrev fold_compare : (code dest : ℕ) → (left right : Source) → Inst
+fold_compare code x (num a) (num b) = elim (Machine.branch code a b) [
+  | some it ↦ copy x (bit it)
+  | none ↦ compare code x (num a) (num b)
+]
+fold_compare code x a b = compare code x a b
+
+abbrev fold_extend : ℕ → Bool → ℕ → Source → Inst
+fold_extend bits signed x (num n) =
+    copy x (num (if signed then sign_extended bits (n % 2 ^ bits) else n % 2 ^ bits))
+fold_extend bits signed x a = extend bits signed x a
+
+-- The opposite condition has the lowest bit of its code flipped.
+abbrev decided : ℕ → Source → Source → ℕ → List Inst
+decided code (num a) (num b) l = elim (Machine.branch code a b) [
+  | some true ↦ [ goto l ]
+  | some false ↦ []
+  | none ↦ [ branch code (num a) (num b) l ]
+]
+decided code a b l = [ branch code a b l ]
+
+abbrev fold_branch : Facts → ℕ → Source → Source → ℕ → List Inst
+fold_branch facts code a b l =
+    if is_zero b && code < 2
+    then (elim (tested facts (value facts a)) [
+      | some (own, left, right) ↦ decided (if code == 1 then own else bit_xor own 1) left right l
+      | none ↦ decided code (value facts a) b l
+    ])
+    else decided code (value facts a) (value facts b) l
+
+-- An address with a constant offset stands for its base, while the sum fits an immediate.
+abbrev place : Facts → Base → (offset : ℕ) → Base × ℕ
+place facts (slot id) offset = (slot id, offset)
+place facts (pointer a) offset =
+    let own = value facts a in
+    elim own [
+      | num n ↦ (pointer (num n), offset)
+      | var x ↦ elim (find (λ (y, _). x == y) facts) [
+        | some (_, lies base more) ↦ if more + offset < 2048 then (base, more + offset) else (pointer (var x), offset)
+        | _ ↦ (pointer (var x), offset)
+      ]
+    ]
+
+abbrev size_of : ℕ → ℕ
+size_of code = 2 ^ (code % 4)
+
+abbrev untouched : (id offset size : ℕ) → (ℕ × ℕ × ℕ) × Source → Bool
+untouched id offset size ((own, start, code), _) = not (id == own) || (offset + size ≤ start || start + size_of code ≤ offset)
+
+abbrev forget_contents : ℕ → Contents → Contents
+forget_contents x = filter λ (_, a). not (same a (var x))
+
+abbrev loaded : Contents → (id offset code : ℕ) → Option Source
+loaded contents id offset code =
+    elim (find (λ ((own, start, stored), _). id == own && (offset == start && stored == code % 4)) contents) [
+      | some (_, a) ↦ some a
+      | none ↦ none
+    ]
+
+-- What a load with this code makes of a register that was stored.
+abbrev reload : (code dest : ℕ) → Source → Inst
+reload code x a =
+    if code == 2 then copy x a else extend (8 * size_of code) (code < 2) x a
+
+abbrev load_width : ℕ → ℕ
+load_width code = if code == 4 then 8 else if code == 5 then 16 else 32
+
+-- Forward from each label, about which nothing is known.
+abbrev propagate : Facts → Contents → List Inst → List Inst
+propagate _ _ [] = []
+propagate facts held (copy x a ∷ rest) =
+    let own = value facts a in
+    if same own (var x) then propagate facts held rest
+        else copy x own ∷ propagate (learn x (equals own) facts) (forget_contents x held) rest
+propagate facts held (alu f g x a b ∷ rest) =
+    let left = value facts a in
+    let right = value facts b in
+    let bits = result_width f g (width facts left) (width facts right) right in
+    let fact = (if f == 0 && (g == 0 && not (bits < 32)) then (elim right [
+      | num n ↦ if n < 2048 then (let (base, offset) = place facts (pointer left) n in lies base offset) else within bits
+      | var _ ↦ within bits
+    ]) else within bits) in
+    elim (fold_alu f g x left right) [
+      | copy _ own ↦
+          if same own (var x) then propagate facts held rest
+              else copy x own ∷ propagate (learn x (equals own) facts) (forget_contents x held) rest
+      | i ↦ i ∷ propagate (learn x fact facts) (forget_contents x held) rest
+    ]
+propagate facts held (compare code x a b ∷ rest) =
+    let left = value facts a in
+    let right = value facts b in
+    elim (fold_compare code x left right) [
+      | copy _ own ↦ copy x own ∷ propagate (learn x (equals own) facts) (forget_contents x held) rest
+      | i ↦ i ∷ propagate (learn x (holds code left right) facts) (forget_contents x held) rest
+    ]
+propagate facts held (extend bits signed x a ∷ rest) =
+    let own = value facts a in
+    let fits = width facts own ≤ (if signed then bits - 1 else bits) in
+    elim (if fits then copy x own else fold_extend bits signed x own) [
+      | copy _ own ↦
+          if same own (var x) then propagate facts held rest
+              else copy x own ∷ propagate (learn x (equals own) facts) (forget_contents x held) rest
+      | i ↦ i ∷ propagate (learn x (within (if signed then 32 else bits)) facts) (forget_contents x held) rest
+    ]
+propagate facts held (address x id offset ∷ rest) =
+    address x id offset ∷ propagate (learn x (lies (slot id) offset) facts) (forget_contents x held) rest
+propagate facts held (load code x from start ∷ rest) =
+    let (base, offset) = place facts from start in
+    let plain = load code x base offset
+        ∷ propagate (learn x (within (load_width code)) facts) (forget_contents x held) rest in
+    elim base [
+      | pointer _ ↦ plain
+      | slot id ↦ elim (loaded held id offset code) [
+        | none ↦ plain
+        | some a ↦
+            let bits = 8 * size_of code in
+            let fits = code == 2 || width facts a ≤ (if code < 2 then bits - 1 else bits) in
+            elim (if fits then copy x a else reload code x a) [
+              | copy _ own ↦
+                  if same own (var x) then propagate facts held rest
+                      else copy x own ∷ propagate (learn x (equals own) facts) (forget_contents x held) rest
+              | i ↦ i ∷ propagate (learn x (within (load_width code)) facts) (forget_contents x held) rest
+            ]
+      ]
+    ]
+propagate facts held (store code a to start ∷ rest) =
+    let (base, offset) = place facts to start in
+    let own = value facts a in
+    store code own base offset ∷ propagate facts (elim base [
+      | pointer _ ↦ []
+      | slot id ↦ ((id, offset, code), own) ∷ filter (untouched id offset (size_of code)) held
+    ]) rest
+propagate facts held (read_device x from start ∷ rest) =
+    let (base, offset) = place facts from start in
+    read_device x base offset ∷ propagate (learn x (within 32) facts) (forget_contents x held) rest
+propagate facts held (write_device a to start ∷ rest) =
+    let (base, offset) = place facts to start in write_device (value facts a) base offset ∷ propagate facts held rest
+propagate facts held (read_csr x number ∷ rest) =
+    read_csr x (value facts number) ∷ propagate (learn x (within 32) facts) (forget_contents x held) rest
+propagate facts held (write_csr number a ∷ rest) = write_csr (value facts number) (value facts a) ∷ propagate facts held rest
+propagate facts _ (call x f arguments ∷ rest) =
+    call x f (map (value facts) arguments) ∷ propagate (forget x facts) [] rest
+propagate facts held (branch code a b l ∷ rest) =
+    RattleReference.Prelude.◌++◌ (fold_branch facts code a b l) (propagate facts held rest)
+propagate _ _ (at l ∷ rest) = at l ∷ propagate [] [] rest
+propagate facts held (return a ∷ rest) = return (value facts a) ∷ propagate facts held rest
+propagate facts held (i ∷ rest) = i ∷ propagate facts held rest
+
+-- ---- Slots
+
+abbrev reads_slot : ℕ → Inst → Bool
+reads_slot id (address _ own _) = id == own
+reads_slot id (load _ _ (slot own) _) = id == own
+reads_slot _ _ = false
+
+-- Drops the stores to a slot that nothing reads.
+abbrev kept_store : List Inst → Inst → Bool
+kept_store all (store _ _ (slot id) _) = any (reads_slot id) all
+kept_store _ _ = true
+
+abbrev pub uses_slot : List Inst → ℕ → Bool
+uses_slot code id = any (λ i. reads_slot id i || elim i [ store _ _ (slot own) _ ↦ id == own | _ ↦ false ]) code
+
+-- ---- Liveness. A set of variables is a number with a bit for each.
+
+abbrev pub Set : Type 0
+Set = ℕ
+
+abbrev pub has : Set → ℕ → Bool
+has set x = set / 2 ^ x % 2 == 1
+
+abbrev pub with_source : Source → Set → Set
+with_source (var x) set = bit_or set (2 ^ x)
+with_source (num _) set = set
+
+abbrev pub drop : ℕ → Set → Set
+drop x set = if has set x then set - 2 ^ x else set
+
+abbrev pub dest_of : Inst → Option ℕ
+dest_of (copy x _) = some x
+dest_of (alu _ _ x _ _) = some x
+dest_of (compare _ x _ _) = some x
+dest_of (extend _ _ x _) = some x
+dest_of (address x _ _) = some x
+dest_of (load _ x _ _) = some x
+dest_of (call x _ _) = some x
+dest_of (read_device x _ _) = some x
+dest_of (read_csr x _) = some x
+dest_of _ = none
+
+-- Without a result that is used, these do nothing.
+abbrev is_pure : Inst → Bool
+is_pure (copy _ _) = true
+is_pure (alu _ _ _ _ _) = true
+is_pure (compare _ _ _ _) = true
+is_pure (extend _ _ _ _) = true
+is_pure (address _ _ _) = true
+is_pure (load _ _ _ _) = true
+is_pure _ = false
+
+abbrev with_all : List Source → Set → Set
+with_all [] set = set
+with_all (a ∷ rest) set = with_source a (with_all rest set)
+
+abbrev with_base : Base → Set → Set
+with_base (pointer a) set = with_source a set
+with_base (slot _) set = set
+
+abbrev pub Labels : Type 0
+Labels = List (ℕ × Set)
+
+abbrev live_at : Labels → ℕ → Set
+live_at labels l = elim (find (λ (own, _). l == own) labels) [ some (_, set) ↦ set | none ↦ 0 ]
+
+-- What is live before an instruction, from what is live after it.
+abbrev before : Labels → Inst → Set → Set
+before _ (copy x a) after = with_source a (drop x after)
+before _ (alu _ _ x a b) after = with_source a (with_source b (drop x after))
+before _ (compare _ x a b) after = with_source a (with_source b (drop x after))
+before _ (extend _ _ x a) after = with_source a (drop x after)
+before _ (address x _ _) after = drop x after
+before _ (load _ x base _) after = with_base base (drop x after)
+before _ (store _ a base _) after = with_source a (with_base base after)
+before _ (read_device x base _) after = with_base base (drop x after)
+before _ (write_device a base _) after = with_source a (with_base base after)
+before _ (read_csr x number) after = with_source number (drop x after)
+before _ (write_csr number a) after = with_source number (with_source a after)
+before _ fence after = after
+before _ (call x _ arguments) after = with_all arguments (drop x after)
+before labels (goto l) _ = live_at labels l
+before labels (branch _ a b l) after = with_source a (with_source b (bit_or after (live_at labels l)))
+before _ (at _) after = after
+before _ (return a) _ = with_source a 0
+before _ trap _ = 0
+
+abbrev useless : Inst → Set → Bool
+useless i after = is_pure i && elim (dest_of i) [ some x ↦ not (has after x) | none ↦ false ]
+
+abbrev pub Marked : Type 0
+Marked = List (Inst × Set)  -- each with what is live after it
+
+-- From the end back, given the code in reverse.
+abbrev backward : Labels → List Inst → Set → (Labels × Marked) → Labels × Marked × Set
+backward _ [] after (found, done) = (found, done, after)
+backward labels (i ∷ rest) after (found, done) =
+    if useless i after then backward labels rest after (found, done)
+        else (let own = before labels i after in
+          backward labels rest own
+            ((elim i [ at l ↦ (l, own) ∷ found | _ ↦ found ]), (i, after) ∷ done))
+
+abbrev same_labels : Labels → Labels → Bool
+same_labels [] [] = true
+same_labels ((l, a) ∷ rest) ((m, b) ∷ others) = l == m && (a == b && same_labels rest others)
+same_labels _ _ = false
+
+-- To the least solution, which leaves out variables that only feed themselves.
+abbrev settle : (fuel : ℕ) → Labels → List Inst → Option (Marked × Set)
+settle zero _ _ = none
+settle (suc fuel) labels code =
+    let (found, done, entry) = backward labels code 0 ([], []) in
+    if same_labels found labels then some (done, entry) else settle fuel found code
+
+-- The code that is left, with what is live after each instruction and at the entry.
+abbrev pub alive : List Inst → Option (Marked × Set)
+alive code = settle 100 [] (reverse code)
+
+-- `facts` holds of the parameters.
+abbrev pass : Facts → List Inst → List Inst
+pass facts code =
+    let known = tidy (propagate facts [] (tidy code)) in
+    let left : List Inst = (elim (alive known) [ some (marked, _) ↦ map (λ (i, _). i) marked | none ↦ known ]) in
+    filter (kept_store left) left
+
+abbrev repeated : Facts → ℕ → List Inst → List Inst
+repeated _ zero code = code
+repeated facts (suc n) code = repeated facts n (pass facts code)
+
+-- ---- Loops
+
+-- A loop that starts with a test repeats it at the end, instead of jumping back to it. `heads` are the
+-- labels just passed, and `loops` has the test after each earlier label. Fresh labels are far apart.
+abbrev after_test : ℕ → ℕ
+after_test l = l + 2 ^ 40
+
+abbrev rotate : (heads : List ℕ) → (loops : List (ℕ × ℕ × Source × Source × ℕ)) → List Inst → List Inst
+rotate _ _ [] = []
+rotate heads loops (at l ∷ rest) = at l ∷ rotate (l ∷ heads) loops rest
+rotate heads loops (branch code a b out ∷ rest) =
+    branch code a b out
+      ∷ RattleReference.Prelude.◌++◌ (map (λ l. at (after_test l)) heads)
+        (rotate [] (RattleReference.Prelude.◌++◌ (map (λ l. (l, code, a, b, out)) heads) loops) rest)
+rotate _ loops (goto l ∷ rest) = elim (find (λ (own, _, _, _, _). own == l) loops) [
+  | some (_, code, a, b, out) ↦
+      branch (bit_xor code 1) a b (after_test l) ∷ (goto out ∷ rotate [] loops rest)
+  | none ↦ goto l ∷ rotate [] loops rest
+]
+rotate _ loops (i ∷ rest) = i ∷ rotate [] loops rest
+
+-- `parameters` has the number of bits of each, or 32 if it is signed.
+abbrev pub optimize : (parameters : List (ℕ × ℕ)) → List Inst → List Inst
+optimize parameters code =
+    tidy (rotate [] [] (repeated (map (λ (x, bits). (x, within bits)) parameters) 4 code))
+
+-- ---- Without a multiplier
+
+abbrev power_of : (fuel n : ℕ) → Option ℕ
+power_of zero _ = none
+power_of (suc fuel) n = if n == 2 ^ fuel then some fuel else power_of fuel n
+
+abbrev simple : Inst → Option Inst
+simple (alu f g x a (num n)) =
+    if not (f == 1) then some (alu f g x a (num n))
+        else elim (power_of 32 n) [
+          | none ↦ none
+          | some k ↦
+              if g == 0 then some (alu 0 1 x a (num k))
+              else if g == 5 then some (alu 0 5 x a (num k))
+              else if g == 7 then some (alu 0 7 x a (num (n - 1)))
+              else none
+        ]
+simple (alu f g x (num n) b) =
+    if not (f == 1) then some (alu f g x (num n) b)
+        else if g == 0 then (elim (power_of 32 n) [ some k ↦ some (alu 0 1 x b (num k)) | none ↦ none ])
+        else none
+simple (alu f g x a b) = if f == 1 then none else some (alu f g x a b)
+simple i = some i
+
+-- Shifts and masks for products, quotients and remainders by powers of two. Any other has no code.
+abbrev pub without_multiplier : List Inst → Option (List Inst)
+without_multiplier [] = some []
+without_multiplier (i ∷ rest) = elim (simple i) [
+  | none ↦ none
+  | some own ↦ elim (without_multiplier rest) [ some others ↦ some (own ∷ others) | none ↦ none ]
+]

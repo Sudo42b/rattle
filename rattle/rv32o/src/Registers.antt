@@ -1,0 +1,96 @@
+-- A register for each variable that is live somewhere, or none if they run out. There are no spills:
+-- the plain generator compiles a function with too many variables.
+from Prim.Native.Nat use bit_or
+from RattleRV32O.Flat use Source, call, copy, return, var
+from RattleRV32O.Passes use Marked, Set, dest_of, drop, has
+from RattleReference.Prelude use
+    Bool, List, Option, [], any, filter, find, flat_map, if◌then◌else◌, map, none, not,
+    numbered, some, ℕ, ◌&&◌, ◌++◌, ◌+◌, ◌==◌, ◌∷◌, ◌||◌
+
+-- ra, sp, gp, tp and the scratch registers t0 and t1 are never given out.
+abbrev caller_saved : List ℕ
+caller_saved = [ 15, 14, 13, 12, 11, 10, 16, 17, 7, 28, 29, 30, 31 ]
+
+abbrev callee_saved : List ℕ
+callee_saved = [ 8, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27 ]
+
+abbrev pub is_saved : ℕ → Bool
+is_saved r = any (◌== r) callee_saved
+
+abbrev pub Homes : Type 0
+Homes = List (ℕ × ℕ)  -- a variable and its register
+
+abbrev pub home : Homes → ℕ → Option ℕ
+home homes x = elim (find (λ (y, _). x == y) homes) [ some (_, r) ↦ some r | none ↦ none ]
+
+-- Each definition, with the variables that need another register than it. A copy may share its source's.
+abbrev clashes : Marked → List (ℕ × Set)
+clashes marked =
+    flat_map (λ (i, after). elim (dest_of i) [
+      | none ↦ []
+      | some x ↦
+          let others = drop x after in
+          [ (x, elim i [ copy _ (var y) ↦ drop y others | _ ↦ others ]) ]
+    ]) marked
+
+abbrev clash : List (ℕ × Set) → ℕ → ℕ → Bool
+clash found x y =
+    any (λ (z, others). z == x && has others y || z == y && has others x) found
+
+abbrev across_calls : Marked → Set
+across_calls [] = 0
+across_calls ((call x _ _, after) ∷ rest) = bit_or (drop x after) (across_calls rest)
+across_calls (_ ∷ rest) = across_calls rest
+
+-- Pairs that would save a copy by sharing a register.
+abbrev copies : Marked → List (ℕ × ℕ)
+copies [] = []
+copies ((copy x (var y), _) ∷ rest) = (x, y) ∷ ((y, x) ∷ copies rest)
+copies (_ ∷ rest) = copies rest
+
+-- Where the calling convention has a variable, as an argument or a result.
+abbrev passed : List (ℕ × Source) → List (ℕ × ℕ)
+passed [] = []
+passed ((i, var x) ∷ rest) = (x, 10 + i) ∷ passed rest
+passed (_ ∷ rest) = passed rest
+
+abbrev fixed : Marked → List (ℕ × ℕ)
+fixed [] = []
+fixed ((call x _ arguments, _) ∷ rest) = passed (numbered arguments) ++ ((x, 10) ∷ fixed rest)
+fixed ((return (var x), _) ∷ rest) = (x, 10) ∷ fixed rest
+fixed (_ ∷ rest) = fixed rest
+
+mod _ (found : List (ℕ × Set)) (crossing : Set) (pairs wishes : List (ℕ × ℕ)) where
+  abbrev is_free : Homes → ℕ → ℕ → Bool
+  is_free homes x r = not (any (λ (y, own). own == r && (not (x == y) && clash found x y)) homes)
+
+  abbrev wanted : Homes → ℕ → List ℕ
+  wanted homes x =
+      flat_map (λ (y, z). if x == y then (elim (home homes z) [ some r ↦ [ r ] | none ↦ [] ]) else []) pairs
+        ++ flat_map (λ (y, r). if x == y then [ r ] else []) wishes
+
+  abbrev choose : Homes → ℕ → Option ℕ
+  choose homes x =
+      let saved = has crossing x in
+      let pool = if saved then callee_saved else caller_saved ++ callee_saved in
+      let first = filter (λ r. not saved || is_saved r) (wanted homes x) in
+      find (is_free homes x) (first ++ pool)
+
+  abbrev assign : Homes → List ℕ → Option Homes
+  assign homes [] = some homes
+  assign homes (x ∷ rest) = elim (home homes x) [
+    | some _ ↦ assign homes rest
+    | none ↦ elim (choose homes x) [
+      | some r ↦ assign ((x, r) ∷ homes) rest
+      | none ↦ none
+    ]
+  ]
+
+-- `entry` has the variables that are live at the start, which are parameters.
+abbrev pub registers : (parameters : List ℕ) → Marked → (entry : Set) → Option Homes
+registers parameters marked entry =
+    let arrived = filter (has entry) parameters in
+    let found = map (λ x. (x, drop x entry)) arrived ++ clashes marked in
+    let defined = flat_map (λ (i, _). elim (dest_of i) [ some x ↦ [ x ] | none ↦ [] ]) marked in
+    let wishes = map (λ (i, x). (x, 10 + i)) (numbered parameters) ++ fixed marked in
+    assign found (across_calls marked) (copies marked) wishes [] (arrived ++ defined)

@@ -1,0 +1,668 @@
+-- One function as a list of register instructions with labels. Every scalar variable is one 32-bit word in
+-- register form: a narrow integer is sign- or zero-extended.
+--
+-- Memory that `with_storage` gives a scalar becomes a variable of its own, as long as its address goes
+-- nowhere. All other memory, and each local that is an array, a struct, a tuple or an enum, is a slot of the
+-- frame. What this does not take is `invalid`, and the plain generator compiles the function.
+from RattleDenotation.Context use Context, concrete
+from RattleDenotation.Denotation use context_of
+from RattleLanguage.Layout use Layout, layout_of, shape_of
+from RattleLanguage.Layout.Shapes use Shape, is_number, tag_of_variant
+use RattleLanguage.Syntax as M
+from RattleLanguage.Types use Concrete, array_of, scalar, variants_of
+from RattleLanguage.Value use is_signed, width
+from RattleRV32.Frontend use App
+from RattleReference.Prelude use
+    Action, Bool, List, Option, [], all, any, count_from, expect, false, find, get,
+    get_elem?, if◌then◌else◌, invalid, length, map, modify, none, not, numbered, only_if, pure,
+    require, some, spells, suc, true, try_flat_map, try_map, zero, ℕ, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌,
+    ◌/◌, ◌<◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌^◌, ◌∷◌, ◌||◌
+
+pub data Source : Type 0 where
+  var : ℕ → Source
+  num : ℕ → Source  -- below 2^32
+
+pub data Base : Type 0 where
+  pointer : Source → Base
+  slot : ℕ → Base  -- part of this function's frame
+
+-- The codes of `alu` are funct7 and funct3 of an OP instruction, and a comparison's is funct3 of the
+-- branch that is taken when it holds. Loads and stores have their own funct3.
+pub data Inst : Type 0 where
+  copy : (dest : ℕ) → Source → Inst
+  alu : (funct7 funct3 dest : ℕ) → (left right : Source) → Inst
+  compare : (code dest : ℕ) → (left right : Source) → Inst
+  extend : (bits : ℕ) → (signed : Bool) → (dest : ℕ) → Source → Inst
+  address : (dest slot offset : ℕ) → Inst
+  load : (code dest : ℕ) → Base → (offset : ℕ) → Inst
+  store : (code : ℕ) → (value : Source) → Base → (offset : ℕ) → Inst
+  call : (dest function : ℕ) → (arguments : List Source) → Inst
+  -- A device sees each of these, in this order.
+  read_device : (dest : ℕ) → Base → (offset : ℕ) → Inst
+  write_device : (value : Source) → Base → (offset : ℕ) → Inst
+  read_csr : (dest : ℕ) → (number : Source) → Inst
+  write_csr : (number value : Source) → Inst
+  fence : Inst
+  goto : ℕ → Inst
+  branch : (code : ℕ) → (left right : Source) → (target : ℕ) → Inst
+  at : ℕ → Inst
+  return : Source → Inst
+  trap : Inst
+
+pub record State : Type 0 where
+  pub label : ℕ  -- the next one, which is even
+  pub variable : ℕ
+  pub slots : List (ℕ × ℕ)  -- each with its size
+
+abbrev pub Flatten : Type 0 → Type 0
+Flatten = Action State
+
+abbrev label : Flatten ℕ
+label = do s ← get; modify λ state. record state { label = state.label + 2 }; pure s.label
+
+abbrev fresh : Flatten ℕ
+fresh = do s ← get; modify λ state. record state { variable = suc state.variable }; pure s.variable
+
+abbrev pub word : ℕ
+word = 2 ^ 32
+
+abbrev pub is_word : M.Ty → Bool
+is_word (M.int ty) = width ty < 33
+is_word M.unit = true
+is_word M.bool = true
+is_word M.usize = true
+is_word M.isize = true
+is_word M.raw_pointer = true
+is_word M.non_null = true
+is_word _ = false
+
+abbrev bits : M.Ty → ℕ
+bits (M.int ty) = width ty
+bits M.bool = 1
+bits _ = 32
+
+abbrev signed : M.Ty → Bool
+signed (M.int ty) = is_signed ty
+signed M.isize = true
+signed _ = false
+
+abbrev pub sign_extended : (width n : ℕ) → ℕ
+sign_extended width n = if n < 2 ^ (width - 1) then n else word + n - 2 ^ width
+
+-- A bit pattern in register form.
+abbrev pub in_register : M.Ty → ℕ → ℕ
+in_register ty n =
+    let own = n % 2 ^ bits ty in if signed ty then sign_extended (bits ty) own else own
+
+abbrev source : M.Operand → Source
+source (M.copy x) = var x
+source (M.constant ty n) = num (in_register ty n)
+
+abbrev is_local : ℕ → M.Operand → Bool
+is_local x (M.copy y) = x == y
+is_local _ _ = false
+
+-- Whether the body uses this local other than as the place to load from or store to.
+abbrev in_place : ℕ → M.Place → Bool
+in_place x (M.deref _ _) = false
+in_place x (M.field_of base _ _) = true
+in_place x _ = true
+
+abbrev in_value : ℕ → M.Rvalue → Bool
+in_value x (M.operand a) = is_local x a
+in_value x (M.unary _ _ a) = is_local x a
+in_value x (M.binary _ _ a b) = is_local x a || is_local x b
+in_value x (M.cast _ _ a) = is_local x a
+in_value x (M.truncating_cast _ _ a) = is_local x a
+in_value x (M.load place) = in_place x place
+in_value _ _ = true
+
+abbrev mutual
+  escapes : ℕ → M.Body → Bool
+  escapes _ M.skip = false
+  escapes x (M.seq first rest) = escaping x first || escapes x rest
+
+  escaping : ℕ → M.Statement → Bool
+  escaping x (M.assign _ value) = in_value x value
+  escaping x (M.store place value) = in_place x place || is_local x value
+  escaping x (M.call _ _ arguments) = any (is_local x) arguments
+  escaping x (M.with_storage _ _ body) = escapes x body
+  escaping x (M.cond test left right) = is_local x test || (escapes x left || escapes x right)
+  escaping x (M.switch value arms) = is_local x value || in_arms x arms
+  escaping x (M.block body) = escapes x body
+  escaping x (M.loop body) = escapes x body
+  escaping _ (M.exit _) = false
+  escaping x (M.return value) = is_local x value
+  escaping _ (M.abort _) = false
+  escaping _ M.unreachable = false
+  escaping _ _ = true
+
+  in_arms : ℕ → M.Arms → Bool
+  in_arms x (M.otherwise body) = escapes x body
+  in_arms x (M.arm _ body rest) = escapes x body || in_arms x rest
+
+abbrev less : M.Ty → ℕ
+less ty = if signed ty then 4 else 6
+
+-- A strict operation that is out of range faults in MIR, so its result needs no extension. A left
+-- shift drops bits instead.
+-- Puts a result that may have wrapped in register form.
+abbrev again : M.Ty → ℕ → List Inst
+again ty x = if bits ty == 32 then [] else [ extend (bits ty) (signed ty) x (var x) ]
+
+abbrev binary : M.BinaryOp → M.Ty → (dest : ℕ) → (a b : Source) → Flatten (List Inst)
+binary (M.add M.strict) _ x a b = pure [ alu 0 0 x a b ]
+binary (M.sub M.strict) _ x a b = pure [ alu 32 0 x a b ]
+binary (M.add M.wrapping) ty x a b = pure (alu 0 0 x a b ∷ again ty x)
+binary (M.sub M.wrapping) ty x a b = pure (alu 32 0 x a b ∷ again ty x)
+binary (M.mul M.strict) _ x a b = pure [ alu 1 0 x a b ]
+binary (M.div M.strict) ty x a b = pure [ alu 1 (if signed ty then 4 else 5) x a b ]
+binary (M.rem M.strict) ty x a b = pure [ alu 1 (if signed ty then 6 else 7) x a b ]
+binary (M.shl M.strict) ty x a b =
+    pure (alu 0 1 x a b ∷ again ty x)
+binary (M.shr M.strict) ty x a b = pure [ alu (if signed ty then 32 else 0) 5 x a b ]
+binary M.bit_and _ x a b = pure [ alu 0 7 x a b ]
+binary M.bit_or _ x a b = pure [ alu 0 6 x a b ]
+binary M.bit_xor _ x a b = pure [ alu 0 4 x a b ]
+binary M.eq _ x a b = pure [ compare 0 x a b ]
+binary M.ne _ x a b = pure [ compare 1 x a b ]
+binary M.lt ty x a b = pure [ compare (less ty) x a b ]
+binary M.gt ty x a b = pure [ compare (less ty) x b a ]
+binary M.ge ty x a b = pure [ compare (less ty + 1) x a b ]
+binary M.le ty x a b = pure [ compare (less ty + 1) x b a ]
+binary _ _ _ _ _ = invalid "operator without an optimized form"
+
+abbrev unary : M.UnaryOp → M.Ty → (dest : ℕ) → Source → Flatten (List Inst)
+unary M.neg _ x a = pure [ alu 32 0 x (num 0) a ]
+unary M.not M.bool x a = pure [ alu 0 4 x a (num 1) ]
+unary M.not ty x a =
+    pure (alu 0 4 x a (num (word - 1)) ∷ (if bits ty == 32 || signed ty then []
+        else [ extend (bits ty) false x (var x) ]))
+unary _ _ _ _ = invalid "operator without an optimized form"
+
+-- funct3 of the load, and of the store. A `()` has no bytes.
+abbrev width_of : M.Ty → Option (ℕ × ℕ)
+width_of (M.int M.u8) = some (4, 0)
+width_of (M.int M.i8) = some (0, 0)
+width_of M.bool = some (4, 0)
+width_of (M.int M.u16) = some (5, 1)
+width_of (M.int M.i16) = some (1, 1)
+width_of (M.int M.u32) = some (2, 2)
+width_of (M.int M.i32) = some (2, 2)
+width_of M.usize = some (2, 2)
+width_of M.isize = some (2, 2)
+width_of M.raw_pointer = some (2, 2)
+width_of M.non_null = some (2, 2)
+width_of _ = none
+
+-- The load that reads this many bytes at once.
+abbrev whole : (size : ℕ) → Option ℕ
+whole size = if size == 1 then some 4 else if size == 2 then some 5 else if size == 4 then some 2 else none
+
+abbrev lone_exit : M.Body → Option ℕ
+lone_exit (M.seq (M.exit depth) _) = some depth
+lone_exit _ = none
+
+abbrev is_skip : M.Body → Bool
+is_skip M.skip = true
+is_skip _ = false
+
+abbrev pad : ℕ → ℕ
+pad n = (n + 3) / 4 * 4
+
+-- The slot of a local, and that of the memory it points to.
+abbrev own_slot : ℕ → ℕ
+own_slot x = 2 * x
+
+abbrev memory_slot : ℕ → ℕ
+memory_slot x = 2 * x + 1
+
+-- What a local that `with_storage` binds stands for: a variable, or a slot of the frame.
+abbrev Scope : Type 0
+Scope = List (ℕ × Bool)
+
+mod _ (app : App) (has_devices : Bool) (ctx : Context) (types : List M.Ty) (parameters : ℕ) (hidden : Option ℕ) (fault : ℕ) where
+  abbrev kind : M.Ty → Flatten Concrete
+  kind ty = expect "type is not concrete" (concrete ctx ty)
+
+  abbrev layout : Concrete → Flatten Layout
+  layout ty = do
+    it ← expect "value has no layout" (layout_of ctx.declarations ty)
+    require (it.size < 1024 && it.align < 5) "value is too large or aligned to more than a word"
+    pure it
+
+  abbrev type_of : ℕ → Flatten Concrete
+  type_of x = expect "unknown local" (get_elem? types x) >>= kind
+
+  abbrev scalars : List M.Ty → Flatten Unit
+  scalars tys = require (all is_word tys) "not a scalar of at most 32 bits"
+
+  abbrev the_scalar : Concrete → Flatten M.Ty
+  the_scalar (scalar ty) = scalars [ ty ] >> pure ty
+  the_scalar _ = invalid "expected a scalar"
+
+  -- Whether each byte of a value is a byte of some scalar in it, whatever the value.
+  abbrev is_dense : (fuel : ℕ) → Concrete → Bool
+  is_dense zero _ = false
+  is_dense (suc _) (scalar _) = true
+  is_dense (suc fuel) ty = elim (shape_of ctx.declarations ty) [
+    | none ↦ false
+    | some shape ↦ elim (variants_of ctx.declarations ty) [
+      | some [ members ] ↦
+          shape.tag.size == 0 && (all (is_dense fuel) members && total members == shape.size)
+      | _ ↦ elim ty [ array_of element _ ↦ is_dense fuel element | _ ↦ false ]
+    ]
+  ]
+    where
+      total : List Concrete → ℕ
+      total [] = 0
+      total (own ∷ rest) =
+          (elim (layout_of ctx.declarations own) [ some it ↦ it.size | none ↦ 0 ]) + total rest
+
+  -- Makes a slot. A value with padding is copied whole, so its bytes start as zeros.
+  abbrev reserve : (id : ℕ) → Concrete → Flatten (List Inst)
+  reserve id ty = do
+    it ← layout ty
+    modify λ state. record state { slots = (id, pad it.size) ∷ state.slots }
+    pure (if is_dense 8 ty then [] else map (λ i. store 2 (num 0) (slot id) (4 * i)) (count_from 0 (pad it.size / 4)))
+
+  -- Where a local that is no scalar lies. The caller lends a parameter's memory.
+  abbrev home : ℕ → Base
+  home x = if x < parameters then pointer (var x) else slot (own_slot x)
+
+  abbrev copy_bytes : (from : Base) (start : ℕ) (to : Base) (finish : ℕ) → Layout → Flatten (List Inst)
+  copy_bytes from start to finish it = do
+    code ← expect "unsupported alignment" (whole it.align)
+    try_flat_map (count_from 0 (it.size / it.align)) λ i. do
+      x ← fresh
+      pure [
+        load code x from (start + i * it.align),
+        store (code % 4) (var x) to (finish + i * it.align)
+      ]
+
+  abbrev get_value : (dest : ℕ) → Base → (start : ℕ) → Concrete → Flatten (List Inst)
+  get_value dest from start (scalar M.unit) = pure [ copy dest (num 0) ]
+  get_value dest from start (scalar ty) = do
+    (code, _) ← expect "load of an unsupported type" (width_of ty)
+    pure [ load code dest from start ]
+  get_value dest from start ty = layout ty >>= copy_bytes from start (slot (own_slot dest)) 0
+
+  abbrev put_value : Base → (start : ℕ) → Concrete → M.Operand → Flatten (List Inst)
+  put_value to start (scalar M.unit) _ = pure []
+  put_value to start (scalar ty) a = do
+    (_, code) ← expect "store of an unsupported type" (width_of ty)
+    pure [ store code (source a) to start ]
+  put_value to start ty (M.copy x) = layout ty >>= copy_bytes (home x) 0 to start
+  put_value _ _ _ _ = invalid "expected an aggregate in a local"
+
+  abbrev field : Concrete → (variant index : ℕ) → Flatten (ℕ × Concrete)
+  field ty variant index = do
+    shape ← expect "field has no shape" (shape_of ctx.declarations ty)
+    fields ← expect "unknown variant" (get_elem? shape.variants variant)
+    item ← expect "field index out of bounds" (get_elem? fields index)
+    variants ← expect "type has no variants" (variants_of ctx.declarations ty)
+    members ← expect "unknown variant type" (get_elem? variants variant)
+    own ← expect "unknown field type" (get_elem? members index)
+    pure (item.offset, own)
+
+  -- `count` elements further on.
+  abbrev step : Base → (start size : ℕ) → (count : Source) → Flatten (List Inst × Base × ℕ)
+  step base start size count = do
+    x ← fresh
+    y ← fresh
+    z ← fresh
+    pure
+      ([
+        (elim base [ slot id ↦ address x id start | pointer a ↦ alu 0 0 x a (num start) ]),
+        alu 1 0 y count (num size),
+        alu 0 0 z (var x) (var y)
+      ], pointer (var z), 0)
+
+  abbrev in_scope : Scope → M.Operand → Option (ℕ × Bool)
+  in_scope scope (M.copy x) = find (λ (y, _). x == y) scope
+  in_scope _ _ = none
+
+  abbrev place : Scope → M.Place → Flatten (List Inst × (Base × ℕ) × Concrete)
+  place scope (M.deref a ty) = do
+    own ← kind ty
+    elim (in_scope scope a) [
+      | some (x, false) ↦ pure ([], (slot (memory_slot x), 0), own)
+      | some (_, true) ↦ invalid "a variable has no parts"
+      | none ↦ pure ([], (pointer (source a), 0), own)
+    ]
+  place scope (M.field_of base variant index) = do
+    (code, (from, start), ty) ← place scope base
+    (offset, own) ← field ty variant index
+    pure (code, (from, start + offset), own)
+  place scope (M.element_of base index) = do
+    (code, (from, start), ty) ← place scope base
+    elim ty [
+      | array_of element count ↦ do
+        it ← layout element
+        (more, at_element, offset) ← step from start it.size (source index)
+        pure (code ++ (branch 7 (source index) (num count) fault ∷ more), (at_element, offset), element)
+      | _ ↦ invalid "indexing requires an array"
+    ]
+  place scope (M.further base count) = do
+    (code, (from, start), ty) ← place scope base
+    it ← layout ty
+    (more, further, offset) ← step from start it.size (source count)
+    pure (code ++ more, (further, offset), ty)
+  place _ (M.unaligned _) = invalid "unaligned place"
+
+  -- A place that is a variable of its own.
+  abbrev as_variable : Scope → M.Place → Option ℕ
+  as_variable scope (M.deref a _) = elim (in_scope scope a) [ some (x, true) ↦ some x | _ ↦ none ]
+  as_variable _ _ = none
+
+  -- The number of the variant whose value is at this address.
+  abbrev variant : (dest : ℕ) → Base → (start : ℕ) → Concrete → Flatten (List Inst)
+  variant dest from start ty = do
+    shape ← expect "enum has no shape" (shape_of ctx.declarations ty)
+    if shape.tag.size == 0 then pure [ copy dest (num 0) ] else do
+      code ← expect "unsupported tag" (whole shape.tag.size)
+      tag ← fresh
+      let first = load code tag from (start + shape.tag.start)
+      if is_plain shape then pure [ first, copy dest (var tag) ] else do
+        end ← label
+        pure
+          (first ∷ flat (λ (i, own). elim own [
+            | some n ↦ [ copy dest (num i), branch 0 (var tag) (num n) end ]
+            | none ↦ []
+          ]) (numbered shape.tags)
+            ++ (elim shape.untagged [ some i ↦ [ copy dest (num i) ] | none ↦ [ goto fault ] ])
+            ++ [ at end ])
+    where
+      is_plain : Shape → Bool
+      is_plain shape =
+          is_empty' shape.untagged && all (λ (i, own). elim own [ some n ↦ i == n | none ↦ false ])
+            (numbered shape.tags)
+        where
+          is_empty' : Option ℕ → Bool
+          is_empty' none = true
+          is_empty' (some _) = false
+
+      flat : {A : Type 0} → (A → List Inst) → List A → List Inst
+      flat f [] = []
+      flat f (a ∷ rest) = f a ++ flat f rest
+
+  abbrev construct : (dest : ℕ) → Concrete → (variant : ℕ) → List M.Operand → Flatten (List Inst)
+  construct dest ty variant values = do
+    shape ← expect "constructed value has no shape" (shape_of ctx.declarations ty)
+    fields ← try_flat_map (numbered values) λ (i, a). do
+      (offset, own) ← field ty variant i
+      put_value (slot (own_slot dest)) offset own a
+    elim (tag_of_variant shape variant) [
+      | some n ↦ do
+        code ← expect "unsupported tag" (whole shape.tag.size)
+        pure (fields ++ [ store (code % 4) (num n) (slot (own_slot dest)) shape.tag.start ])
+      | none ↦ do
+        require (is_number variant shape.untagged) "enum has no representation for this variant"
+        pure fields
+    ]
+
+  abbrev assign : Scope → (dest : ℕ) → M.Rvalue → Flatten (List Inst)
+  assign _ x (M.operand (M.copy y)) = do
+    ty ← type_of y
+    elim ty [
+      | scalar _ ↦ pure [ copy x (var y) ]
+      | own ↦ layout own >>= copy_bytes (home y) 0 (slot (own_slot x)) 0
+    ]
+  assign _ x (M.operand a) = pure [ copy x (source a) ]
+  assign _ x (M.unary op ty a) = do own ← kind ty >>= the_scalar; unary op own x (source a)
+  assign _ x (M.binary op ty a b) = do own ← kind ty >>= the_scalar; binary op own x (source a) (source b)
+  -- A cast faults unless both types hold the number, and then its register form is the same.
+  assign _ x (M.cast from to a) = scalars [ from, to ] >> pure [ copy x (source a) ]
+  assign _ x (M.truncating_cast from to a) = do
+    scalars [ from, to ]
+    pure [ extend (bits to) (signed to) x (source a) ]
+  assign scope x (M.load from) = elim (as_variable scope from) [
+    | some y ↦ pure [ copy x (var y) ]
+    | none ↦ do
+      (code, (base, start), ty) ← place scope from
+      more ← get_value x base start ty
+      pure (code ++ more)
+  ]
+  assign scope x (M.address_of from) = do
+    (code, (base, start), _) ← place scope from
+    pure (code ++ [ (elim base [ slot id ↦ address x id start | pointer a ↦ alu 0 0 x a (num start) ]) ])
+  assign scope x (M.variant_at from) = do
+    (code, (base, start), ty) ← place scope from
+    more ← variant x base start ty
+    pure (code ++ more)
+  assign _ x (M.variant_of (M.copy y)) = type_of y >>= variant x (home y) 0
+  assign _ x (M.extract (M.copy y) index member) = do
+    ty ← type_of y
+    (start, own) ← field ty index member
+    get_value x (home y) start own
+  assign _ x (M.construct ty index values) = kind ty >>= λ own. construct x own index values
+  assign _ x (M.intrinsic (M.repeat ty) [ a ]) = do
+    own ← kind ty
+    elim own [
+      | array_of element count ↦ do
+        it ← layout element
+        require (count < 65) "too many elements to repeat a value"
+        try_flat_map (count_from 0 count) λ i. put_value (slot (own_slot x)) (i * it.size) element a
+      | _ ↦ invalid "repetition requires an array"
+    ]
+  assign _ x (M.size_of ty) = do it ← kind ty >>= layout; pure [ copy x (num it.size) ]
+  assign _ x (M.align_of ty) = do it ← kind ty >>= layout; pure [ copy x (num it.align) ]
+  assign _ _ _ = invalid "value without an optimized form"
+
+  abbrev argument : M.Operand → Flatten (List Inst × Source)
+  argument (M.copy x) = do
+    ty ← type_of x
+    elim ty [
+      | scalar _ ↦ pure ([], var x)
+      | _ ↦ elim (home x) [
+        | pointer a ↦ pure ([], a)
+        | slot id ↦ do y ← fresh; pure ([ address y id 0 ], var y)
+      ]
+    ]
+  argument a = pure ([], source a)
+
+  abbrev call_with : (dest function : ℕ) → List M.Operand → Flatten (List Inst)
+  call_with dest id operands = do
+    arguments ← try_map operands argument
+    let code = RattleReference.Prelude.flat_map (λ (own, _). own) arguments
+    let sources = map (λ (_, a). a) arguments
+    result ← type_of dest
+    elim result [
+      | scalar _ ↦ do
+        require (length sources < 9) "more than eight arguments"
+        pure (code ++ [ call dest id sources ])
+      | _ ↦ do
+        require (length sources < 8) "more than eight arguments"
+        to ← fresh
+        unused ← fresh
+        pure (code ++ [ address to (own_slot dest) 0, call unused id (var to ∷ sources) ])
+    ]
+
+  -- Functions of these names stand for one instruction in a library for bare hardware. Their bodies are what
+  -- MIR runs in their place, so no theorem says what a device does.
+  abbrev primitive : (dest id : ℕ) → List M.Operand → Option (List Inst)
+  primitive dest id [] = only_if (has_devices && spells "fence" (app.name id)) [ fence, copy dest (num 0) ]
+  primitive dest id [ a ] =
+      if not has_devices then none
+      else if spells "load32" (app.name id) then some [ read_device dest (pointer (source a)) 0 ]
+      else if spells "read_csr" (app.name id) then some [ read_csr dest (source a) ]
+      else none
+  primitive dest id [ a, b ] =
+      if not has_devices then none
+      else if spells "store32" (app.name id) then some [ write_device (source b) (pointer (source a)) 0, copy dest (num 0) ]
+      else if spells "write_csr" (app.name id) then some [ write_csr (source a) (source b), copy dest (num 0) ]
+      else none
+  primitive _ _ _ = none
+
+  -- Memory of the type `!`, around an early exit, has no layout and holds nothing.
+  abbrev storage : (x : ℕ) → M.Ty → M.Body → Flatten (List Inst × Bool)
+  storage x ty inner = elim (concrete ctx ty) [
+    | some (scalar own) ↦
+        if is_word own && not (escapes x inner) then pure ([], true) else in_frame (scalar own)
+    | some own ↦ if is_empty_type own then pure ([], true) else in_frame own
+    | none ↦ require (not (escapes x inner)) "memory of an unknown type" >> pure ([], true)
+  ]
+    where
+      is_empty_type : Concrete → Bool
+      is_empty_type own = elim (layout_of ctx.declarations own) [ some _ ↦ false | none ↦ not (escapes x inner) ]
+
+      in_frame : Concrete → Flatten (List Inst × Bool)
+      in_frame own = do
+        code ← reserve (memory_slot x) own
+        pure (code ++ [ address x (memory_slot x) 0 ], false)
+
+  abbrev mutual
+    statement : (scope : Scope) (exits : List ℕ) → M.Statement → Flatten (List Inst)
+    statement scope _ (M.assign x from) = assign scope x from
+    statement scope _ (M.store to a) = elim (as_variable scope to) [
+      | some x ↦ pure [ copy x (source a) ]
+      | none ↦ do
+        (code, (base, start), ty) ← place scope to
+        more ← put_value base start ty a
+        pure (code ++ more)
+    ]
+    statement _ _ (M.call x (M.function id []) arguments) = elim (primitive x id arguments) [
+      | some code ↦ pure code
+      | none ↦ call_with x id arguments
+    ]
+    statement scope exits (M.with_storage x ty inner) = do
+      (code, is_variable) ← storage x ty inner
+      rest ← body ((x, is_variable) ∷ scope) exits inner
+      pure (code ++ rest)
+    statement scope exits (M.cond test on_true on_false) = elim (lone_exit on_false) [
+      | some depth ↦ do
+        target ← expect "invalid MIR exit" (get_elem? exits depth)
+        rest ← body scope exits on_true
+        pure (branch 0 (source test) (num 0) target ∷ rest)
+      | none ↦ elim (lone_exit on_true) [
+        | some depth ↦ do
+          target ← expect "invalid MIR exit" (get_elem? exits depth)
+          rest ← body scope exits on_false
+          pure (branch 1 (source test) (num 0) target ∷ rest)
+        | none ↦ do
+          other ← label
+          end ← label
+          left ← body scope exits on_true
+          right ← body scope exits on_false
+          pure
+            (if is_skip on_false then branch 0 (source test) (num 0) end ∷ left ++ [ at end ]
+              else branch 0 (source test) (num 0) other ∷ left ++ [ goto end, at other ] ++ right ++ [ at end ])
+      ]
+    ]
+    statement scope exits (M.switch a cases) = do
+      own ← elim a [ M.copy x ↦ type_of x | M.constant ty _ ↦ kind ty ]
+      ty ← the_scalar own
+      arms scope exits ty (source a) cases
+    statement scope exits (M.block inner) = do
+      after ← label
+      code ← body scope (after ∷ exits) inner
+      pure (code ++ [ at after ])
+    statement scope exits (M.loop inner) = do
+      before ← label
+      code ← body scope (before ∷ exits) inner
+      pure (at before ∷ code ++ [ goto before ])
+    statement _ exits (M.exit depth) = do
+      target ← expect "invalid MIR exit" (get_elem? exits depth)
+      pure [ goto target ]
+    statement _ _ (M.return a) = elim hidden [
+      | none ↦ pure [ return (source a) ]
+      | some to ↦ elim a [
+        | M.copy x ↦ do
+          ty ← type_of x
+          code ← put_value (pointer (var to)) 0 ty (M.copy x)
+          pure (code ++ [ return (var to) ])
+        | _ ↦ invalid "expected an aggregate in a local"
+      ]
+    ]
+    statement _ _ M.unreachable = pure [ goto fault ]
+    statement _ _ (M.abort _) = pure [ goto fault ]
+    statement _ _ _ = invalid "statement without an optimized form"
+
+    body : (scope : Scope) (exits : List ℕ) → M.Body → Flatten (List Inst)
+    body _ _ M.skip = pure []
+    body scope exits (M.seq first rest) = elim first [
+      | M.exit _ ↦ statement scope exits first
+      | M.return _ ↦ statement scope exits first
+      | M.abort _ ↦ statement scope exits first
+      | M.unreachable ↦ statement scope exits first
+      | _ ↦ do
+        own ← statement scope exits first
+        others ← body scope exits rest
+        pure (own ++ others)
+    ]
+
+    arms : (scope : Scope) (exits : List ℕ) → M.Ty → Source → M.Arms → Flatten (List Inst)
+    arms scope exits _ _ (M.otherwise fallback) = body scope exits fallback
+    arms scope exits ty a (M.arm keys selected rest) = do
+      here ← label
+      end ← label
+      others ← arms scope exits ty a rest
+      own ← body scope exits selected
+      pure
+        (map (λ key. branch 0 a (num (in_register ty key)) here) keys
+          ++ others ++ [ goto end, at here ] ++ own ++ [ at end ])
+
+abbrev mutual
+  assigned : ℕ → M.Body → Bool
+  assigned _ M.skip = false
+  assigned x (M.seq first rest) = sets x first || assigned x rest
+
+  sets : ℕ → M.Statement → Bool
+  sets x (M.assign y _) = x == y
+  sets x (M.call y _ _) = x == y
+  sets x (M.with_storage _ _ inner) = assigned x inner
+  sets x (M.block inner) = assigned x inner
+  sets x (M.loop inner) = assigned x inner
+  sets x (M.cond _ left right) = assigned x left || assigned x right
+  sets x (M.switch _ arms) = in_some_arm x arms
+  sets _ _ = false
+
+  in_some_arm : ℕ → M.Arms → Bool
+  in_some_arm x (M.otherwise inner) = assigned x inner
+  in_some_arm x (M.arm _ inner rest) = assigned x inner || in_some_arm x rest
+
+pub record Flat : Type 0 where
+  pub code : List Inst
+  pub parameters : List (ℕ × ℕ)  -- the variables that arrive in a0, a1 and so on, each with its width
+  pub slots : List (ℕ × ℕ)
+  pub labels : ℕ  -- the next free one
+
+abbrev pub flatten : App → (has_devices : Bool) → (labels : ℕ) → M.Function → RattleReference.Prelude.Result Flat
+flatten app has_devices labels f = do
+  ctx ← expect "function has no concrete context" (context_of app.program.declarations f [])
+  let types = M.local_types f
+  let count = length f.parameters
+  let first = length types
+  let is_aggregate = λ (ty : M.Ty). holds_no_scalar (concrete ctx ty)
+  let returns = is_aggregate f.result
+  let hidden = if returns then some first else none
+  require (length f.parameters < (if returns then 8 else 9)) "more than eight parameters"
+  require (all (λ (x, ty). not (is_aggregate ty && assigned x f.body)) (numbered f.parameters))
+      "an aggregate parameter is assigned"
+  require (all (λ ty. is_aggregate ty || is_word ty) f.parameters) "a parameter wider than a word"
+  let start : State = record { label = labels + 2; variable = suc first; slots = [] }
+  (code, state) ← RattleReference.Prelude.starting_from start (do
+    own ← try_flat_map (numbered types) λ (x, ty). elim (concrete ctx ty) [
+      | some (scalar _) ↦ pure []
+      | some it ↦
+          if x < count || is_none (layout_of app.program.declarations it) then pure []
+              else reserve app has_devices ctx types count hidden labels (2 * x) it
+      | none ↦ pure []
+    ]
+    rest ← body app has_devices ctx types count hidden labels [] [] f.body
+    pure (own ++ rest))
+  let arrived = map (λ (x, ty). (x, if signed ty || is_aggregate ty then 32 else bits ty)) (numbered f.parameters)
+  pure (record {
+    code = code ++ [ at labels, trap ];
+    parameters = if returns then (first, 32) ∷ arrived else arrived;
+    slots = state.slots;
+    labels = state.label;
+  })
+  where
+    holds_no_scalar : Option Concrete → Bool
+    holds_no_scalar (some (scalar _)) = false
+    holds_no_scalar _ = true
+
+    is_none : {A : Type 0} → Option A → Bool
+    is_none none = true
+    is_none (some _) = false

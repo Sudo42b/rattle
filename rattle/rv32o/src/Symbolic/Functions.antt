@@ -1,0 +1,144 @@
+-- What a function's code does when it is called, for all arguments and all values in the registers that it has to
+-- keep. The return address and the stack pointer are fixed numbers.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from RattleRV32.Assembler use stack_top
+use RattleRV32.Machine as Machine
+from RattleRV32.Machine use Initial, register
+from RattleRV32.Route use Cursor, walk
+from RattleRV32O.Symbolic.Paths use Place, cursor, follow, follows
+from RattleRV32O.Symbolic.Rules use Facts, Given
+from RattleRV32O.Symbolic.States use Agrees, State, real, reg, reg_real
+from RattleRV32O.Symbolic.Terms use Inputs, Term, eval, input, lit, same, same_sound
+from RattleDenotation.Operations use call as call_of
+from RattleIntegers.Integer use pos
+use RattleLanguage.Syntax as M
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value, bool, int
+from RattleMachine.Machine use MayEnd, returned
+from RattleRV32.Frontend use App
+from RattleRV32.Word use bit
+from RattleReference.Prelude use Outcome, accepted, refused
+from RattleReference.Tries use Trie, change, empty
+use native.List
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from RattleRV32O.Symbolic.Terms use both
+
+abbrev put : Trie Term → ℕ → Term → Trie Term
+put regs r t = change (λ _. [ t ]) regs r
+
+-- Arguments are inputs 1 to 8, and a register that a function keeps is the input 32 above its number.
+abbrev arguments : (count : ℕ) → Trie Term → Trie Term
+arguments zero regs = regs
+arguments (suc i) regs = arguments i (put regs (10 + i) (input (suc i)))
+
+abbrev kept : List ℕ
+kept = [ 8, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27 ]
+
+abbrev with_kept : List ℕ → Trie Term → Trie Term
+with_kept [] regs = regs
+with_kept (r ∷ rest) regs = put (with_kept rest regs) r (input (32 + r))
+
+abbrev pub call : (pc back count : ℕ) → Place
+call pc back count = record {
+  state = record {
+    pc = pc;
+    regs = with_kept kept (arguments count (put (put empty 1 (lit back)) 2 (lit stack_top)));
+    stack = empty;
+    partial = empty;
+  };
+  count = 0;
+  peak = 0;
+}
+
+abbrev Keeps : Inputs → List ℕ → Machine.State → Type 0
+Keeps _ [] _ = Unit {0}
+Keeps env (r ∷ rest) t = (register t r ≡ some (eval env (input (32 + r)))) × Keeps env rest t
+
+-- From the call to the return: the result is in a0, and the stack pointer and the kept registers are as before.
+abbrev pub Returns : List ℕ → Inputs → Initial → (pc back count steps result : ℕ) → Type 0
+Returns image env initial pc back count steps result =
+    (c : Cursor)
+    × (walk image steps (record {
+      state = real env initial (call pc back count).state; count = 0; peak = 0;
+    })
+      ≡ some c)
+    × (c.state.pc ≡ back)
+    × (register c.state 10 ≡ some result)
+    × (register c.state 2 ≡ some stack_top)
+    × Keeps env kept c.state
+
+abbrev holds_term : State → ℕ → Term → Bool
+holds_term s r t = go (reg s r)
+  where
+    go : Option Term → Bool
+    go none = false
+    go (some own) = same own t
+
+abbrev pub keeps : List ℕ → State → Bool
+keeps [] _ = true
+keeps (r ∷ rest) s = holds_term s r (input (32 + r)) && keeps rest s
+
+mod _ (env : Inputs) (initial : Initial) where
+  held : (s : State) (r : ℕ) (t : Term) → holds_term s r t ≡ true → register (real env initial s) r ≡ some (eval env t)
+  held s r t h = go (reg s r) refl h
+    where
+      go : (it : Option Term) → reg s r ≡ it
+          → (elim it as (λ _. Bool) [ none ↦ false | some own ↦ same own t ]) ≡ true
+          → register (real env initial s) r ≡ some (eval env t)
+      go none _ bad = absurd (false≢true bad)
+      go (some own) is ok = reg_real env initial s r own is ∙ ap (λ u. some (eval env u)) (same_sound own t ok)
+
+  all_held : (rs : List ℕ) (s : State) → keeps rs s ≡ true → Keeps env rs (real env initial s)
+  all_held [] s _ = tt
+  all_held (r ∷ rest) s h =
+      let (one, more) = both {b = keeps rest s} h in (held s r (input (32 + r)) one, all_held rest s more)
+
+pub returns : (image : List ℕ) (agrees : Agrees image) (env : Inputs) (initial : Initial)
+    (supplied : initial.input ≡ some (env 0)) (facts : Facts) (given : Given env facts)
+    (pc back count steps : ℕ) (q : Place) (result : Term) (answer : ℕ)
+    → follow image facts steps (call pc back count) ≡ some q
+    → q.state.pc ≡ back
+    → reg q.state 10 ≡ some result
+    → eval env result ≡ answer
+    → holds_term q.state 2 (lit stack_top) ≡ true
+    → keeps kept q.state ≡ true
+    → Returns image env initial pc back count steps answer
+returns image agrees env initial supplied facts given pc back count steps q result answer went home found is top saved =
+    (cursor image agrees env initial supplied facts given q,
+      follows image agrees env initial supplied facts given steps (call pc back count) q went,
+      home,
+      reg_real env initial q.state 10 result found ∙ ap some is,
+      held env initial q.state 2 (lit stack_top) top,
+      all_held env initial kept q.state saved)
+
+-- ---- What MIR says of the same call
+
+-- The number that a register has for a value.
+abbrev pub Stands : Value → ℕ → Type 0
+Stands (int M.u32 z) n = z ≡ pos n
+Stands (int M.u8 z) n = z ≡ pos n
+Stands (bool b) n = bit b ≡ n
+Stands _ _ = ⊥
+
+-- MIR may return this value from the function with this id, with no effect outside.
+abbrev pub Allows : Outcome (App × Unit) → (id : ℕ) → List Value → Concrete → Value → Type 0
+Allows (refused _) _ _ _ _ = ⊥
+Allows (accepted (app, _)) id args ty v =
+    MayEnd app.program (call_of (record { id = id; generic_args = [] }) args ty) (returned v) []
+
+-- The code gives what MIR may give, within a number of instructions.
+abbrev pub Correct : Outcome (App × Unit) → List ℕ → (id pc back most : ℕ) → List Value → Concrete → Inputs → Initial → Type 0
+Correct loaded image id pc back most args ty env initial =
+    (v : Value) × (steps : ℕ) × (result : ℕ)
+    × Allows loaded id args ty v
+    × Stands v result
+    × (steps ≤ most)
+    × Returns image env initial pc back (native.List.length args) steps result
+
+pub either : {A : Type 0} (b : Bool) → (b ≡ true → A) → (b ≡ false → A) → A
+either true yes_case _ = yes_case refl
+either false _ no_case = no_case refl

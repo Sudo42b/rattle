@@ -1,0 +1,173 @@
+-- The numbers of a MIR derivation as terms: each lemma has the value of an operation, in the words of `Calc`.
+from Prim.Native.Nat use bit_and, bit_or, bit_xor, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleRV32.Machine use modulus, reduce
+from RattleRV32.Word use bit
+from RattleRV32O.Symbolic.Rules use Facts, Given, below, equal, holds, make, make_same
+from RattleRV32O.Symbolic.Terms use
+    Inputs, Op, Term, add, conj, disj, eval, lit, mul, shl, shr, small, sub, unsigned_quotient,
+    unsigned_remainder, xor
+from native.Bits use bit_and-le_left, bit_and-two-pow-sub-one, bit_not_of_lt, bit_or-lt-two-pow, bit_xor-eq-zero_iff, bit_xor-lt-two-pow, bit_xor-two-pow-sub-one
+from native.Bool use eqb, eqb-eq-true_iff, leb, ltb
+from native.Nat use div-le_self, mod-eq_of_lt, mod-le, mod-lt, one-le-pow, pow-le-pow_right
+from std.Bool use Bool, cond, false, not, true
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+power : (w : ℕ) → w ≤ 32 → 2 ^ w ≤ 2 ^ 32
+power w le = pow-le-pow_right omega le
+
+complement : (m : ℕ) → m < modulus → reduce (bit_xor m (modulus - 1)) ≡ modulus - 1 - m
+complement m h =
+    ap reduce (ap (λ k. bit_xor k (modulus - 1)) (sym (mod-eq_of_lt h)) ∙ bit_xor-two-pow-sub-one 32 m ∙ bit_not_of_lt 32 m h)
+    ∙ mod-eq_of_lt omega
+
+not_below : (m n : ℕ) → leb n m ≡ not (ltb m n)
+not_below m n = grind
+
+swap : (a b r : Bool) → b ≡ not a → b ≡ r → a ≡ not r
+swap true b r h k = sym (ap not (sym k ∙ h))
+swap false b r h k = sym (ap not (sym k ∙ h))
+
+flag : (c : Bool) → reduce (cond c 1 0) ≡ bit c
+flag true = refl
+flag false = refl
+
+nonzero : (n : ℕ) → 0 < n → eqb n 0 ≡ false
+nonzero n h = grind
+
+agree : (m n : ℕ) → ltb (bit_xor m n) 1 ≡ eqb m n
+agree m n = grind ((bit_xor-eq-zero_iff m n).0, (bit_xor-eq-zero_iff m n).1)
+
+differ : (m n : ℕ) → ltb 0 (bit_xor m n) ≡ not (eqb m n)
+differ m n = grind ((bit_xor-eq-zero_iff m n).0, (bit_xor-eq-zero_iff m n).1)
+
+pub equals : {m n : ℕ} → m ≡ n → eqb m n ≡ true
+equals {m} {n} h = (eqb-eq-true_iff m n).1 h
+
+mod _ (env : Inputs) (facts : Facts) (given : Given env facts) where
+  abbrev pub Is : Term → ℕ → Type 0
+  Is t n = eval env t ≡ n
+
+  mod _ {a b : Term} {m n : ℕ} (ha : Is a m) (hb : Is b n) where
+    m_small : m < modulus
+    m_small = rw (sym ha) (small env a)
+
+    n_small : n < modulus
+    n_small = rw (sym hb) (small env b)
+
+    made : (o : Op) (v : ℕ) → reduce (RattleRV32O.Symbolic.Terms.result o m n) ≡ v → Is (make facts o a b) v
+    made o v h = make_same env facts given o a b ∙ rw (ha, hb) h
+
+    pub plus : m + n < modulus → Is (make facts add a b) (m + n)
+    plus h = made add (m + n) (mod-eq_of_lt h)
+
+    pub minus : n ≤ m → Is (make facts sub a b) (m - n)
+    minus h = made sub (m - n) (difference m n h m_small)
+      where
+        difference : (m n : ℕ) → n ≤ m → m < modulus → reduce (modulus + m - n) ≡ m - n
+        difference m n h k = omega
+
+    pub times : m * n < modulus → Is (make facts mul a b) (m * n)
+    times h = made mul (m * n) (mod-eq_of_lt h)
+
+    pub mask : Is (make facts conj a b) (bit_and m n)
+    mask = made conj _ (mod-eq_of_lt (omega (bit_and-le_left m n, m_small)))
+
+    pub combine : Is (make facts disj a b) (bit_or m n)
+    combine = made disj _ (mod-eq_of_lt (bit_or-lt-two-pow 32 m n m_small n_small))
+
+    pub toggle : Is (make facts xor a b) (bit_xor m n)
+    toggle = made xor _ (mod-eq_of_lt (bit_xor-lt-two-pow 32 m n m_small n_small))
+
+    pub left : n < 32 → Is (make facts shl a b) (m * 2 ^ n % modulus)
+    left h = made shl _ (ap (λ k. m * 2 ^ k % modulus) (mod-eq_of_lt h))
+
+    pub right : n < 32 → Is (make facts shr a b) (m / 2 ^ n)
+    right h = made shr _ (ap (λ k. m / 2 ^ k % modulus) (mod-eq_of_lt h) ∙ mod-eq_of_lt (omega (div-le_self m (2 ^ n), m_small)))
+
+    pub divide : 0 < n → Is (make facts unsigned_quotient a b) (m / n)
+    divide h =
+        made unsigned_quotient _ (rw (nonzero n h) (mod-eq_of_lt (omega (div-le_self m n, m_small))))
+
+    pub remainder : 0 < n → Is (make facts unsigned_remainder a b) (m % n)
+    remainder h =
+        made unsigned_remainder _ (rw (nonzero n h) (mod-eq_of_lt (omega (mod-lt m {m = n} h, n_small))))
+
+    pub lt : Is (make facts Op.below a b) (bit (ltb m n))
+    lt = made Op.below _ (flag (ltb m n))
+
+    pub ne : Is (make facts Op.below (lit 0) (make facts xor a b)) (bit (not (eqb m n)))
+    ne =
+        make_same env facts given Op.below (lit 0) (make facts xor a b)
+        ∙ rw toggle (ap (λ c. reduce (cond c 1 0)) (differ m n) ∙ flag (not (eqb m n)))
+
+    pub eq : Is (make facts Op.below (make facts xor a b) (lit 1)) (bit (eqb m n))
+    eq =
+        make_same env facts given Op.below (make facts xor a b) (lit 1)
+        ∙ rw toggle (ap (λ c. reduce (cond c 1 0)) (agree m n) ∙ flag (eqb m n))
+
+  -- The low bits: `n` is all ones.
+  pub low : {a : Term} {m : ℕ} (w : ℕ) → w ≤ 32 → Is a m → Is (make facts conj a (lit (2 ^ w - 1))) (m % 2 ^ w)
+  low {a} {m} w le h =
+      let short : m < modulus = rw (sym h) (small env a) in
+      let small_mask : 2 ^ w - 1 < modulus = omega (power w le, one-le-pow w 2 omega) in
+      make_same env facts given conj a (lit (2 ^ w - 1))
+      ∙ rw (h, mod-eq_of_lt small_mask, bit_and-two-pow-sub-one w m)
+          (mod-eq_of_lt (omega (mod-le m (2 ^ w), short)))
+
+  pub opposite : {a : Term} (c : Bool) → Is a (bit c) → Is (make facts xor a (lit 1)) (bit (not c))
+  opposite {a} c h = make_same env facts given xor a (lit 1) ∙ rw h (go c)
+    where
+      go : (c : Bool) → reduce (bit_xor (bit c) 1) ≡ bit (not c)
+      go true = refl
+      go false = refl
+
+  pub flipped : {a : Term} {m : ℕ} → Is a m → Is (make facts xor a (lit (modulus - 1))) (modulus - 1 - m)
+  flipped {a} {m} h =
+      let short : m < modulus = rw (sym h) (small env a) in
+      make_same env facts given xor a (lit (modulus - 1)) ∙ rw h (complement m short)
+
+  pub flipped_byte : {a : Term} {m : ℕ} → m < 256 → Is a m
+      → Is (make facts conj (make facts xor a (lit (modulus - 1))) (lit 255)) (255 - m)
+  flipped_byte {a} {m} short h = low 8 omega (flipped h) ∙ omega
+
+  pub flipped_half : {a : Term} {m : ℕ} → m < 65536 → Is a m
+      → Is (make facts conj (make facts xor a (lit (modulus - 1))) (lit 65535)) (65535 - m)
+  flipped_half {a} {m} short h = low 16 omega (flipped h) ∙ omega
+
+  -- A shift that keeps the low bits.
+  pub left_byte : {a b : Term} {m n : ℕ} → n < 32 → Is a m → Is b n
+      → Is (make facts conj (make facts shl a b) (lit 255)) (m * 2 ^ n % 256)
+  left_byte short ha hb = low 8 omega (left ha hb short) ∙ omega
+
+  pub left_half : {a b : Term} {m n : ℕ} → n < 32 → Is a m → Is b n
+      → Is (make facts conj (make facts shl a b) (lit 65535)) (m * 2 ^ n % 65536)
+  left_half short ha hb = low 16 omega (left ha hb short) ∙ omega
+
+  mod _ {a b : Term} {m n : ℕ} (ha : Is a m) (hb : Is b n) where
+    pub gt : Is (make facts Op.below b a) (bit (ltb n m))
+    gt = lt hb ha
+
+    pub le : Is (make facts xor (make facts Op.below b a) (lit 1)) (bit (leb m n))
+    le = opposite (ltb n m) gt ∙ ap bit (sym (not_below n m))
+
+    pub ge : Is (make facts xor (make facts Op.below a b) (lit 1)) (bit (leb n m))
+    ge = opposite (ltb m n) (lt ha hb) ∙ ap bit (sym (not_below m n))
+
+    -- What a guard says, as a hypothesis for the machine.
+    pub given_lt : (r : Bool) → ltb m n ≡ r → holds env (below a b) ≡ r
+    given_lt r h = rw (ha, hb) h
+
+    pub given_gt : (r : Bool) → ltb n m ≡ r → holds env (below b a) ≡ r
+    given_gt r h = rw (ha, hb) h
+
+    pub given_le : (r : Bool) → leb m n ≡ r → holds env (below b a) ≡ not r
+    given_le r h = rw (ha, hb) (swap (ltb n m) (leb m n) r (not_below n m) h)
+
+    pub given_ge : (r : Bool) → leb n m ≡ r → holds env (below a b) ≡ not r
+    given_ge r h = rw (ha, hb) (swap (ltb m n) (leb n m) r (not_below m n) h)
+
+    pub given_eq : (r : Bool) → eqb m n ≡ r → holds env (equal a b) ≡ r
+    given_eq r h = rw (ha, hb) h
+
+    pub given_ne : (r : Bool) → not (eqb m n) ≡ r → holds env (equal a b) ≡ not r
+    given_ne r h = rw (ha, hb) (swap (eqb m n) (not (eqb m n)) r refl h)

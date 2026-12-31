@@ -1,0 +1,106 @@
+-- The optimizing generator, with the plain one for each function that it does not take.
+from RattleRV32.Assembler use
+    Build, Image, assemble, base, emit, function_label, label, lookup, mark, resolve
+from RattleRV32.Codegen use boot_with
+from RattleRV32.Emitter use ops
+from RattleRV32.Encode use addi
+from RattleEmbedded.Codegen ops use one
+from RattleRV32.Frontend use App
+use RattleLanguage.Syntax as M
+from RattleRV32O.Emit use Ready, function, ready
+from RattleRV32O.Flat use call, flatten
+from RattleRV32O.Passes use optimize, without_multiplier
+from RattleReference.Prelude use
+    Bool, List, Option, Result, Text, [], any, attempt, distinct, expect, false, find, flat_map, for_each, get,
+    if◌then◌else◌, length, lift, map, modify, none, pure, reverse, same_text, some, starting_from, suc,
+    true, try_flat_map, try_map, zero, ℕ, ◌++◌, ◌-◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌∷◌
+
+abbrev Function : Type 0
+Function = ℕ × M.Function × Option Ready
+
+abbrev compiled : App → (is_library : Bool) → M.Function → Build Ready
+compiled app is_library f = do
+  image ← get
+  it ← lift (flatten app is_library image.fresh f)
+  modify λ state. record state { fresh = it.labels }
+  let code = optimize it.parameters it.code
+  final ← if is_library then expect "the core has no multiplier" (without_multiplier code) else pure code
+  ready (map (λ (x, _). x) it.parameters) it.slots final
+
+abbrev prepare : App → Build (List Function)
+prepare app = try_map app.code λ (id, f). do
+  own ← attempt (compiled app false f)
+  pure (id, f, own)
+
+abbrev calls_entry : App → Function → Bool
+calls_entry app (_, _, some it) = any (λ (i, _). elim i [ call _ id _ ↦ id == app.entry | _ ↦ false ]) it.code
+calls_entry _ (_, _, none) = Bool.true
+
+-- The boot code keeps nothing in the saved registers, so `main` need not restore them for it.
+abbrev relieve : App → List Function → List Function
+relieve app functions =
+    if any (calls_entry app) functions then functions
+        else map (λ (id, f, own). (id, f,
+          (elim own [ some it ↦ some (if id == app.entry then record it { saved = [] } else it) | none ↦ none ])))
+          functions
+
+abbrev saved : List Function → List ℕ
+saved functions =
+    distinct ◌==◌ (flat_map (λ (_, _, own). elim own [ some it ↦ it.saved | none ↦ [] ]) functions)
+
+abbrev compile : App → (stop : ℕ) → Function → Build Unit
+compile _ stop (id, _, some it) = function Bool.true stop id it
+compile app stop (id, f, none) = one app stop (id, f)
+
+abbrev boot : App → Build Unit
+boot app = do
+  all ← prepare app
+  let functions = relieve app all
+  -- A function may save a register that its caller never set, and the decoder has no value for that.
+  boot_with (for_each (saved functions) λ r. emit (addi r 0 0)) (λ stop. for_each functions (compile app stop)) app
+
+abbrev pub generate : App → Result (List ℕ)
+generate app = assemble (boot app)
+
+-- The names of the functions that the plain generator compiles, for the tests.
+abbrev pub plain : App → Result (List Text)
+plain app = assemble' (prepare app)
+  where
+    assemble' : Build (List Function) → Result (List Text)
+    assemble' all = do
+      (functions, _) ← starting_from (record { pc = 0; parts = []; labels = []; fresh = 0 }) all
+      pure (flat_map (λ (id, _, own). elim own [ some _ ↦ [] | none ↦ [ app.name id ] ]) functions)
+
+-- ---- Libraries
+
+-- The functions that these call, which are all that a library needs.
+abbrev called : Ready → List ℕ
+called it = flat_map (λ (i, _). elim i [ call _ id _ ↦ [ id ] | _ ↦ [] ]) it.code
+
+abbrev reachable : (fuel : ℕ) → List (ℕ × Ready) → List ℕ → List ℕ
+reachable zero _ found = found
+reachable (suc fuel) all found =
+    let more = distinct ◌==◌ (found ++ flat_map (λ (id, it). if any (◌== id) found then called it else []) all) in
+    if length more == length found then found else reachable fuel all more
+
+-- The functions of these names and what they call, for bare hardware without a multiplier: there is no boot code,
+-- and frames are not checked. Gives the words and where each name starts, from the first word.
+abbrev pub library : List Text → App → Result (List ℕ × List ℕ)
+library names app = do
+  let start : Image = record { pc = base; parts = []; labels = []; fresh = 0 }
+  roots ← try_map names λ name.
+    expect "unknown function" (find (λ (id, _). same_text name (app.name id)) app.code) >>= λ (id, _). pure id
+  ((functions, ids), image) ← starting_from start (do
+    stop ← label
+    all ← try_flat_map app.code λ (id, f). do
+      own ← attempt (compiled app true f)
+      pure (elim own [ some it ↦ [ (id, it) ] | none ↦ [] ])
+    let needed = reachable (length app.code) all roots
+    functions ← try_map needed λ id. expect "a function without optimized code" (find (λ (own, _). own == id) all)
+    for_each functions λ (id, it). function false stop id it
+    mark stop
+    emit 0
+    pure (functions, needed))
+  words ← try_map (reverse image.parts) (resolve image)
+  places ← try_map roots λ id. lookup image (function_label id) >>= λ at. pure (at - base)
+  pure (words, places)

@@ -1,0 +1,142 @@
+-- Runs of an image on terms, and what they say of the decoder's run.
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌
+from RattleRV32.Assembler use base, stack_low, stack_top
+use RattleRV32.Machine as Machine
+from RattleRV32.Machine use Initial, Report, advance, board, fetch, modulus, run, step, valid_sp
+from RattleRV32.Route use Cursor, Path, begin, move, walk
+use RattleRV32.Exit as Exit
+use RattleRV32.Route
+from RattleRV32O.Symbolic.Rules use Facts, Given
+from RattleRV32O.Symbolic.States use Agrees, State, decoded, execute, known, real, reg, reg_real, sound, step_of
+use RattleRV32O.Symbolic.States as States
+from RattleRV32O.Symbolic.Terms use Inputs, Term, eval, input, lit
+from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleReference.Tries use empty
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, get_or, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub record Place : Type 0 where
+  pub state : State
+  pub count : ℕ
+  pub peak : ℕ
+
+abbrev pub entry : Place
+entry = record {
+  state = record { pc = base; regs = empty; stack = empty; partial = empty };
+  count = 0;
+  peak = 0;
+}
+
+-- The stack pointer, if it is a constant that the board accepts.
+abbrev pointer_of : State → Option ℕ
+pointer_of s = known (reg s 2) >>= λ sp.
+    only_if (leb stack_low sp && leb sp stack_top && eqb (sp % 16) 0) sp
+
+abbrev pub follow : List ℕ → Facts → (steps : ℕ) → Place → Option Place
+follow _ _ zero p = some p
+follow image facts (suc n) p =
+    fetch image p.state.pc >>= λ w. States.run facts (decoded w) p.state >>= λ later. pointer_of later >>= λ sp.
+      follow image facts n (record { state = later; count = suc p.count; peak = max p.peak (stack_top - sp) })
+
+agreed : (image : List ℕ) → Agrees image → (i w : ℕ) → get_elem? image i ≡ some w
+    → (s : Machine.State) → step s w ≡ execute (decoded w) s
+agreed [] _ i w h = absurd (none-ne-some w h)
+agreed (first ∷ rest) (own, _) zero w h = λ s.
+    ap (step s) (sym (some-injective _ _ h)) ∙ own s ∙ ap (λ v. execute (decoded v) s) (some-injective _ _ h)
+agreed (first ∷ rest) (_, more) (suc i) w h = agreed rest more i w h
+
+mod _ (image : List ℕ) (agrees : Agrees image) (env : Inputs) (initial : Initial)
+    (supplied : initial.input ≡ some (env 0)) (facts : Facts) (given : Given env facts) where
+  abbrev pub cursor : Place → Cursor
+  cursor p = record { state = real env initial p.state; count = p.count; peak = p.peak }
+
+  fetched : (pc w : ℕ) → fetch image pc ≡ some w → (s : Machine.State) → step s w ≡ execute (decoded w) s
+  fetched pc w h =
+      let (v, hv, rest) = step_of (get_elem? image ((pc - base) / 4)) _ h in
+      let same_word = kept (leb base pc && ltb pc stack_low && eqb (pc % 4) 0 && ltb v modulus) v w rest in
+      agreed image agrees ((pc - base) / 4) w (hv ∙ ap some same_word)
+    where
+      kept : (b : Bool) (v w : ℕ) → only_if b v ≡ some w → v ≡ w
+      kept true v w it = some-injective _ _ it
+      kept false v w it = absurd (none-ne-some w it)
+
+  one_step : (s later : State) (w : ℕ) → fetch image s.pc ≡ some w → States.run facts (decoded w) s ≡ some later
+      → advance image (real env initial s) ≡ some (Machine.next (real env initial later))
+  one_step s later w hw hr =
+      ap (λ it. it >>= step (real env initial s)) hw
+      ∙ fetched s.pc w hw (real env initial s)
+      ∙ sound env initial facts given supplied (decoded w) s later hr
+
+  pointed : (s : State) (sp : ℕ) → pointer_of s ≡ some sp
+      → (valid_sp (real env initial s) ≡ true) × (Machine.sp_of (real env initial s) ≡ sp)
+  pointed s sp h =
+      let (n, hn, rest) = step_of (known (reg s 2)) _ h in
+      let top : Machine.sp_of (real env initial s) ≡ n = value (reg s 2) refl hn in
+      let (good, same_top) = kept (leb stack_low n && leb n stack_top && eqb (n % 16) 0) n rest in
+      (ap (λ m. leb stack_low m && leb m stack_top && eqb (m % 16) 0) top ∙ good, top ∙ same_top)
+    where
+      kept : (b : Bool) (n : ℕ) → only_if b n ≡ some sp → (b ≡ true) × (n ≡ sp)
+      kept true n it = (refl, some-injective _ _ it)
+      kept false n it = absurd (none-ne-some sp it)
+
+      value : {n : ℕ} (it : Option Term) → reg s 2 ≡ it → known it ≡ some n → Machine.sp_of (real env initial s) ≡ n
+      value (some (lit m)) is ok =
+          ap (λ v. get_or v 0) (reg_real env initial s 2 (lit m) is) ∙ some-injective _ _ ok
+      value {n} none _ bad = absurd (none-ne-some n bad)
+      value {n} (some (input _)) _ bad = absurd (none-ne-some n bad)
+      value {n} (some _) _ bad = absurd (none-ne-some n bad)
+
+  onward : (c : Cursor) (t : Machine.State) (n : ℕ) (d : Cursor)
+      → advance image c.state ≡ some (Machine.next t) → valid_sp t ≡ true
+      → walk image n (move c t) ≡ some d
+      → walk image (suc n) c ≡ some d
+  onward c t n d took valid rest = rw (took, valid) rest
+
+  pub follows : (n : ℕ) (p q : Place) → follow image facts n p ≡ some q
+      → walk image n (cursor p) ≡ some (cursor q)
+  follows zero p q h = ap (λ it. some (cursor it)) (some-injective _ _ h)
+  follows (suc n) p q h =
+      let (w, hw, rest) = step_of (fetch image p.state.pc) _ h in
+      let (later, hr, more) = step_of (States.run facts (decoded w) p.state) _ rest in
+      let (sp, hs, last) = step_of (pointer_of later) _ more in
+      let (valid, top) = pointed later sp hs in
+      onward (cursor p) (real env initial later) n (cursor q) (one_step p.state later w hw hr) valid
+        (ap (λ m. walk image n (record { state = real env initial later; count = suc p.count; peak = max p.peak (stack_top - m) })) top
+          ∙ follows n _ q last)
+
+  -- The path of a whole run up to `q`.
+  abbrev pub arrive : (n : ℕ) (q : Place) → follow image facts n entry ≡ some q → Path image initial
+  arrive n q h = record {
+    cursor = cursor q;
+    covered = RattleRV32.Route.follow image initial n (begin initial) (cursor q) (RattleRV32.Route.reset image initial)
+        (follows n entry q h);
+  }
+
+  -- What is left is the board's exit, for a result that is a term in a0.
+  pub returns : (n : ℕ) (q : Place) (result : Term) (answer : ℕ)
+      → follow image facts n entry ≡ some q
+      → reg q.state 10 ≡ some result
+      → eval env result ≡ answer
+      → answer < 256
+      → Exit.Written (cursor q)
+      → Exit.checked image (cursor q) ≡ true
+      → run initial image (Exit.cost answer + q.count) ≡ some (Exit.report q.count q.peak answer)
+  returns n q result answer went holds_result is short written exits =
+      Exit.returns (arrive n q went) answer short written
+        (ap (λ v. get_or v 0) (reg_real env initial q.state 10 result holds_result) ∙ is) exits
+
+-- Where a run stands after some steps, for a certificate to name.
+abbrev pub place : List ℕ → Facts → ℕ → Place
+place image facts n = elim (follow image facts n entry) [ some q ↦ q | none ↦ entry ]
+
+-- The number of steps until the boot code has the result of `main`, and the deepest stack: what the driver
+-- asks before it writes a certificate. `stop` is where `main` returns to, after more than `least` steps.
+abbrev pub measure : List ℕ → Facts → (least stop fuel : ℕ) → Place → Option (ℕ × ℕ × Term)
+measure _ _ _ _ zero _ = none
+measure image facts least stop (suc fuel) p =
+    cond (eqb p.state.pc stop && ltb least p.count) (reg p.state 10 >>= λ t. some (p.count, p.peak, t))
+      (follow image facts 1 p >>= λ q. measure image facts least stop fuel q)

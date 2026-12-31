@@ -1,0 +1,7 @@
+-- Runs machine code on terms instead of numbers. What it finds holds for every input that meets the hypotheses.
+pub mod Terms
+pub mod Rules
+pub mod States
+pub mod Paths
+pub mod Bridge
+pub mod Functions

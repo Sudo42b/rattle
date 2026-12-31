@@ -1,0 +1,733 @@
+-- One instruction on a state whose registers and stack hold terms. `sound` says that the decoder does the
+-- same to the numbers that they stand for.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleRV32.Assembler use stack_low, stack_top
+use RattleRV32.Machine as Machine
+from RattleRV32.Machine use
+    Initial, Step, byte_at, dest, digit, field, load_word, modulus, next, read_bytes,
+    reduce, register, sext, signed_lt, stack_access, store
+from RattleRV32O.Symbolic.Rules use
+    bounded, Facts, Given, Test, below, decide, decide_sound, equal, holds, joined, joined_same, make, make_same, order,
+    signed_below, take, take_same, width
+from RattleRV32O.Symbolic.Terms use
+    Inputs, Op, Term, add, both, conj, disj, eval, input, less, lit, mul, quotient,
+    reduced, remainder, result, sar, shl, shr, sub, unsigned_quotient, unsigned_remainder, xor
+from RattleLanguage.Options use ◌>>=◌
+from RattleReference.Prelude use if◌then◌else◌
+from RattleReference.Tries use Trie, at, branch, change, change_within, empty
+from native.Bool use eqb, leb, ltb, ltb-eq-true_iff
+from native.Nat use add-mod-mod, div-div-eq-div-mul, mod-eq_of_lt, mod-lt, mod-mod, pow-le-pow_right, pow-suc
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+use std.Option
+use native.List
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub record State : Type 0 where
+  pub pc : ℕ
+  pub regs : Trie Term
+  pub stack : Trie Term
+  pub partial : Trie Term  -- single bytes, as in the decoder's state
+
+-- ---- Tries of terms
+
+abbrev each : {A B : Type 0} → (A → B) → Trie A → Trie B
+each _ empty = empty
+each f (branch own even odd) = branch (map f own) (each f even) (each f odd)
+
+mod _ {A B : Type 0} (f : A → B) where
+  at_each : (t : Trie A) (k : ℕ) → at (each f t) k ≡ map f (at t k)
+  at_each empty k = refl
+  at_each (branch own even odd) zero = refl
+  at_each (branch own even odd) (suc k) = go (k % 2) (at_each even (k / 2)) (at_each odd (k / 2))
+    where
+      go : (n : ℕ)
+          → at (each f even) (k / 2) ≡ map f (at even (k / 2))
+          → at (each f odd) (k / 2) ≡ map f (at odd (k / 2))
+          → elim n [ zero ↦ at (each f even) (k / 2) | suc _ ↦ at (each f odd) (k / 2) ]
+            ≡ map f (elim n [ zero ↦ at even (k / 2) | suc _ ↦ at odd (k / 2) ])
+      go zero left _ = left
+      go (suc _) _ right = right
+
+  set_each : (depth : ℕ) (new : List A) (t : Trie A) (k : ℕ)
+      → change_within depth (λ _. map f new) (each f t) k ≡ each f (change_within depth (λ _. new) t k)
+  set_each zero new t k = refl
+  set_each (suc depth) new empty zero = refl
+  set_each (suc depth) new (branch own even odd) zero = refl
+  set_each (suc depth) new empty (suc k) = go (k % 2) (set_each depth new empty (k / 2))
+    where
+      go : (n : ℕ)
+          → change_within depth (λ _. map f new) empty (k / 2) ≡ each f (change_within depth (λ _. new) empty (k / 2))
+          → elim n [
+            | zero ↦ branch [] (change_within depth (λ _. map f new) empty (k / 2)) empty
+            | suc _ ↦ branch [] empty (change_within depth (λ _. map f new) empty (k / 2))
+          ]
+            ≡ each f (elim n [
+              | zero ↦ branch [] (change_within depth (λ _. new) empty (k / 2)) empty
+              | suc _ ↦ branch [] empty (change_within depth (λ _. new) empty (k / 2))
+            ])
+      go zero h = ap (λ t. branch [] t empty) h
+      go (suc _) h = ap (λ t. branch [] empty t) h
+  set_each (suc depth) new (branch own even odd) (suc k) =
+      go (k % 2) (set_each depth new even (k / 2)) (set_each depth new odd (k / 2))
+    where
+      go : (n : ℕ)
+          → change_within depth (λ _. map f new) (each f even) (k / 2) ≡ each f (change_within depth (λ _. new) even (k / 2))
+          → change_within depth (λ _. map f new) (each f odd) (k / 2) ≡ each f (change_within depth (λ _. new) odd (k / 2))
+          → elim n [
+            | zero ↦ branch (map f own) (change_within depth (λ _. map f new) (each f even) (k / 2)) (each f odd)
+            | suc _ ↦ branch (map f own) (each f even) (change_within depth (λ _. map f new) (each f odd) (k / 2))
+          ]
+            ≡ each f (elim n [
+              | zero ↦ branch own (change_within depth (λ _. new) even (k / 2)) odd
+              | suc _ ↦ branch own even (change_within depth (λ _. new) odd (k / 2))
+            ])
+      go zero h _ = ap (λ t. branch (map f own) t (each f odd)) h
+      go (suc _) _ h = ap (λ t. branch (map f own) (each f even) t) h
+
+abbrev set : {A : Type 0} → Trie A → ℕ → List A → Trie A
+set t k new = change (λ _. new) t k
+
+-- The decoder's state that a symbolic one stands for.
+abbrev pub real : Inputs → Initial → State → Machine.State
+real env initial s = record {
+  pc = s.pc;
+  initial = initial;
+  regs = each (eval env) s.regs;
+  stack = each (eval env) s.stack;
+  partial = each (eval env) s.partial;
+}
+
+-- ---- Instructions, decoded
+
+pub data Form : Type 0 where
+  upper : (rd n : ℕ) → Form
+  relative : (rd n : ℕ) → Form
+  fence : Form
+  compute : Op → (rd a b : ℕ) → Form
+  compute_with : Op → (rd a n : ℕ) → Form
+  load_whole : (rd a n : ℕ) → Form
+  load_byte : (rd a n : ℕ) → Form
+  load_part : (is_signed : Bool) → (size rd a n : ℕ) → Form
+  store_whole : (a b n : ℕ) → Form
+  store_part : (size a b n : ℕ) → Form
+  jump_if : (code a b n : ℕ) → Form  -- `n` is what the branch adds to the pc
+  jump : (rd n : ℕ) → Form
+  jump_to : (rd a n : ℕ) → Form
+  unknown : Form
+
+-- An operation as the decoder writes it.
+abbrev raw : Op → ℕ → ℕ → ℕ
+raw add a b = reduce (a + b)
+raw sub a b = reduce (modulus + a - b)
+raw mul a b = reduce (a * b)
+raw shl a b = reduce (a * 2 ^ (b % 32))
+raw o a b = result o a b
+
+raw_same : (o : Op) (a b : ℕ) → reduce (raw o a b) ≡ reduce (result o a b)
+raw_same add a b = mod-mod _ _
+raw_same sub a b = mod-mod _ _
+raw_same mul a b = mod-mod _ _
+raw_same shl a b = mod-mod _ _
+raw_same conj a b = refl
+raw_same disj a b = refl
+raw_same xor a b = refl
+raw_same shr a b = refl
+raw_same sar a b = refl
+raw_same less a b = refl
+raw_same Op.below a b = refl
+raw_same quotient a b = refl
+raw_same remainder a b = refl
+raw_same unsigned_quotient a b = refl
+raw_same unsigned_remainder a b = refl
+
+abbrev pub execute : Form → Machine.State → Option Step
+execute (upper rd n) s = some (dest s (s.pc + 4) rd n)
+execute (relative rd n) s = some (dest s (s.pc + 4) rd (s.pc + n))
+execute fence s = some (dest s (s.pc + 4) 0 0)
+execute (compute o rd a b) s =
+    register s a >>= λ x. register s b >>= λ y. some (dest s (s.pc + 4) rd (raw o x y))
+execute (compute_with o rd a n) s = register s a >>= λ x. some (dest s (s.pc + 4) rd (raw o x n))
+execute (load_whole rd a n) s = register s a >>= λ x.
+    let addr = reduce (x + n) in
+    if eqb addr 0x80020000 then (s.initial.input >>= λ v. some (dest s (s.pc + 4) rd v))
+        else if stack_access s addr 4 4 then (load_word s (addr - stack_low) >>= λ v. some (dest s (s.pc + 4) rd v))
+        else none
+execute (load_byte rd a n) s = register s a >>= λ x.
+    let addr = reduce (x + n) in
+    if eqb addr 0x80020000 then (s.initial.input >>= λ v. some (dest s (s.pc + 4) rd (v % 256)))
+        else if stack_access s addr 1 1 then (byte_at s (addr - stack_low) >>= λ v. some (dest s (s.pc + 4) rd v))
+        else none
+execute (load_part is_signed size rd a n) s = register s a >>= λ x.
+    let addr = reduce (x + n) in
+    if stack_access s addr size size
+        then (read_bytes s (addr - stack_low) size >>= λ v.
+          some (dest s (s.pc + 4) rd (cond is_signed (sext (size * 8) v) v)))
+        else none
+execute (store_whole a b n) s = register s a >>= λ x.
+    register s b >>= λ v. store (record s { pc = s.pc + 4 }) (reduce (x + n)) v
+execute (store_part size a b n) s = register s a >>= λ x.
+    let addr = reduce (x + n) in
+    if stack_access s addr size size
+        then (register s b >>= λ v. some (next (Machine.put_bytes (record s { pc = s.pc + 4 }) (addr - stack_low) size v)))
+        else none
+execute (jump_if code a b n) s = register s a >>= λ x. register s b >>= λ y.
+    Machine.branch code x y >>= λ take. some (dest s (cond take (s.pc + n) (s.pc + 4)) 0 0)
+execute (jump rd n) s = some (dest s (s.pc + n) rd (s.pc + 4))
+execute (jump_to rd a n) s = register s a >>= λ x.
+    some (dest s (reduce (x + n) / 2 * 2) rd (s.pc + 4))
+execute unknown s = none
+
+abbrev op_of : (funct7 funct3 : ℕ) → Option Op
+op_of f g =
+    cond (eqb f 0)
+      (some (cond (eqb g 0) add (cond (eqb g 1) shl (cond (eqb g 2) less (cond (eqb g 3) Op.below
+        (cond (eqb g 4) xor (cond (eqb g 5) shr (cond (eqb g 6) disj conj))))))))
+      (cond (eqb f 32) (cond (eqb g 0) (some sub) (cond (eqb g 5) (some sar) none))
+        (cond (eqb f 1)
+          (cond (eqb g 0) (some mul) (cond (eqb g 4) (some quotient) (cond (eqb g 5) (some unsigned_quotient)
+            (cond (eqb g 6) (some remainder) (cond (eqb g 7) (some unsigned_remainder) none)))))
+          none))
+
+abbrev or_unknown : {A : Type 0} → Option A → (A → Form) → Form
+or_unknown none _ = unknown
+or_unknown (some a) f = f a
+
+-- What an instruction word says. A certificate compares it with the decoder at each word of the image.
+abbrev pub decoded : ℕ → Form
+decoded w =
+    let opcode = w % 128 in
+    let rd = field w 7 5 in
+    let a = field w 15 5 in
+    let b = field w 20 5 in
+    let f = field w 25 7 in
+    let g = field w 12 3 in
+    let n = w / 1048576 in
+    let offset = sext 12 n in
+    let store_offset = sext 12 (f * 32 + rd) in
+    cond (eqb opcode 0x37) (upper rd (w / 4096 * 4096))
+      (cond (eqb opcode 0x17) (relative rd (w / 4096 * 4096))
+        (cond (eqb opcode 0x0f) (cond (eqb g 0 && (eqb rd 0 && (eqb a 0 && eqb (w / 268435456) 0))) fence unknown)
+          (cond (eqb opcode 0x33) (or_unknown (op_of f g) λ o. compute o rd a b)
+            (cond (eqb opcode 0x13)
+              (cond (eqb g 1) (cond (eqb f 0) (compute_with shl rd a (n % 32)) unknown)
+                (cond (eqb g 5) (or_unknown (op_of f g) λ o. compute_with o rd a (n % 32))
+                  (or_unknown (op_of 0 g) λ o. compute_with o rd a offset)))
+              (cond (eqb opcode 0x03)
+                (cond (eqb g 4) (load_byte rd a offset)
+                  (cond (eqb g 2) (load_whole rd a offset)
+                    (cond (eqb g 0) (load_part true 1 rd a offset)
+                      (cond (eqb g 1) (load_part true 2 rd a offset)
+                        (cond (eqb g 5) (load_part false 2 rd a offset) unknown)))))
+                (cond (eqb opcode 0x23)
+                  (cond (eqb g 2) (store_whole a b store_offset)
+                    (cond (eqb g 0) (store_part 1 a b store_offset)
+                      (cond (eqb g 1) (store_part 2 a b store_offset) unknown)))
+                  (cond (eqb opcode 0x63)
+                    (jump_if g a b (sext 13 (field w 31 1 * 4096 + field w 7 1 * 2048 + field w 25 6 * 32 + field w 8 4 * 2)))
+                    (cond (eqb opcode 0x6f)
+                      (jump rd (sext 21 (field w 31 1 * 1048576 + field w 12 8 * 4096 + field w 20 1 * 2048 + field w 21 10 * 2)))
+                      (cond (eqb opcode 0x67 && eqb g 0) (jump_to rd a offset) unknown)))))))))
+
+-- For every word that an image has, the decoder and `decoded` have to agree on every state.
+abbrev pub Agrees : List ℕ → Type 0
+Agrees [] = Unit {0}
+Agrees (w ∷ rest) = ((s : Machine.State) → Machine.step s w ≡ execute (decoded w) s) × Agrees rest
+
+-- ---- The same on terms
+
+abbrev pub reg : State → ℕ → Option Term
+reg _ zero = some (lit 0)
+reg s (suc i) = elim (at s.regs (suc i)) [ [] ↦ none | t ∷ _ ↦ some t ]
+
+abbrev put : State → (pc rd : ℕ) → Term → State
+put s pc rd t = record s { pc = reduce pc; regs = cond (eqb rd 0) s.regs (set s.regs rd [ t ]) }
+
+-- A term that is a constant.
+abbrev pub known : Option Term → Option ℕ
+known (some (lit n)) = some (reduce n)
+known _ = none
+
+abbrev on_stack : State → (addr size align : ℕ) → Bool
+on_stack s addr size align = elim (known (reg s 2)) [
+  | some sp ↦ leb stack_low sp && leb sp addr && leb (addr + size) stack_top && eqb (addr % align) 0
+  | none ↦ false
+]
+
+mod _ (facts : Facts) where
+  -- The address of a memory access has to be a constant.
+  abbrev target : Term → (offset : ℕ) → Option ℕ
+  target a n = known (some (make facts add a (lit n)))
+
+  abbrev byte_of : State → ℕ → Option Term
+  byte_of s offset = elim (at s.stack (offset / 4)) [
+    | t ∷ _ ↦ some (take facts (offset % 4) t)
+    | [] ↦ elim (at s.partial offset) [
+      | t ∷ _ ↦ cond (leb (width facts t) 8) (some t) none
+      | [] ↦ none
+    ]
+  ]
+
+  abbrev bytes_of : State → (offset size : ℕ) → Option Term
+  bytes_of _ _ zero = some (lit 0)
+  bytes_of s offset (suc size) =
+      byte_of s offset >>= λ low. bytes_of s (suc offset) size >>= λ high. some (joined facts low high)
+
+  abbrev word_of : State → ℕ → Option Term
+  word_of s offset = elim (at s.stack (offset / 4)) [
+    | t ∷ _ ↦ some t
+    | [] ↦ bytes_of s offset 4
+  ]
+
+  abbrev spread : State → ℕ → Trie Term
+  spread s offset = elim (at s.stack (offset / 4)) [
+    | [] ↦ s.partial
+    | t ∷ _ ↦
+        let first = offset / 4 * 4 in
+        set (set (set (set s.partial first [ take facts 0 t ]) (first + 1) [ take facts 1 t ])
+          (first + 2) [ take facts 2 t ]) (first + 3) [ take facts 3 t ]
+  ]
+
+  -- Writes bytes k, k + 1, ... of a term.
+  abbrev put_bytes : State → (offset size k : ℕ) → Term → State
+  put_bytes s _ zero _ _ = s
+  put_bytes s offset (suc size) k t =
+      put_bytes (record s {
+        stack = set s.stack (offset / 4) [];
+        partial = set (spread s offset) offset [ take facts k t ];
+      }) (suc offset) size (suc k) t
+
+  abbrev test_of : (code : ℕ) → Term → Term → Option (Test × Bool)
+  test_of code a b =
+      cond (eqb code 0) (some (equal a b, true)) (cond (eqb code 1) (some (equal a b, false))
+        (cond (eqb code 4) (some (signed_below a b, true)) (cond (eqb code 5) (some (signed_below a b, false))
+          (cond (eqb code 6) (some (below a b, true)) (cond (eqb code 7) (some (below a b, false)) none)))))
+
+  abbrev taken : (code : ℕ) → Term → Term → Option Bool
+  taken code a b = test_of code a b >>= λ (test, value). decide facts test >>= λ found. some (cond value found (not found))
+
+  abbrev when : {A : Type 0} → Bool → Option A → Option A
+  when b a = cond b a none
+
+  abbrev pub run : Form → State → Option State
+  run (upper rd n) s = some (put s (s.pc + 4) rd (lit n))
+  run (relative rd n) s = some (put s (s.pc + 4) rd (lit (s.pc + n)))
+  run fence s = some (put s (s.pc + 4) 0 (lit 0))
+  run (compute o rd a b) s =
+      reg s a >>= λ x. reg s b >>= λ y. some (put s (s.pc + 4) rd (make facts o x y))
+  run (compute_with o rd a n) s = when (ltb n modulus)
+    (reg s a >>= λ x. some (put s (s.pc + 4) rd (make facts o x (lit n))))
+  run (load_whole rd a n) s = reg s a >>= λ x. target x n >>= λ addr.
+      cond (eqb addr 0x80020000) (some (put s (s.pc + 4) rd (input 0)))
+        (when (on_stack s addr 4 4) (word_of s (addr - stack_low) >>= λ t. some (put s (s.pc + 4) rd t)))
+  run (load_byte rd a n) s = reg s a >>= λ x. target x n >>= λ addr.
+      cond (eqb addr 0x80020000) none
+        (when (on_stack s addr 1 1) (byte_of s (addr - stack_low) >>= λ t. some (put s (s.pc + 4) rd t)))
+  run (load_part false size rd a n) s = reg s a >>= λ x. target x n >>= λ addr.
+      when (on_stack s addr size size && leb size 4)
+        (bytes_of s (addr - stack_low) size >>= λ t. some (put s (s.pc + 4) rd t))
+  run (store_whole a b n) s = reg s a >>= λ x. reg s b >>= λ t. target x n >>= λ addr.
+      when (on_stack s addr 4 4) (some (record s { pc = s.pc + 4; stack = set s.stack ((addr - stack_low) / 4) [ t ] }))
+  run (store_part size a b n) s = reg s a >>= λ x. target x n >>= λ addr. reg s b >>= λ t.
+      when (on_stack s addr size size) (some (put_bytes (record s { pc = s.pc + 4 }) (addr - stack_low) size 0 t))
+  run (jump_if code a b n) s = reg s a >>= λ x. reg s b >>= λ y. taken code x y >>= λ take.
+      some (put s (cond take (s.pc + n) (s.pc + 4)) 0 (lit 0))
+  run (jump rd n) s = some (put s (s.pc + n) rd (lit (s.pc + 4)))
+  run (jump_to rd a n) s = reg s a >>= λ x. target x n >>= λ addr.
+      some (put s (addr / 2 * 2) rd (lit (s.pc + 4)))
+  run _ _ = none
+
+-- ---- Why it is right
+
+here : {B : Type 0} (b : Bool) {value : B} (x : Option B) → cond b x none ≡ some value
+    → (b ≡ true) × (x ≡ some value)
+here true x h = (refl, h)
+here false {value} x h = absurd (none-ne-some value h)
+
+-- The parts of a computation that gave a value.
+pub step_of : {A B : Type 0} (a : Option A) (f : A → Option B) {b : B} → a >>= f ≡ some b
+    → (x : A) × (a ≡ some x) × (f x ≡ some b)
+step_of (some x) f h = (x, refl, h)
+step_of none f {b} h = absurd (none-ne-some b h)
+
+not_empty : (n : ℕ) (rest : List ℕ) → eqb (native.List.length (n ∷ rest)) 0 ≡ false
+not_empty n rest = grind
+
+further : (n k : ℕ) → n / 256 ^ k / 256 ≡ n / 256 ^ suc k
+further n k = div-div-eq-div-mul n (256 ^ k) 256 ∙ ap (λ m. n / m) (sym (pow-suc 256 k))
+
+over_one' : (n : ℕ) → n ≡ n / 256 ^ 0
+over_one' n = omega
+
+more_room : (size a b : ℕ) → a < 256 → b < 256 ^ size → a + 256 * b < 256 ^ suc size
+more_room size a b ha hb = omega (ha, hb, pow-suc 256 size)
+
+room : (size a b : ℕ) → suc size ≤ 4 → a < 256 → b < 256 ^ size → a + 256 * b < modulus
+room size a b le ha hb =
+    omega (more_room size a b ha hb, pow-le-pow_right {n = 256} omega le)
+
+abbrev Chosen : Option (Test × Bool) → Test → Bool → Type 0
+Chosen it test value = it ≡ some (test, value)
+
+not_below : (x y : ℕ) → leb y x ≡ not (ltb x y)
+not_below x y = grind
+
+mod _ (env : Inputs) (initial : Initial) where
+  -- `env 0` is the input that the board supplies.
+  pub reg_real : (s : State) (i : ℕ) (t : Term) → reg s i ≡ some t
+      → register (real env initial s) i ≡ some (eval env t)
+  reg_real s zero t h = ap (λ it. some (eval env it)) {x = lit 0} (some-injective _ _ h)
+  reg_real s (suc i) t h = rw (at_each (eval env) s.regs (suc i)) (go (at s.regs (suc i)) h)
+    where
+      go : (l : List Term) → elim l [ [] ↦ none | t ∷ _ ↦ some t ] ≡ some t
+          → elim (map (eval env) l) [ [] ↦ std.Option.map (λ n. reduce n) (initial.registers (suc i)) | v ∷ _ ↦ some v ]
+            ≡ some (eval env t)
+      go [] none_here = absurd (none-ne-some t none_here)
+      go (first ∷ _) found = ap (λ it. some (eval env it)) (some-injective _ _ found)
+
+  put_real : (s : State) (pc rd v : ℕ) (t : Term) → reduce v ≡ eval env t
+      → dest (real env initial s) pc rd v ≡ next (real env initial (put s pc rd t))
+  put_real s pc rd v t h = go (eqb rd 0)
+    where
+      go : (b : Bool)
+          → next (record (real env initial s) {
+            pc = reduce pc;
+            regs = cond b (each (eval env) s.regs) (Machine.write (each (eval env) s.regs) rd (reduce v));
+          })
+            ≡ next (real env initial (record s { pc = reduce pc; regs = cond b s.regs (set s.regs rd [ t ]) }))
+      go true = refl
+      go false = rw (h, set_each (eval env) 64 [ t ] s.regs rd) refl
+  mod _ (facts : Facts) (given : Given env facts) (supplied : initial.input ≡ some (env 0)) where
+    from_put : (s u : State) (pc rd v : ℕ) (t : Term) → reduce v ≡ eval env t
+        → some (put s pc rd t) ≡ some u
+        → some (dest (real env initial s) pc rd v) ≡ some (next (real env initial u))
+    from_put s u pc rd v t same_value h =
+        ap some (put_real s pc rd v t same_value) ∙ ap (λ w. some (next (real env initial w))) (some-injective _ _ h)
+
+    known_real : (t : Term) (n : ℕ) → known (some t) ≡ some n → eval env t ≡ n
+    known_real (lit m) n h = some-injective _ _ h
+    known_real (input _) n h = absurd (none-ne-some n h)
+    known_real _ n h = absurd (none-ne-some n h)
+
+    target_real : (a : Term) (offset addr : ℕ) → target facts a offset ≡ some addr
+        → reduce (eval env a + offset) ≡ addr
+    target_real a offset addr h =
+        sym (add-mod-mod (eval env a) offset modulus) ∙ sym (make_same env facts given add a (lit offset))
+        ∙ known_real (make facts add a (lit offset)) addr h
+
+    taken_real : (code : ℕ) (a b : Term) (take : Bool) → taken facts code a b ≡ some take
+        → Machine.branch code (eval env a) (eval env b) ≡ some take
+    taken_real code a b take h =
+        let ((test, value), ht, rest) = step_of (test_of facts code a b) _ h in
+        let (found, hf, last) = step_of (decide facts test) _ rest in
+        let known_value = decide_sound env facts given test found hf in
+        go (eqb code 0) (eqb code 1) (eqb code 4) (eqb code 5) (eqb code 6) (eqb code 7) test value ht found known_value
+          (some-injective _ _ last)
+      where
+        use_test : (own test : Test) (v value : Bool)
+            → Chosen (some (own, v)) test value
+            → (found : Bool) → holds env test ≡ found
+            → cond value found (not found) ≡ take
+            → some (cond v (holds env own) (not (holds env own))) ≡ some take
+        use_test own test v value same found is last =
+            let pair_same = some-injective _ _ same in
+            ap some (
+              ap (λ (p : Test × Bool). cond p.1 (holds env p.0) (not (holds env p.0))) pair_same
+              ∙ ap (λ b. cond value b (not b)) is ∙ last)
+
+        go : (c0 c1 c4 c5 c6 c7 : Bool) (test : Test) (value : Bool)
+            → Chosen (cond c0 (some (equal a b, true)) (cond c1 (some (equal a b, false))
+                (cond c4 (some (signed_below a b, true)) (cond c5 (some (signed_below a b, false))
+                  (cond c6 (some (below a b, true)) (cond c7 (some (below a b, false)) none))))))
+                test value
+            → (found : Bool) → holds env test ≡ found
+            → cond value found (not found) ≡ take
+            → (if c0 then some (eqb (eval env a) (eval env b)) else if c1 then some (not (eqb (eval env a) (eval env b)))
+                else if c4 then some (signed_lt (eval env a) (eval env b))
+                else if c5 then some (not (signed_lt (eval env a) (eval env b)))
+                else if c6 then some (ltb (eval env a) (eval env b))
+                else if c7 then some (leb (eval env b) (eval env a)) else none)
+              ≡ some take
+        go true _ _ _ _ _ test value same found is last = use_test (equal a b) test true value same found is last
+        go false true _ _ _ _ test value same found is last = use_test (equal a b) test false value same found is last
+        go false false true _ _ _ test value same found is last =
+            use_test (signed_below a b) test true value same found is last
+        go false false false true _ _ test value same found is last =
+            use_test (signed_below a b) test false value same found is last
+        go false false false false true _ test value same found is last =
+            use_test (below a b) test true value same found is last
+        go false false false false false true test value same found is last =
+            ap some (not_below (eval env a) (eval env b)) ∙ use_test (below a b) test false value same found is last
+        go false false false false false false test value same _ _ _ = absurd (none-ne-some _ same)
+
+    on_stack_real : (s : State) (addr size align : ℕ) → on_stack s addr size align ≡ true
+        → stack_access (real env initial s) addr size align ≡ true
+    on_stack_real s addr size align h = go (reg s 2) refl h
+      where
+        go : (it : Option Term) → reg s 2 ≡ it
+            → elim (known it) [
+              | some sp ↦ leb stack_low sp && leb sp addr && leb (addr + size) stack_top && eqb (addr % align) 0
+              | none ↦ false
+            ]
+              ≡ true
+            → stack_access (real env initial s) addr size align ≡ true
+        go (some (lit sp)) is ok = rw (reg_real s 2 (lit sp) is) ok
+        go none _ bad = absurd (false≢true bad)
+        go (some (input _)) _ bad = absurd (false≢true bad)
+        go (some _) _ bad = absurd (false≢true bad)
+
+    byte_wide : (t : Term) → leb (width facts t) 8 ≡ true → eval env t < 256
+    byte_wide t h = bounded env facts given t 8 h
+
+    -- A byte is known exactly, and is a byte.
+    byte_real : (s : State) (offset : ℕ) (t : Term) → byte_of facts s offset ≡ some t
+        → (byte_at (real env initial s) offset ≡ some (eval env t)) × (eval env t < 256)
+    byte_real s offset t h =
+        rw (at_each (eval env) s.stack (offset / 4), at_each (eval env) s.partial offset)
+          (go (at s.stack (offset / 4)) (at s.partial offset) h)
+      where
+        go : (words parts : List Term)
+            → elim words [
+              | t ∷ _ ↦ some (take facts (offset % 4) t)
+              | [] ↦ elim parts [ t ∷ _ ↦ cond (leb (width facts t) 8) (some t) none | [] ↦ none ]
+            ]
+              ≡ some t
+            → (elim (map (eval env) words) [
+                | n ∷ _ ↦ some (digit n (offset % 4))
+                | [] ↦ elim (map (eval env) parts) [
+                  | n ∷ _ ↦ some n
+                  | [] ↦ std.Option.map (λ n. digit (reduce n) (offset % 4)) (initial.memory (offset / 4))
+                ]
+              ]
+                ≡ some (eval env t))
+              × (eval env t < 256)
+        go (first ∷ _) _ found =
+            let value = sym (ap (eval env) (some-injective _ _ found)) ∙ take_same env facts given (offset % 4) first in
+            (ap some (sym value), subst (λ n. n < 256) (sym value) (mod-lt _ omega))
+        go [] (first ∷ _) found =
+            let (narrow, is) = here (leb (width facts first) 8) _ found in
+            let same_term = some-injective _ _ is in
+            (ap (λ it. some (eval env it)) same_term, subst (λ it. eval env it < 256) same_term (byte_wide first narrow))
+        go [] [] found = absurd (none-ne-some t found)
+
+    bytes_real : (size : ℕ) (s : State) (offset : ℕ) (t : Term) → size ≤ 4 → bytes_of facts s offset size ≡ some t
+        → (read_bytes (real env initial s) offset size ≡ some (eval env t)) × (eval env t < 256 ^ size)
+    bytes_real zero s offset t _ h =
+        let is = some-injective _ _ h in (ap (λ it. some (eval env it)) is, subst (λ it. eval env it < 1) is omega)
+    bytes_real (suc size) s offset t le h =
+        let (low, hl, rest) = step_of (byte_of facts s offset) _ h in
+        let (high, hh, last) = step_of (bytes_of facts s (suc offset) size) _ rest in
+        let (first, small_low) = byte_real s offset low hl in
+        let (others, small_high) = bytes_real size s (suc offset) high (omega le) hh in
+        let value : eval env t ≡ eval env low + 256 * eval env high =
+          sym (ap (eval env) (some-injective _ _ last)) ∙ joined_same env facts given low high
+          ∙ mod-eq_of_lt (room size (eval env low) (eval env high) le small_low small_high) in
+        (rw (first, others) (ap some (sym value)),
+          subst (λ n. n < 256 ^ suc size) (sym value) (more_room size (eval env low) (eval env high) small_low small_high))
+
+    word_real : (s : State) (offset : ℕ) (t : Term) → word_of facts s offset ≡ some t
+        → (v : ℕ) × (load_word (real env initial s) offset ≡ some v) × (reduce v ≡ eval env t)
+    word_real s offset t h =
+        subst Loaded (sym (at_each (eval env) s.stack (offset / 4))) (go (at s.stack (offset / 4)) refl h)
+      where
+        Loaded : List ℕ → Type 0
+        Loaded words =
+            (v : ℕ)
+            × (elim words [
+              | n ∷ _ ↦ some n
+              | [] ↦ cond (Machine.has_partial (real env initial s) offset) (read_bytes (real env initial s) offset 4)
+                  (std.Option.map (λ n. reduce n) (initial.memory (offset / 4)))
+            ]
+              ≡ some v)
+            × (reduce v ≡ eval env t)
+
+        partly : (parts : List Term) (low : Term) → at s.partial offset ≡ parts
+            → elim parts [ t ∷ _ ↦ cond (leb (width facts t) 8) (some t) none | [] ↦ none ] ≡ some low
+            → Machine.has_partial (real env initial s) offset ≡ true
+        partly [] low _ bad = absurd (none-ne-some low bad)
+        partly (first ∷ more) low is _ =
+            rw (at_each (eval env) s.partial offset, is, not_empty (eval env first) (map (eval env) more)) refl
+
+        go : (words : List Term) → at s.stack (offset / 4) ≡ words
+            → elim words [ t ∷ _ ↦ some t | [] ↦ bytes_of facts s offset 4 ] ≡ some t
+            → (v : ℕ)
+              × (elim (map (eval env) words) [
+                | n ∷ _ ↦ some n
+                | [] ↦ cond (Machine.has_partial (real env initial s) offset) (read_bytes (real env initial s) offset 4)
+                    (std.Option.map (λ n. reduce n) (initial.memory (offset / 4)))
+              ]
+                ≡ some v)
+              × (reduce v ≡ eval env t)
+        go (first ∷ _) _ found =
+            (eval env first, refl, reduced env first ∙ ap (eval env) (some-injective _ _ found))
+        go [] is found =
+            let (low, first_byte, _) = step_of (byte_of facts s offset) _ found in
+            let some_part = partly (at s.partial offset) low refl (rw is at first_byte) in
+            let (bytes, _) = bytes_real 4 s offset t omega found in
+            (eval env t, rw some_part bytes, reduced env t)
+
+    set_real : (t : Trie Term) (k : ℕ) (new : List Term)
+        → set (each (eval env) t) k (map (eval env) new) ≡ each (eval env) (set t k new)
+    set_real t k new = set_each (eval env) 64 new t k
+
+    write_byte : (t : Trie Term) (k i n : ℕ) (a : Term) → eval env a ≡ n
+        → set (each (eval env) t) k [ digit n i ] ≡ each (eval env) (set t k [ take facts i a ])
+    write_byte t k i n a is =
+        ap (λ v. set (each (eval env) t) k [ v ]) (ap (λ m. digit m i) (sym is) ∙ sym (take_same env facts given i a))
+        ∙ set_real t k [ take facts i a ]
+
+    spread_real : (s : State) (offset : ℕ)
+        → Machine.preserve_word (real env initial s) offset ≡ each (eval env) (spread facts s offset)
+    spread_real s offset = rw (at_each (eval env) s.stack (offset / 4)) (go (at s.stack (offset / 4)))
+      where
+        go : (words : List Term)
+            → elim (map (eval env) words) [
+              | [] ↦ each (eval env) s.partial
+              | n ∷ _ ↦
+                  let first = offset / 4 * 4 in
+                  set (set (set (set (each (eval env) s.partial) first [ digit n 0 ]) (first + 1) [ digit n 1 ])
+                    (first + 2) [ digit n 2 ]) (first + 3) [ digit n 3 ]
+            ]
+              ≡ each (eval env) (elim words [
+                | [] ↦ s.partial
+                | t ∷ _ ↦
+                    let first = offset / 4 * 4 in
+                    set (set (set (set s.partial first [ take facts 0 t ]) (first + 1) [ take facts 1 t ])
+                      (first + 2) [ take facts 2 t ]) (first + 3) [ take facts 3 t ]
+              ])
+        go [] = refl
+        go (t ∷ _) =
+            let first = offset / 4 * 4 in
+            rw (write_byte s.partial first 0 (eval env t) t refl,
+                write_byte (set s.partial first [ take facts 0 t ]) (first + 1) 1 (eval env t) t refl,
+                write_byte (set (set s.partial first [ take facts 0 t ]) (first + 1) [ take facts 1 t ]) (first + 2) 2
+                  (eval env t) t refl)
+              (write_byte
+                (set (set (set s.partial first [ take facts 0 t ]) (first + 1) [ take facts 1 t ]) (first + 2)
+                  [ take facts 2 t ])
+                (first + 3) 3 (eval env t) t refl)
+
+    put_bytes_real : (size : ℕ) (s : State) (offset k v : ℕ) (t : Term) → v ≡ eval env t / 256 ^ k
+        → Machine.put_bytes (real env initial s) offset size v ≡ real env initial (put_bytes facts s offset size k t)
+    put_bytes_real zero s offset k v t _ = refl
+    put_bytes_real (suc size) s offset k v t is =
+        ap (λ w. Machine.put_bytes w (suc offset) size (v / 256)) one
+        ∙ put_bytes_real size _ (suc offset) (suc k) (v / 256) t (ap (λ n. n / 256) is ∙ further (eval env t) k)
+      where
+        one : Machine.put_byte (real env initial s) offset v
+            ≡ real env initial (record s {
+              stack = set s.stack (offset / 4) [];
+              partial = set (spread facts s offset) offset [ take facts k t ];
+            })
+        one =
+            rw (set_real s.stack (offset / 4) [], spread_real s offset, is, sym (take_same env facts given k t),
+                set_real (spread facts s offset) offset [ take facts k t ])
+              refl
+
+    compute_real : (o : Op) (a b : Term) → reduce (raw o (eval env a) (eval env b)) ≡ eval env (make facts o a b)
+    compute_real o a b = raw_same o (eval env a) (eval env b) ∙ sym (make_same env facts given o a b)
+
+    pub sound : (form : Form) (s u : State) → run facts form s ≡ some u
+        → execute form (real env initial s) ≡ some (next (real env initial u))
+    sound (upper rd n) s u h = from_put s u _ rd n (lit n) refl h
+    sound (relative rd n) s u h = from_put s u _ rd _ (lit (s.pc + n)) refl h
+    sound fence s u h = from_put s u _ 0 0 (lit 0) refl h
+    sound (compute o rd a b) s u h =
+        let (x, hx, rest) = step_of (reg s a) _ h in
+        let (y, hy, last) = step_of (reg s b) _ rest in
+        rw (reg_real s a x hx, reg_real s b y hy)
+          (from_put s u _ rd _ (make facts o x y) (compute_real o x y) last)
+    sound (compute_with o rd a n) s u h =
+        let (short, some_reg) = here (ltb n modulus) _ h in
+        let (x, hx, last) = step_of (reg s a) _ some_reg in
+        let whole_n : reduce n ≡ n = mod-eq_of_lt ((ltb-eq-true_iff n modulus).0 short) in
+        rw (reg_real s a x hx)
+          (from_put s u _ rd _ (make facts o x (lit n))
+            (ap (λ m. reduce (raw o (eval env x) m)) (sym whole_n) ∙ compute_real o x (lit n)) last)
+    sound (load_whole rd a n) s u h =
+        let (x, hx, rest) = step_of (reg s a) _ h in
+        let (addr, ht, last) = step_of (target facts x n) _ rest in
+        rw (reg_real s a x hx, target_real x n addr ht) (go (eqb addr 0x80020000) last)
+      where
+        go : {addr : ℕ} (b : Bool)
+            → cond b (some (put s (s.pc + 4) rd (input 0)))
+                (when facts (on_stack s addr 4 4) (word_of facts s (addr - stack_low) >>= λ t. some (put s (s.pc + 4) rd t)))
+              ≡ some u
+            → (if b then (initial.input >>= λ v. some (dest (real env initial s) (s.pc + 4) rd v))
+                else if stack_access (real env initial s) addr 4 4
+                then (load_word (real env initial s) (addr - stack_low) >>= λ v. some (dest (real env initial s) (s.pc + 4) rd v))
+                else none)
+              ≡ some (next (real env initial u))
+        go true done =
+            ap (λ (i : Option ℕ). i >>= λ v. some (dest (real env initial s) (s.pc + 4) rd v)) supplied
+            ∙ from_put s u _ rd (env 0) (input 0) refl done
+        go {addr} false done =
+            let (safe, more) = here (on_stack s addr 4 4) _ done in
+            let (t, hw, last) = step_of (word_of facts s (addr - stack_low)) _ more in
+            let (v, loaded, value) = word_real s (addr - stack_low) t hw in
+            rw (on_stack_real s addr 4 4 safe, loaded) (from_put s u _ rd v t value last)
+    sound (load_byte rd a n) s u h =
+        let (x, hx, rest) = step_of (reg s a) _ h in
+        let (addr, ht, last) = step_of (target facts x n) _ rest in
+        rw (reg_real s a x hx, target_real x n addr ht) (go (eqb addr 0x80020000) last)
+      where
+        go : {addr : ℕ} (b : Bool)
+            → cond b none
+                (when facts (on_stack s addr 1 1) (byte_of facts s (addr - stack_low) >>= λ t. some (put s (s.pc + 4) rd t)))
+              ≡ some u
+            → (if b then (initial.input >>= λ v. some (dest (real env initial s) (s.pc + 4) rd (v % 256)))
+                else if stack_access (real env initial s) addr 1 1
+                then (byte_at (real env initial s) (addr - stack_low) >>= λ v. some (dest (real env initial s) (s.pc + 4) rd v))
+                else none)
+              ≡ some (next (real env initial u))
+        go true bad = absurd (none-ne-some u bad)
+        go {addr} false done =
+            let (safe, more) = here (on_stack s addr 1 1) _ done in
+            let (t, hw, last) = step_of (byte_of facts s (addr - stack_low)) _ more in
+            let (loaded, _) = byte_real s (addr - stack_low) t hw in
+            rw (on_stack_real s addr 1 1 safe, loaded) (from_put s u _ rd (eval env t) t (reduced env t) last)
+    sound (load_part false size rd a n) s u h =
+        let (x, hx, rest) = step_of (reg s a) _ h in
+        let (addr, ht, more) = step_of (target facts x n) _ rest in
+        let (good, reads) = here (on_stack s addr size size && leb size 4) _ more in
+        let (safe, le) = both {a = on_stack s addr size size} {b = leb size 4} good in
+        let (t, hb, last) = step_of (bytes_of facts s (addr - stack_low) size) _ reads in
+        let (loaded, _) = bytes_real size s (addr - stack_low) t (order le) hb in
+        rw (reg_real s a x hx, target_real x n addr ht, on_stack_real s addr size size safe, loaded)
+          (from_put s u _ rd (eval env t) t (reduced env t) last)
+    sound (load_part true size rd a n) s u h = absurd (none-ne-some u h)
+    sound (store_whole a b n) s u h =
+        let (x, hx, rest) = step_of (reg s a) _ h in
+        let (t, hy, more) = step_of (reg s b) _ rest in
+        let (addr, ht, last) = step_of (target facts x n) _ more in
+        let (safe, done) = here (on_stack s addr 4 4) _ last in
+        rw (reg_real s a x hx, reg_real s b t hy, target_real x n addr ht, on_stack_real s addr 4 4 safe,
+            set_each (eval env) 64 [ t ] s.stack ((addr - stack_low) / 4))
+          (ap (λ w. some (next (real env initial w))) (some-injective _ _ done))
+    sound (store_part size a b n) s u h =
+        let (x, hx, rest) = step_of (reg s a) _ h in
+        let (addr, ht, more) = step_of (target facts x n) _ rest in
+        let (t, hy, last) = step_of (reg s b) _ more in
+        let (safe, done) = here (on_stack s addr size size) _ last in
+        rw (reg_real s a x hx, target_real x n addr ht, on_stack_real s addr size size safe, reg_real s b t hy)
+          (ap (λ w. some (next w)) (put_bytes_real size (record s { pc = s.pc + 4 }) (addr - stack_low) 0 (eval env t) t (over_one' (eval env t)))
+            ∙ ap (λ w. some (next (real env initial w))) (some-injective _ _ done))
+    sound (jump_if code a b n) s u h =
+        let (x, hx, rest) = step_of (reg s a) _ h in
+        let (y, hy, more) = step_of (reg s b) _ rest in
+        let (take, ht, last) = step_of (taken facts code x y) _ more in
+        rw (reg_real s a x hx, reg_real s b y hy, taken_real code x y take ht)
+          (from_put s u _ 0 0 (lit 0) refl last)
+    sound (jump rd n) s u h = from_put s u _ rd _ (lit (s.pc + 4)) refl h
+    sound (jump_to rd a n) s u h =
+        let (x, hx, rest) = step_of (reg s a) _ h in
+        let (addr, ht, last) = step_of (target facts x n) _ rest in
+        rw (reg_real s a x hx, target_real x n addr ht)
+          (from_put s u _ rd _ (lit (s.pc + 4)) refl last)
+    sound unknown s u h = absurd (none-ne-some u h)
+
+sample : Agrees [ 0x00c12083, 0xfe059ae3, 0x02b577b3, 0x00a2e2b3, 0x00112023, 0x00008067, 0xfc9ff0ef, 0x0ff7f793,
+  0x01075713, 0x800102b7, 0x40a98533, 0x4057d513, 0x00854783, 0x00e10023, 0x00e11123, 0x00015503, 0x0140006f ]
+sample =
+    (λ s. refl, (λ s. refl, (λ s. refl, (λ s. refl, (λ s. refl, (λ s. refl, (λ s. refl, (λ s. refl, (λ s. refl, (λ s. refl, (λ s. refl, (λ s. refl, (λ s. refl, (λ s. refl, (λ s. refl, (λ s. refl, (λ s. refl, tt)))))))))))))))))

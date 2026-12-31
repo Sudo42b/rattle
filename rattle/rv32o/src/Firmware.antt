@@ -1,0 +1,7 @@
+-- RV32IM's board, loader and file format, with the optimizing generator.
+from RattleEmbedded.Backend use Backend
+use RattleRV32.Firmware as Plain
+from RattleRV32O.Codegen use generate
+
+abbrev pub backend : Backend
+backend = record Plain.backend { generate = generate }
